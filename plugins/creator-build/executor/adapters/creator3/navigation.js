@@ -22,6 +22,7 @@ function navigationAdapter(root, input, api, { waitFor, visibleForm }) {
         let state = await navigation();
         if (state.route === 'form') {
             if (await back.count() !== 1) throw new Error('OBSERVATION_FORM_BACK_UNAVAILABLE');
+            await input.authorize?.();
             await back.click();
             state = await waitFor(async () => {
                 const observed = await navigation();
@@ -52,7 +53,7 @@ function navigationAdapter(root, input, api, { waitFor, visibleForm }) {
         platformId: entry => entry.id,
         async openForm(card) {
             if (card.nativeEntry) await api('open-platform', [card.id]);
-            else await selectPlatformCard(root, card.label);
+            else await selectPlatformCard(root, card.label, input.authorize);
             await waitFor(async () => isForm(await navigation(), card));
         },
         bindForm(_page, _card, schema, fields) {
@@ -62,6 +63,7 @@ function navigationAdapter(root, input, api, { waitFor, visibleForm }) {
         async restore(initial) {
             await openCategory(initial.category);
             if (initial.route === 'history') {
+                await input.authorize?.();
                 await root.getByRole('button', { name: /^(查看构建记录|View Build (History|Records))$/i }).filter({ visible: true }).click();
                 await history.waitFor({ state: 'visible' });
             }

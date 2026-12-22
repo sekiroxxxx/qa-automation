@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto';
+import { newPreviewId } from '../executor/application/preview-permits.mjs';
+import { rejectedMember } from './diagnostics.mjs';
 import { isAbsolute } from 'node:path';
 import { realpath } from 'node:fs/promises';
 import digest from '../executor/core/content-digest.js';
@@ -50,7 +51,8 @@ export function describe(version) {
     const versionItems = { type: 'array', title: '本轮版本', items: {
         type: 'object', additionalProperties: false,
         required: ['versionItemId', 'launchMode', 'creatorPath', 'version', 'projectPath'],
-        properties: { versionItemId: text('版本项编号'), ...targetSchema.properties },
+        properties: { versionItemId: text('版本项编号'), ...targetSchema.properties,
+            retainAfterBuild: { type: 'boolean', title: '构建后保留 Creator' } },
     } };
     const automaticTemplate = projectActions[1].inputSchema.properties.template;
     const automaticVersions = { ...versionItems, minItems: 1, items: {
@@ -62,6 +64,7 @@ export function describe(version) {
     const buildMode = { type: 'string', title: '构建方式', enum: ['automatic'] };
     const buildTargetSchema = { type: 'object', additionalProperties: false,
         properties: { ...targetSchema.properties, buildMode, defaultTemplate: automaticTemplate,
+            retainAfterBuild: { type: 'boolean', title: '构建后保留当前版本的 Creator' },
             projectRoot: { ...text('新建工程根目录'), format: 'directory' }, versionItems: { ...versionItems, items: {
                 ...versionItems.items, required: ['versionItemId', 'launchMode', 'creatorPath', 'version'],
                 properties: { ...versionItems.items.properties, template: automaticTemplate },
@@ -78,6 +81,7 @@ export function describe(version) {
             setupActions: [{ id: androidToolsAction, title: '配置 Android SDK / NDK', inputSchema: {
                 ...targetSchema, description: '应用后会更新 Creator 的工具路径偏好。',
                 properties: { ...targetSchema.properties,
+                    requestId: text('配置请求编号'),
                     sdkPath: { ...text('Android SDK 目录'), format: 'directory' },
                     ndkPath: { ...text('Android NDK 目录'), format: 'directory' },
                 },
@@ -149,13 +153,14 @@ function stepsFor(member, definition) {
     if (!fields.length) throw new Error('请选择字段，或显式选择沿用当前配置构建');
     const steps = fields.map(([purpose, target]) => {
         const properties = definition.parameters.properties;
-        if (!Object.hasOwn(properties, purpose)) throw new Error('用例定义中没有字段：' + purpose);
+        if (!Object.hasOwn(properties, purpose)) throw Object.assign(new Error('用例定义中没有字段：' + purpose),
+            { code: 'CREATOR_FIELD_UNAVAILABLE', fieldId: purpose });
         const schema = properties[purpose];
         const type = schema.type === 'integer' ? 'number' : schema.type;
         if (typeof target !== type || schema.enum && !schema.enum.includes(target)
             || type === 'string' && !credibility.validText(target, schema)
             || type === 'number' && !credibility.validNumber(target, { ...schema, integer: schema.type === 'integer' }))
-            throw new Error('字段取值不符合定义：' + purpose);
+            throw Object.assign(new Error('字段取值不符合定义：' + purpose), { code: 'CREATOR_FIELD_INVALID', fieldId: purpose });
         return { purpose, target };
     });
     if (Object.hasOwn(values, 'remote')) {
@@ -176,7 +181,8 @@ function resolveMember(request, member, target) {
         throw new Error('用例快照修订不匹配');
     const platform = source.context.platform;
     if (!platform || caseId(platform) !== definition.id
-        || target.platformIds.length && !target.platformIds.includes(platform.platformId))
+        || target.platformIds.length && !target.platformIds.includes(platform.platformId)
+            && !target.platformIds.includes(platform.catalogId))
         throw new Error('用例平台超出所选目标');
     return { member, definition, selection: { platform: { ...platform }, ...stepsFor(member, definition) } };
 }
@@ -215,6 +221,7 @@ function buildGroup(input, request, target, ids, makeExecution, preview) {
             }
             group.members.push({ ...row, groupId });
         } catch (error) {
+            rejectedMember(preview, error, member, input);
             item.reason = error.message;
             reason ||= error.message;
         }
@@ -226,7 +233,7 @@ function buildGroup(input, request, target, ids, makeExecution, preview) {
             group.selection = { platform: first.selection.platform, ...merged };
             materialHint = previewMaterial(group.selection, target);
             group.execute = makeExecution({ cases: [group.selection] }, { expectedTarget: target });
-        } catch (error) { reason = error.message; }
+        } catch (error) { reason = error.message; rejectedMember(preview, error, undefined, input); }
     }
     preview.groups.push({ groupId, title, status: reason ? 'blocked' : 'ready', plannedSubmissions: reason ? 0 : 1,
         ...((reason || materialHint) && { reason: reason || materialHint }) });
@@ -242,7 +249,7 @@ function buildGroup(input, request, target, ids, makeExecution, preview) {
 export function preparePreview(request, target, makeExecution = createCaseExecution) {
     const { collection } = request;
     const grouped = collection.groups !== undefined;
-    const preview = { id: randomUUID(), requestId: request.requestId, pluginId, chainId, title: request.title,
+    const preview = { id: newPreviewId(chainId), requestId: request.requestId, pluginId, chainId, title: request.title,
         canStart: false, reason: '', selectedCount: grouped ? collection.groups.reduce((n,g) => n + g.members.length, 0) : collection.cases.length,
         resolvedCount: 0, plannedSubmissions: 0, items: [], ...(grouped && { groups: [], expectedItems: [] }) };
     const ids = new Set();
@@ -276,6 +283,7 @@ export function preparePreview(request, target, makeExecution = createCaseExecut
                 members.push(row);
                 preview.items.push({ id: member.instanceId, title: row.definition.title, status: 'ready', ...(hint && { reason: hint }) });
             } catch (error) {
+                rejectedMember(preview, error, member);
                 preview.items.push({ id: member.instanceId, title: member.caseId, status: 'blocked', reason: error.message });
                 preview.reason ||= error.message;
             }

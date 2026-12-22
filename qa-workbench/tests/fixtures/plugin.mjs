@@ -1,5 +1,6 @@
-import { appendFile, mkdir, writeFile, rename } from "node:fs/promises";
+import { mkdir, writeFile, rename } from "node:fs/promises";
 import { join } from "node:path";
+import { randomUUID } from "node:crypto";
 // Interface fixture only. It never launches or tests a product.
 export async function createPlugin(context) {
   const definition = {
@@ -48,30 +49,6 @@ export async function createPlugin(context) {
     selectionMode: "target",
     cases: [],
   });
-  descriptor.chains.push({
-    id: "build",
-    title: "Web Desktop（模拟数据）",
-    description: "动态字段往返样例",
-    selectionMode: "cases",
-    supportsPrepareCases: true,
-    revision: "1",
-    targetDefaults: {
-      version: "fixture",
-      projectPath: "/fixture/project",
-      platformIds: ["web-desktop"],
-    },
-    targetSchema: {
-      type: "object",
-      additionalProperties: false,
-      properties: {
-        version: { type: "string", title: "目标版本" },
-        projectPath: { type: "string" },
-        platformIds: { type: "array", items: { enum: ["web-desktop"] } },
-      },
-    },
-    cases: [],
-    presets: [],
-  });
   let task, request, preview;
   let closed = false;
   const record = () => ({
@@ -85,26 +62,16 @@ export async function createPlugin(context) {
     request,
     preview,
     task,
-    cases: request.definitions ?? [definition],
+    cases: [definition],
     logs: "模拟接口日志",
-    artifacts:
-      request.chainId === "build"
-        ? [
-            {
-              id: "report",
-              title: "Web Desktop 接口报告",
-              kind: "report",
-              path: "report.html",
-            },
-          ]
-        : [
-            {
-              id: "report",
-              title: "原始报告",
-              kind: "report",
-              error: "模拟数据：HTML 报告写入失败",
-            },
-          ],
+    artifacts: [
+      {
+        id: "report",
+        title: "原始报告",
+        kind: "report",
+        error: "模拟数据：HTML 报告写入失败",
+      },
+    ],
   });
   const publish = async () => {
     const dir = join(context.outputDirectory, task.id);
@@ -119,82 +86,11 @@ export async function createPlugin(context) {
   };
   return {
     describe: async () => descriptor,
-    prepareCases: async ({ target }) => {
-      await mkdir(context.dataDirectory, { recursive: true });
-      await appendFile(
-        join(context.dataDirectory, "preparations.log"),
-        "prepare\n",
-      );
-      const diagnostics = [
-        {
-          targetId: "fixture-target",
-          status: "blocked",
-          reason: "模拟目标不可用",
-        },
-      ];
-      if (target.version === "blocked")
-        return { status: "failed", definitions: [], diagnostics };
-      if (target.version === "throw") throw new Error("模拟获取请求中断");
-      return {
-        status: target.version === "partial" ? "partial" : "ready",
-        actualTarget: target,
-        diagnostics: target.version === "partial" ? diagnostics : [],
-        definitions: [
-          {
-            id: "creator-build.native.web-desktop",
-            revision: "r1",
-            title: "Web Desktop 配置",
-            summary: "仅展示所选字段",
-            steps: [],
-            source: {
-              kind: "prepared",
-              context: {
-                creatorVersion: target.version,
-                projectPath: target.projectPath,
-              },
-            },
-            parameters: {
-              type: "object",
-              additionalProperties: false,
-              properties: {
-                name: { type: "string", title: "游戏名称" },
-                md5: { type: "boolean", title: "MD5" },
-                "layout.columns": { type: "integer", title: "列数" },
-                useCurrentConfiguration: {
-                  type: "boolean",
-                  enum: [true],
-                  title: "沿用当前配置构建",
-                },
-              },
-            },
-            defaults: { name: "fixture-name" },
-            fieldGroups: [
-              { title: "标记与命名", fieldIds: ["md5", "name"] },
-              { title: "阅读布局", fieldIds: ["layout.columns"] },
-            ],
-          },
-          {
-            ...definition,
-            id: "unselected",
-            title: "无默认建议",
-            source: { kind: "prepared", context: {} },
-            defaults: {},
-          },
-        ],
-      };
-    },
     preview: async (value) => {
       const chain = descriptor.chains.find((c) => c.id === value.chainId);
       if (value.collection.revision !== chain.revision)
         throw new Error("模拟数据：集合修订尚未确认");
-      if (value.chainId === "build") {
-        const member = value.collection.cases[0],
-          params = member?.parameters;
-        if (!params || !Object.keys(params).length)
-          throw new Error("请选择字段或明确沿用当前配置");
-        if (params.useCurrentConfiguration && Object.keys(params).length !== 1)
-          throw new Error("沿用当前配置与字段选值互斥");
-      } else if (
+      if (
         value.collection.cases.some(
           (member) => typeof member.parameters.value !== "boolean",
         )
@@ -202,7 +98,7 @@ export async function createPlugin(context) {
         throw new Error("模拟数据：本轮取值不符合当前定义");
       request = value;
       return (preview = {
-        id: "fixture-preview",
+        id: randomUUID(),
         requestId: request.requestId,
         pluginId: descriptor.id,
         chainId: request.chainId,
@@ -252,47 +148,6 @@ export async function createPlugin(context) {
         ],
         errors: [],
       };
-      if (request.chainId === "build") {
-        const member = request.collection.cases[0];
-        task.lifecycle = "finished";
-        task.outcome = "passed";
-        task.finishedAt = task.startedAt;
-        task.phase = { id: "finished", label: "模拟执行结束" };
-        task.counts.completed = 1;
-        task.items = [
-          {
-            id: "fixture-result",
-            instanceId: member.instanceId,
-            caseId: member.caseId,
-            title: "Web Desktop 配置",
-            target: "web-desktop",
-            status: "passed",
-            checks: [
-              {
-                id: "md5.native-parameter",
-                title: "MD5 原生参数",
-                status: "passed",
-                expected: member.parameters.md5,
-                actual: member.parameters.md5,
-              },
-              {
-                id: "artifact.index-html",
-                title: "index.html 检查",
-                status: "passed",
-                actual: "index.html",
-              },
-            ],
-            nativeTasks: [{ id: "mock-native-1", state: "success" }],
-            evidence: [{ title: "原始报告", path: "report.html" }],
-          },
-        ];
-        const dir = join(context.outputDirectory, task.id);
-        await mkdir(dir, { recursive: true });
-        await writeFile(
-          join(dir, "report.html"),
-          "<h1>模拟 Web Desktop 报告</h1>",
-        );
-      }
       await publish();
       return structuredClone(task);
     },

@@ -41,11 +41,20 @@ export async function processes() {
   });
 }
 
-export async function ownedProcess(owner) {
+// During native exit ps may lose argv before the process disappears. The
+// original PID and start time suffice for observation, never for control.
+export function originalProcess(owner, table) {
   if (!owner?.startedAt) throw new LaunchError('creator-identity', '缺少进程启动身份');
-  const current = (await processes()).find(entry => entry.pid === owner.pid);
-  if (!current || /<defunct>$/.test(current.command)) return null;
-  if (current.startedAt !== owner.startedAt || current.command !== owner.command)
+  const current = table.find(entry => entry.pid === owner.pid);
+  if (!current) return null;
+  if (current.startedAt !== owner.startedAt)
+    throw new LaunchError('creator-identity', '进程身份已变化');
+  return /<defunct>$/.test(current.command) ? null : current;
+}
+
+export async function ownedProcess(owner) {
+  const current = originalProcess(owner, await processes());
+  if (current && current.command !== owner.command)
     throw new LaunchError('creator-identity', '进程身份已变化');
   return current;
 }
@@ -87,7 +96,7 @@ export function parseLoopbackListeners(output) {
   }))];
 }
 
-export async function waitForOwnedCdp(pid, until) {
+export async function waitForOwnedCdp(pid, until, signal) {
   if (!Number.isInteger(pid) || pid < 1) throw new LaunchError('cdp-endpoint', '启动进程身份无效');
   return waitFor(async () => {
     try { process.kill(pid, 0); }
@@ -99,6 +108,6 @@ export async function waitForOwnedCdp(pid, until) {
       throw error;
     });
     return findCdpEndpoint(parseLoopbackListeners(stdout));
-  }, until, 'cdp-endpoint');
+  }, until, 'cdp-endpoint', signal);
 }
 

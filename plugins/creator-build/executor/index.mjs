@@ -1,3 +1,4 @@
+import { observeStage, assertInteractive } from './lifecycle.mjs';
 import { randomUUID } from 'node:crypto';
 import { openBuilder, readCreator3QueueWhenReady } from './adapters/creator3/session.mjs';
 import { openBuilder2, readCreator2Queue } from './adapters/creator2/session.mjs';
@@ -11,6 +12,7 @@ import androidApiLevel from './core/configuration/android-api-level.js';
 import history from './core/evidence/history-checks.js';
 import { readAndroidToolState } from './adapters/creator3/android-tools.mjs';
 export { configureAndroidTools } from './adapters/creator3/android-tools.mjs';
+export { createCreatorApplication } from './application/creator-application.mjs';
 
 const { createBuildSession } = buildAdapter;
 const { observeBuilder } = observer;
@@ -19,27 +21,57 @@ const active = new WeakSet();
 const sdkObservations = new WeakMap();
 const identifier = /^[a-z\d][a-z\d_.-]*$/i;
 
-export async function assertBuilderIdle(session) {
+export async function readSessionQueue(session, platformMap, options) {
     if (session.status().state !== 'connected') throw new Error('BUILDER_SESSION_NOT_CONNECTED');
-    const queue = session.version?.startsWith('2.')
-        ? await readCreator2Queue(session.browser, session.project, session.page) : await readCreator3QueueWhenReady(session.page);
+    if (!session.version?.startsWith('2.')) return readCreator3QueueWhenReady(session.page, options?.signal);
+    const queue = await readCreator2Queue(session.browser, session.project, session.page, options);
+    if (!platformMap) return queue;
+    return { ...queue, tasks: queue.tasks.map(task => ({ ...task, builderPlatform: platformMap[task.platform] || task.platform })) };
+}
+
+export async function assertBuilderIdle(session, signal) {
+    const queue = await readSessionQueue(session, undefined, { signal });
     if (!history.queueIsIdle(queue)) throw history.activeQueueError();
+    return queue;
 }
 
 async function openReadyBuilder(session, signal) {
     if (signal?.aborted) throw Object.assign(new Error('RUN_STOP_REQUESTED'), { outcome: 'stopped', stage: 'builder-startup' });
     const open = session.version?.startsWith('2.') ? openBuilder2 : openBuilder;
-    try { return await open(session, { signal }); }
+    let startupAudit, stage;
+    const { actualVersion, projectPath, pid } = session.status();
+    const identity = { creatorVersion: actualVersion, projectPath, pid };
+    function onStage(value) {
+        observeStage(session, value);
+        stage = value;
+    }
+    async function onPanelOpen() {
+        await assertInteractive(session);
+        if (signal?.aborted) throw Object.assign(new Error('RUN_STOP_REQUESTED'), { outcome: 'stopped' });
+        observeStage(session, 'builder-opening');
+        startupAudit = { stage: 'builder-opening', identity,
+            buildSubmitted: false };
+    }
+    try { return await open(session, { signal, onPanelOpen, onStage }); }
     catch (error) {
-        // A failed panel open has not submitted a case. Confirm control and
-        // queue state before allowing a different version to proceed.
-        if (error.outcome === 'unknown' || session.status().state !== 'connected'
-            || ['BUILDER_IDENTITY_UNVERIFIED', 'OBSERVATION_WINDOW_AMBIGUOUS'].includes(error.message)) {
-            throw Object.assign(error, { outcome: 'unknown' });
-        }
-        try { await assertBuilderIdle(session); }
+        // After dispatch neither a live editor nor an idle queue settles the
+        // outstanding open. Never downgrade it to a pre-open disconnect.
+        if (startupAudit) throw Object.assign(error, { outcome: 'unknown', stage: 'builder-startup',
+            beforeObservation: false, startupAudit });
+        if (error.preserve) throw Object.assign(error, { stage: 'builder-startup' });
+        if (signal?.aborted) throw Object.assign(error, { outcome: 'stopped', stage: 'builder-startup' });
+        // Before onPanelOpen every adapter step is a read, including discovery
+        // of an already visible panel. Do not create a durable recovery job.
+        if (error.code === 'LAUNCH_TIMEOUT' || session.status().state !== 'connected')
+            throw Object.assign(error, { outcome: 'blocked', stage: 'builder-startup', preserve: true, probe: stage });
+        try { await assertBuilderIdle(session, signal); }
         catch (queueError) {
-            throw Object.assign(new Error(error.message + ' · ' + queueError.message, { cause: error }), { outcome: 'unknown' });
+            if (queueError.code === history.activeQueueCode)
+                throw Object.assign(queueError, { outcome: 'unknown', stage: 'builder-startup',
+                    startupAudit: { stage: 'idle', identity } });
+            if (signal?.aborted) throw Object.assign(error, { outcome: 'stopped', stage: 'builder-startup' });
+            throw Object.assign(new Error(error.message + ' · ' + queueError.message, { cause: error }),
+                { outcome: 'blocked', stage: 'builder-startup', preserve: true, probe: stage });
         }
         throw Object.assign(error, { outcome: signal?.aborted ? 'stopped' : 'blocked', stage: 'builder-startup' });
     }
@@ -50,6 +82,9 @@ async function withBuilder(session, platformIds, signal, action) {
     active.add(session);
     try {
         const builder = await openReadyBuilder(session, signal);
+        if (signal?.aborted) throw Object.assign(new Error('RUN_STOP_REQUESTED'), { outcome: 'stopped' });
+        await assertInteractive(session);
+        observeStage(session, 'observation');
         if (session.version?.startsWith('2.') || platformIds.length && !platformIds.some(androidApiLevel.isAndroidBuildPlatform))
             return await action(builder);
         const { sdkRevision, pending } = await readAndroidToolState(session);
@@ -71,12 +106,16 @@ export async function prepareCases(session, {
         || platformIds.some(id => typeof id !== 'string' || !identifier.test(id))) throw new Error('BUILDER_PLATFORMS_INVALID');
     const requested = [...platformIds];
     return withBuilder(session, requested, signal, async builder => {
-        const report = await observeBuilder({ ...builder, platformIds: requested, signal, formChecks });
+        observeStage(session, 'configuration-check');
+        const report = await observeBuilder({ ...builder, platformIds: requested, signal, formChecks,
+            onStage: (stage, write) => observeStage(session, stage, write), guardInteraction: () => assertInteractive(session) });
+        if (builder.platformMap) report.platformMap = builder.platformMap;
+        if (session.status?.().state === 'disconnected') report.pageClosed = true;
         if (report.status === 'failed' || report.status === 'stopped') return { ...report, cases: [] };
         if (!report.tasks.unchanged || !['passed', 'not-needed'].includes(report.restoration.status))
             return { ...report, status: 'failed', error: 'BUILD_PREPARATION_AUDIT_FAILED', cases: [] };
         const cases = report.platforms.filter(row => row.status === 'read').map(row => {
-            const platform = { categoryId: row.categoryId, platformId: row.id };
+            const platform = { categoryId: row.categoryId, platformId: row.id, ...(row.catalogId && { catalogId: row.catalogId }) };
             const fields = row.editableFields.map(field => ({ ...field, status: 'verified' }));
             return {
                 platform, title: row.cardLabel, editableFields: row.editableFields,
@@ -103,11 +142,14 @@ export async function prepareVersionBuild(session, { targetItemId, expectedTarge
             report = await prepareCases(session, { signal });
         } catch (error) {
             report.error = error?.message || String(error);
-            if (error?.outcome === 'unknown' || report.error === 'BUILDER_EXECUTOR_BUSY' || session.status().state !== 'connected') {
+            if (error.preserve) report.detachOnly = true;
+            if (error.startupAudit) report.startupAudit = error.startupAudit;
+            else if (error.beforeObservation) report.beforeObservation = true;
+            if (!report.detachOnly && (error?.outcome === 'unknown' || report.error === 'BUILDER_EXECUTOR_BUSY' || session.status().state !== 'connected')) {
                 holdReason = report.error;
             }
         }
-        if (session.status().state !== 'connected') holdReason ||= 'Builder 会话已断开';
+        if (!report.detachOnly && session.status().state !== 'connected') holdReason ||= 'Builder 会话已断开';
     }
     return automaticVersion.prepareAutomaticVersion(report, {
         targetItemId, expectedTarget, makeExecution: createCaseExecution, stopped: signal?.aborted, holdReason,
@@ -139,6 +181,8 @@ export function createCaseExecution(input, { preparedCases, expectedTarget } = {
         if (selected.has(id)) throw new Error('BUILD_PLATFORM_DUPLICATE: ' + platform.platformId);
         selected.add(id);
         const checkedSteps = validateSteps(structuredClone(steps));
+        if (useCurrentConfiguration === true && checkedSteps.length)
+            throw new Error('BUILD_CONFIGURATION_CONFLICT: 沿用工程配置不能与显式步骤同时使用');
         const isAgc = platform.platformId === agc.agcPlatform;
         const legacy = isAgc && checkedSteps.find(step => step.purpose === agc.agcConfigField);
         // The optional project material is applied only if the owned form exposes its native entry.
@@ -150,15 +194,27 @@ export function createCaseExecution(input, { preparedCases, expectedTarget } = {
             ...(agcMaterial && { agcMaterial }) };
     });
 
-    return async (session, { signal, onProgress } = {}) => {
+    return async (session, { signal, onProgress, beforeSubmit, onReceipt } = {}) => {
         if (target && (target.version !== session.version || target.projectPath !== session.project)) {
             throw new Error('BUILD_CASE_TARGET_CHANGED');
         }
-        const report = await withBuilder(session, selections.map(row => row.platform.platformId), signal, async builder => observeBuilder({
-            ...builder, selections, signal, run: { id: randomUUID(), signal, onProgress },
-            build: (builder.host.version.startsWith('2.') ? buildAdapter2.createBuildSession : createBuildSession)(
-                builder.host.projectPath, builder.builder),
-        }));
+        const report = await withBuilder(session, selections.map(row => row.platform.platformId), signal, async builder => {
+            const result = await observeBuilder({
+                ...builder, selections, signal, onStage: (stage, write) => observeStage(session, stage, write), guardInteraction: () => assertInteractive(session), run: { id: randomUUID(), signal, onProgress,
+                    beforeSubmit: beforeSubmit && (async input => {
+                        await assertInteractive(session);
+                        return beforeSubmit(input);
+                    }), onReceipt },
+                async reconnectQueue() {
+                    await session.connect({ timeoutMs: 8000 });
+                    return () => readSessionQueue(session, builder.platformMap, { requirePanel: true });
+                },
+                build: (builder.host.version.startsWith('2.') ? buildAdapter2.createBuildSession : createBuildSession)(
+                    builder.host.projectPath, builder.builder),
+            });
+            if (builder.platformMap) Object.defineProperty(result, 'platformMap', { value: builder.platformMap });
+            return result;
+        });
         if (Object.keys(caseSource).length) report.caseSource = caseSource;
         return report;
     };

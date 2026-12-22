@@ -8,6 +8,7 @@ const { checkBuildArtifact } = require('../evidence/build-output-path');
 const { agcPlatform, agcMaterialEntry, supportsAgcMaterial } = require('../configuration/agc-material');
 const { isAndroidBuildPlatform } = require('../configuration/android-api-level');
 const { isDeepStrictEqual } = require('util');
+const direct = action => action();
 const historyInUse = 'Builder 正在编辑历史构建，请先退出重新构建页面';
 
 function frameTree(root) {
@@ -106,7 +107,7 @@ async function preparePlatformForm(adapter, card, preparation, input, platform, 
     }
     const live = fallback.size ? await readCaseFields(await waitFor(() => visibleForm(adapter.root)),
         form, schema, identity, platform, null, assertCurrent, { sdkPending: androidToolsPending?.includes('sdkPath'),
-            only: hasModel ? fallback : undefined })
+            only: hasModel ? fallback : undefined, authorize: input.authorize })
         : { identity, platform, template, schemaFields: [], controls: [] };
     await assertCurrent();
     const checkResults = [];
@@ -162,13 +163,15 @@ async function restoreNavigation(adapter, initial, originalCard) {
 }
 
 async function collectObservation(input, api, adapter) {
+    const { unavailablePlatforms } = require('../planning/build-platform-scope');
     const result = { status: 'failed', categories: [], platforms: [], restoration: { status: 'not-needed' } };
-    const { catalog, registered, platformIds, signal } = input;
+    const { catalog, registered, platformIds, signal, identity } = input;
+    const unavailable = unavailablePlatforms(input);
     const mapped = [];
-    let initial, originalCard, owned, touched = false;
+    let initial, originalCard, owned, finishObservation, touched = false;
     const navigate = async (action, expected) => {
         const current = await adapter.navigation();
-        if (!isDeepStrictEqual(current, owned)) throw Object.assign(new Error('OBSERVATION_NAVIGATION_CHANGED'), { stopObservation: true });
+        if (!isDeepStrictEqual(current, owned)) throw Object.assign(new Error('OBSERVATION_NAVIGATION_CHANGED'), { stopObservation: true, navigationChanged: true });
         await api('guard');
         touched = true;
         try { await action(); }
@@ -183,8 +186,10 @@ async function collectObservation(input, api, adapter) {
         if (!expected(owned)) throw new Error('OBSERVATION_NAVIGATION_NOT_REACHED');
     };
     try {
+        finishObservation = await adapter.beginObservation?.();
         initial = await readNavigation(adapter);
         result.initialNavigation = initial;
+        owned = initial;
         if (initial.rebuild) {
             result.preserveWindow = true;
             result.status = 'partial';
@@ -194,25 +199,40 @@ async function collectObservation(input, api, adapter) {
         originalCard = currentFormCard(catalog, adapter, initial);
         if (initial.route === 'form' && !originalCard) throw new Error('OBSERVATION_ORIGINAL_FORM_UNVERIFIED');
         if (registered.includes('openpaas')) {
+            input.phase?.('preference', 'openpaas');
             if (signal?.aborted) throw new Error('RUN_STOP_REQUESTED');
             await api('guard');
-            await api('disable-sud-linkage');
+            const audit = {};
+            result.configurationPending = true;
+            try {
+                await api('disable-sud-linkage', [{ initial, signal, audit, guard: () => api('guard') }]);
+                delete result.configurationPending;
+            } finally {
+                if (audit.stage) {
+                    result.sudLinkage = audit;
+                    if (audit.write !== 'pending') delete result.configurationPending;
+                    // Only a verified mount advances ownership. Keep initial for restoration.
+                    owned = audit.after || initial;
+                    touched = !isDeepStrictEqual(initial, owned);
+                }
+            }
         }
-        const useCurrent = originalCard && platformIds?.length === 1
-            && platformIds[0] === originalCard.id && registered.includes(originalCard.id)
+        const useCurrent = !touched && originalCard && platformIds?.length === 1
+            && platformIds[0] === originalCard.id && registered.includes(originalCard.id) && !unavailable.has(originalCard.id)
             && !(input.refreshAndroidForm && isAndroidBuildPlatform(originalCard.id));
-        owned = initial;
         if (useCurrent) mapped.push(originalCard);
         const selectedCategories = new Set(catalog.platforms
-            .filter(platform => platformIds.includes(platform.id) && registered.includes(platform.id))
+            .filter(platform => platformIds.includes(platform.id) && registered.includes(platform.id)
+                && !unavailable.has(platform.id) && !(identity.adapter === 'creator3' && platform.nativeEntry))
             .map(platform => platform.categoryId));
         for (const category of useCurrent ? [] : catalog.categories.filter(item => selectedCategories.has(item.id))) {
+            input.phase?.('discovery');
             if (signal?.aborted) throw new Error('RUN_STOP_REQUESTED');
             const row = { ...category, status: 'failed', cards: [] };
             result.categories.push(row);
             try {
                 await navigate(() => adapter.openCategory(category.id), state => state.route === 'home' && state.category === category.id);
-                const raw = await readPlatformCards(adapter.root);
+                const raw = await readPlatformCards(adapter.root, input.authorize);
                 for (const entry of matchPlatformCards(catalog.platforms, category.id, raw)) {
                     const id = adapter.platformId(entry);
                     const card = { ...entry, catalogId: entry.id, id, registered: registered.includes(id) };
@@ -222,7 +242,7 @@ async function collectObservation(input, api, adapter) {
                 row.status = row.cards.length ? 'read' : 'empty';
                 if (!row.cards.length) row.emptyReason = await adapter.emptyReason();
                 // The existing card reader restores its initial secondary tab.
-                if (!isDeepStrictEqual(owned, await adapter.navigation())) throw Object.assign(new Error('OBSERVATION_NAVIGATION_CHANGED'), { stopObservation: true });
+                if (!isDeepStrictEqual(owned, await adapter.navigation())) throw Object.assign(new Error('OBSERVATION_NAVIGATION_CHANGED'), { stopObservation: true, navigationChanged: true });
             } catch (error) {
                 row.status = 'failed'; row.reason = error.message;
                 if (error.stopObservation || error.details?.navigationCleanup || /PLATFORM_TABS_(CHANGED|RESTORE_FAILED)/.test(error.message)) throw error;
@@ -231,34 +251,46 @@ async function collectObservation(input, api, adapter) {
         const complete = result.categories.every(row => row.status !== 'failed');
         const requested = platformIds;
         for (const id of requested) {
+            input.phase?.('form', id);
             if (signal?.aborted) throw new Error('RUN_STOP_REQUESTED');
-            const unresolved = input.unresolved?.find(entry => entry.id === id);
+            // Creator can remove OS-hidden IDs before exposing its registry.
+            const unresolved = unavailable.get(id) || (!registered.includes(id) && { reason: 'platform-not-registered' });
             if (unresolved) {
-                result.platforms.push({ id, status: 'unavailable', cardLabel: unresolved.title, reason: unresolved.reason });
+                result.platforms.push({ id, status: 'unavailable', ...(unresolved.title && { cardLabel: unresolved.title }),
+                    reason: unresolved.reason });
                 continue;
             }
-            const matches = mapped.filter(card => card.id === id);
-            if (!matches.length && registered.includes(id)) {
+            const native = identity.adapter === 'creator3' && registeredForm(catalog, id);
+            const matches = native ? [native] : mapped.filter(card => card.id === id);
+            const row = { id, status: 'failed' };
+            result.platforms.push(row);
+            if (!matches.length) {
+                // A failed category read says nothing about the presence of a card.
+                const categoryId = catalog.platforms.find(entry => entry.id === id)?.categoryId;
+                const failure = result.categories.find(item => item.id === categoryId && item.status === 'failed');
+                if (failure) {
+                    row.categoryId = categoryId;
+                    row.reason = failure.reason || 'PLATFORM_CARDS_UNAVAILABLE';
+                    continue;
+                }
                 const fallback = registeredForm(catalog, id);
                 if (fallback) matches.push(fallback);
             }
-            const row = { id, status: 'failed' };
-            result.platforms.push(row);
             if (matches.length !== 1 || matches[0].reason) {
                 row.status = 'unavailable';
-                row.reason = !registered.includes(id) ? 'platform-not-registered'
-                    : matches.length ? 'ambiguous-card'
-                        : input.hiddenOnHost?.includes(id) ? 'platform-hidden-on-os' : 'no-registered-navigable-card';
+                row.reason = matches.length ? 'ambiguous-card' : 'no-registered-navigable-card';
                 continue;
             }
             const card = matches[0];
             row.categoryId = card.category; row.cardLabel = card.label;
+            let stage = 'BUILDER_PLATFORM_OPEN_FAILED';
             try {
                 if (!useCurrent) {
                     await navigate(() => adapter.openCategory(card.category), state => state.route === 'home' && state.category === card.category);
                     await navigate(() => adapter.openForm(card), state => adapter.isForm(state, card));
                 }
                 const ownsForm = async () => isDeepStrictEqual(await adapter.navigation(), owned);
+                stage = 'BUILDER_PLATFORM_SCHEMA_FAILED';
                 const preparation = await readOwnedSchema(id, ownsForm, api, 'form-observation');
                 row.schema = preparation.schema;
                 const platform = { categoryId: card.category, platformId: id };
@@ -268,6 +300,7 @@ async function collectObservation(input, api, adapter) {
                     await api('guard');
                     return true;
                 };
+                stage = 'BUILDER_PLATFORM_FIELDS_FAILED';
                 Object.assign(row, await preparePlatformForm(adapter, card, preparation, input, platform, ownsForm, assertCurrent));
                 if (!isDeepStrictEqual(await adapter.navigation(), owned)) {
                     throw Object.assign(new Error('OBSERVATION_FORM_CHANGED'), { stopObservation: true });
@@ -275,6 +308,9 @@ async function collectObservation(input, api, adapter) {
                 if (!row.reason) row.status = 'read';
             } catch (error) {
                 row.reason = error.message;
+                row.failureStage = stage;
+                if (error.fieldIssue) row.fieldIssue = { field: error.fieldIssue.field, reason: error.fieldIssue.reason };
+                if (error.choiceCleanupError) row.menuCleanup = error.choiceCleanupError.code;
                 if (error.stopObservation) throw error;
             }
         }
@@ -282,18 +318,34 @@ async function collectObservation(input, api, adapter) {
         if (useCurrent && result.status === 'passed') result.restoration = { status: 'passed', observed: initial };
     } catch (error) {
         result.error = error.message;
+        if (error.navigationChanged) result.navigationChanged = true;
+        if (error.preserveWindow) result.preserveWindow = true;
         if ((error.stopObservation || error.details?.navigationCleanup) && error.message !== 'RUN_STOP_REQUESTED')
             result.holdReason = error.message;
     }
     finally {
-        if (touched && result.holdReason) {
+        const interruptedPreference = result.sudLinkage && result.sudLinkage.stage !== 'complete';
+        if (result.holdReason && (touched || interruptedPreference)) {
             result.restoration = { status: 'failed', reason: result.holdReason };
         } else if (touched) {
             try {
-                await api('guard');
-                if (!owned || !isDeepStrictEqual(owned, await adapter.navigation())) throw new Error('OBSERVATION_NAVIGATION_OWNERSHIP_UNCONFIRMED');
-                result.restoration = { status: 'passed', observed: await restoreNavigation(adapter, initial, originalCard) };
+                input.phase?.('restore');
+                await (input.withRestore ?? direct)(async () => {
+                    await adapter.beginRestore?.();
+                    await api('guard');
+                    if (!owned || !isDeepStrictEqual(owned, await adapter.navigation())) throw new Error('OBSERVATION_NAVIGATION_OWNERSHIP_UNCONFIRMED');
+                    result.restoration = { status: 'passed', observed: await restoreNavigation(adapter, initial, originalCard) };
+                });
             } catch (error) { result.restoration = { status: 'failed', reason: error.message }; result.status = 'failed'; }
+        }
+        if (finishObservation) {
+            try { await finishObservation(); }
+            catch (error) {
+                result.navigationChanged = true;
+                result.holdReason ||= error.message;
+                result.status = 'failed';
+                result.preserveWindow = true;
+            }
         }
     }
     return result;
@@ -303,10 +355,11 @@ function stepTargets(testCase) {
     return Object.fromEntries(testCase.intent.steps.map(({ purpose, target }) => [purpose, target]));
 }
 
-async function applyProjectMaterial(entry, { material, projectPath, api, caseId, adapter, card, schema, ownsForm }) {
+async function applyProjectMaterial(entry, { material, projectPath, platformId, api, caseId, adapter, card, schema, ownsForm, input }) {
     return entry.prepare({
-        projectPath,
+        projectPath, platformId,
         material,
+        beginWrite: input.beginWrite, finishWrite: input.finishWrite,
         waitFor,
         async state() {
             await waitFor(async () => {
@@ -326,9 +379,11 @@ async function applyProjectMaterial(entry, { material, projectPath, api, caseId,
             if ((await api('task-state')).stopRequested) {
                 throw Object.assign(new Error('RUN_STOP_REQUESTED'), { code: 'RUN_STOP_REQUESTED' });
             }
-            started();
-            await control.fill(path);
-            await control.press('Tab');
+            const { fillObservedControl } = await import('../../../connectors/launcher/observed-controls.mjs');
+            await fillObservedControl(control, path, async () => {
+                await input.authorize?.();
+                started();
+            });
         },
     });
 }
@@ -340,9 +395,10 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
     const { waitForSubmittedTask, followSubmittedTask } = require('./task-submission');
     const { categoryId, platformId } = testCase.platform;
     let initial, originalCard, configuration, diagnostics, restoreConfiguration, receipt, submissionReceipt, attempted = false, owned;
-    let agcMaterial;
+    let agcMaterial, recheck;
     let linkedTasks = [];
     try {
+        input.phase?.('binding', platformId);
         if (isAndroidBuildPlatform(platformId) && input.androidToolsPending?.length) {
             throw new Error('Android SDK / NDK 设置写入待确认，本项暂缓');
         }
@@ -359,8 +415,10 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
             await adapter.openCategory(categoryId);
             owned = await adapter.navigation();
             if (owned.route !== 'home' || owned.category !== categoryId) throw new Error('CASE_FORM_CHANGED');
-            const cards = matchPlatformCards(input.catalog.platforms, categoryId, await readPlatformCards(adapter.root));
-            const matches = cards.filter(entry => adapter.platformId(entry) === platformId);
+            const native = identity.adapter === 'creator3' && registeredForm(input.catalog, platformId);
+            const matches = native?.category === categoryId ? [native]
+                : matchPlatformCards(input.catalog.platforms, categoryId, await readPlatformCards(adapter.root, input.authorize))
+                    .filter(entry => adapter.platformId(entry) === platformId);
             if (!matches.length) {
                 const fallback = registeredForm(input.catalog, platformId);
                 if (fallback?.category === categoryId) matches.push(fallback);
@@ -381,7 +439,7 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
         const form = await captureCaseForm(adapter, card, schema, identity, targets, ownsForm);
         let frame = await waitFor(() => visibleForm(adapter.root));
         await api('guard');
-        const observed = await readCaseFields(frame, form, schema, identity, testCase.platform, targets);
+        const observed = await readCaseFields(frame, form, schema, identity, testCase.platform, targets, undefined, { authorize: input.authorize });
         const generated = bindCaseSteps(testCase, observed);
         diagnostics = generated.diagnostics;
         const runnable = generated.caseDefinition;
@@ -395,7 +453,7 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
         const nativeAgc = supportsAgcMaterial(schema);
         if (material && nativeAgc) {
             agcMaterial = await applyProjectMaterial(agcMaterialEntry, {
-                material, projectPath: identity.projectPath, api, caseId: testCase.id, adapter, card, schema, ownsForm,
+                material, projectPath: identity.projectPath, platformId, api, caseId: testCase.id, adapter, card, schema, ownsForm, input,
             });
             const packageName = 'packages.android.packageName';
             const packageStep = testCase.intent.steps.find(step => step.purpose === packageName);
@@ -404,7 +462,7 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
                 const targeted = { [packageName]: packageStep.target };
                 const changedForm = await captureCaseForm(adapter, card, schema, identity, targeted, ownsForm);
                 frame = await waitFor(() => visibleForm(adapter.root));
-                const updated = await readCaseFields(frame, changedForm, schema, identity, testCase.platform, targeted);
+                const updated = await readCaseFields(frame, changedForm, schema, identity, testCase.platform, targeted, undefined, { authorize: input.authorize });
                 const rebound = bindCaseSteps({ ...testCase, intent: { ...testCase.intent, steps: [packageStep] } }, updated);
                 diagnostics.push(...rebound.diagnostics);
                 const operation = rebound.caseDefinition?.operations[0];
@@ -417,8 +475,12 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
             agcMaterial = { status: material?.required ? 'blocked' : 'skipped', reason };
             if (material?.required) throw new Error(reason);
         }
+        input.phase?.('configuration', platformId);
         configuration = await applyObservedCase({ testCase: runnable, identity, page, frame, template: observed.template, api, waitFor, ownsForm,
-            onRecovery: restore => { restoreConfiguration = restore; } });
+            gameState: () => api('game-state', [platformId]),
+            beginWrite: input.beginWrite, finishWrite: input.finishWrite,
+            authorize: input.authorize, withRestore: input.withRestore,
+            onRecovery: restore => { restoreConfiguration = restore; }, onRecheck: verify => { recheck = verify; } });
         configuration.retained = runnable.retained;
         const button = adapter.buildControl(frame).filter({ visible: true });
         const readiness = await readBuildReadiness(page, button, []);
@@ -427,24 +489,87 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
             for (const operation of runnable.operations) {
                 const { key, controlId } = operation.binding;
                 const issue = invalid.find(field => field.controlId === controlId);
-                if (issue) (configuration.fieldIssues ||= []).push({ field: key, stage: 'validation',
-                    expected: operation.target, actual: configuration.saved[key],
+                if (!issue) continue;
+                let actual = configuration.saved[key];
+                if (key === 'packages.android.packageName' || key === 'packages.google-play.packageName') {
+                    // Import and validation can rerender this field after saving.
+                    // Keep the earlier preference as separate evidence.
+                    actual = undefined;
+                    const control = frame.locator('[id=' + JSON.stringify(controlId) + ']').filter({ visible: true });
+                    if (await ownsForm() && await visibleForm(adapter.root) === frame && await control.count() === 1) {
+                        const value = await control.inputValue({ timeout: 1000 }).catch(() => undefined);
+                        if (await ownsForm() && await visibleForm(adapter.root) === frame) actual = value;
+                    }
+                }
+                (configuration.fieldIssues ||= []).push({ field: key, stage: 'validation',
+                    expected: operation.target, ...(actual !== undefined && { actual }),
                     reason: [...issue.messages, issue.validationMessage].filter(Boolean).join(' / ') || 'Builder 标记此字段无效' });
+            }
+            // In automatic mode no field is explicitly set. Attribute a native
+            // validation error only when the live control has a unique binding.
+            for (const issue of invalid) {
+                if (!issue.controlId) continue;
+                const matches = form.fields.filter(field => field.visible && field.id === issue.controlId && field.key);
+                if (matches.length !== 1 || runnable.operations.some(op => op.binding.controlId === issue.controlId)) continue;
+                (configuration.fieldIssues ||= []).push({ field: matches[0].key, stage: 'validation',
+                    reason: '沿用的 Builder 配置未通过表单校验' });
             }
             throw new Error('BUILD_FORM_BLOCKED: ' + readiness.reason);
         }
         if (!await ownsForm()) throw new Error('CASE_FORM_CHANGED');
-        const prepared = await api('prepare-build', [testCase.id]);
+        input.phase?.('before-submit', platformId);
+        const prepared = await api('prepare-build', [testCase.id, async finalCheck => {
+            if (!await ownsForm()) throw Object.assign(new Error('CASE_FORM_CHANGED'), { stopObservation: true });
+            await recheck?.();
+            if (!finalCheck) return;
+            const final = await readBuildReadiness(page, button, []);
+            if (!final.ready) {
+                // A newly reported validation error on our own form is a local
+                // rejection. A lost form, a busy panel or an unexplained lock is not.
+                const invalid = final.ui.frames.flatMap(f => f.invalid);
+                const fields = invalid.map(issue => form.fields.filter(field =>
+                    field.visible && field.key && issue.controlId && field.id === issue.controlId));
+                if (!fields.length || fields.some(matches => matches.length !== 1)
+                    || !await ownsForm() || await visibleForm(adapter.root) !== frame)
+                    throw Object.assign(new Error('BUILD_FORM_BLOCKED'), { stopObservation: true });
+                await api('guard');
+                for (const [field] of fields) (configuration.fieldIssues ||= []).push({
+                    field: field.key, stage: 'validation', reason: '提交前 Builder 表单校验未通过',
+                });
+                throw new Error('BUILD_FORM_BLOCKED');
+            }
+        }]);
         attempted = true;
+        input.phase?.('submission', platformId);
         await button.click({ noWaitAfter: true });
-        submissionReceipt = await waitForSubmittedTask({ read: () => api('build-receipts'),
+        input.phase?.('receipt', platformId);
+        submissionReceipt = await waitForSubmittedTask({ read: async () => {
+            const tasks = await api('build-receipts');
+            linkedTasks = tasks.slice(1);
+            return tasks.slice(0, 1);
+        },
             before: prepared.baselineTaskIds.map(id => ({ id })), idOf: task => task.id,
             timeoutMessage: 'BUILD_SUBMISSION_TASK_MISSING', page, privateLabels: [] });
+        await api('record-receipt', [submissionReceipt, linkedTasks]);
+        input.phase?.('task', platformId);
         receipt = await followSubmittedTask({ id: submissionReceipt.id,
             read: id => api('follow-build', [id]), onReceipt(task, linked) { receipt = task; linkedTasks = linked; } });
-        const artifactCheck = checkBuildArtifact(identity.projectPath, receipt);
+        if (submissionReceipt.outputPath && receipt.outputPath && receipt.outputPath !== submissionReceipt.outputPath)
+            throw new Error('BUILD_TASK_SCOPE_MISMATCH');
+        input.phase?.('artifact', platformId);
+        for (const { binding: { key }, target } of runnable.operations) {
+            for (const [stage, record] of [['native-admission', submissionReceipt], ['native-parameter', receipt]]) {
+                const actual = record.parameters?.[key];
+                if (!isDeepStrictEqual(actual, target)) (configuration.fieldIssues ||= []).push({
+                    field: key, stage, expected: target, ...(actual !== undefined && { actual }),
+                    reason: actual === undefined ? '未取得本任务的字段值' : '原生任务参数与显式选值不同',
+                });
+            }
+        }
+        const artifactCheck = checkBuildArtifact(identity.projectPath, receipt, prepared.webEntries);
         let reason;
         if (receipt.state !== 'success') reason = 'BUILD_TASK_FAILED';
+        else if (linkedTasks.some(task => task.state !== 'success')) reason = 'BUILD_LINKED_TASK_FAILED';
         else if (submissionReceipt.parametersMatch === false || !receipt.parametersMatch) reason = 'BUILD_TASK_PARAMETERS_CHANGED';
         else if (artifactCheck?.status === 'failed') reason = artifactCheck.reason;
         return { outcome: reason ? 'failed' : 'passed', configuration, diagnostics, task: receipt,
@@ -461,14 +586,16 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
             else (diagnostics ||= []).push(error.fieldIssue);
         }
         let restoration;
-        const configurationRestoration = error.configurationRestoration || (!attempted && restoreConfiguration
+        const configurationRestoration = error.configurationRestoration || (!attempted && !error.stopObservation && restoreConfiguration
             ? await restoreConfiguration() : undefined);
         if (!attempted && owned && !error.stopObservation && configurationRestoration?.status !== 'failed') {
             try {
-                await api('guard');
-                if (!isDeepStrictEqual(await adapter.navigation(), owned)) throw new Error('OBSERVATION_NAVIGATION_OWNERSHIP_UNCONFIRMED');
-                await restoreNavigation(adapter, initial, originalCard);
-                restoration = { status: 'passed' };
+                await (input.withRestore ?? direct)(async () => {
+                    await api('guard');
+                    if (!isDeepStrictEqual(await adapter.navigation(), owned)) throw new Error('OBSERVATION_NAVIGATION_OWNERSHIP_UNCONFIRMED');
+                    await restoreNavigation(adapter, initial, originalCard);
+                    restoration = { status: 'passed' };
+                });
             } catch (restoreError) {
                 restoration = { status: 'failed', reason: restoreError.message };
             }
@@ -477,6 +604,7 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
             || restoration?.status === 'failed' ? 'unknown' : 'blocked',
             submission: submissionReceipt ? { status: 'submitted', receipt: submissionReceipt }
                 : { status: attempted ? 'unknown' : 'not-submitted', evidence: error.details?.submission },
+            ...((error.inputRefused || configurationRestoration?.inputRefused) && { inputRefused: true, preserveWindow: true }),
             configuration, diagnostics, configurationRestoration, task: receipt || submissionReceipt,
             ...(agcMaterial && { agcMaterial }),
             ...(linkedTasks.length && { linkedTasks }),

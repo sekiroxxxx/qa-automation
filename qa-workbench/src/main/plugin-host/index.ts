@@ -1,4 +1,5 @@
 import { mkdir, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { dirname, resolve, join, relative, isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -17,6 +18,15 @@ import {
   taskSchema,
   taskRefSchema,
   recordSchema,
+  draftScopeSchema,
+  startRefSchema,
+  parseStartResolution,
+  caseTargetIds,
+  taskDetailSchema,
+  reusableDiscoverySchema,
+  type StartRef,
+  type StartResolution,
+  type DraftScope,
   type AutomationPlugin,
   type PluginDescriptor,
   type TaskRequest,
@@ -26,6 +36,23 @@ import {
   type TaskDetail,
 } from "@qa/automation-contracts";
 import { readJson, atomicWrite, json } from "../files.js";
+import {
+  IntentWriteError,
+  StartLedger,
+  startRef,
+  checkOrigin,
+  digest,
+  matchesRecord,
+  unknownStart,
+  type StartSnapshot,
+} from "./start-ledger.js";
+import {
+  previewContextSchema,
+  confirmationSchema,
+  controlContextSchema,
+  preparationContextSchema,
+  type HostTaskDetail,
+} from "../../shared/automationHost.js";
 import {
   accountResults,
   hasFinalReport,
@@ -38,8 +65,37 @@ import {
 } from "./result-accounting.js";
 
 import { discoveryFileIssues } from "./automatic-accounting.js";
+import { SessionAccess } from "./session-access.js";
 
 export class PluginHost {
+  readonly hostId = randomUUID();
+  private readonly sessions = new SessionAccess(this.hostId);
+  private readonly ledger: StartLedger;
+  private readonly pluginEntries = new Map<string, string>();
+  private readonly drafts = new Map<
+    string,
+    { inputRev: number; previewKey?: string }
+  >();
+  private readonly starting = new Map<string, Promise<AutomationTask>>();
+  private readonly active = new Map<
+    string,
+    StartSnapshot & { admittedUses?: AutomationTask["targetUses"] }
+  >();
+  private readonly unlinked = new Map<string, StartResolution>();
+  // A failed publication has no durable route. Only this host's cancelled
+  // confirmation can supply negative evidence, never task authority.
+  private readonly cancellations = new Map<
+    string,
+    {
+      plugin: AutomationPlugin;
+      rejection?: Extract<StartResolution, { status: "not-accepted" }>;
+    }
+  >();
+  private readonly issued = new Set<string>();
+  private readonly attempted = new Set<string>();
+  private readonly unsettled = new Set<string>();
+  private closing = false;
+  private operations = 0;
   private plugins = new Map<string, AutomationPlugin>();
   private descriptors: PluginDescriptor[] = [];
   private errors: string[] = [];
@@ -58,11 +114,7 @@ export class PluginHost {
   >();
   private previews = new Map<
     string,
-    {
-      requestId: string;
-      chainId: string;
-      collectionId: string;
-      canStart: boolean;
+    StartSnapshot & {
       scope?: ConfirmedScope;
     }
   >();
@@ -74,7 +126,12 @@ export class PluginHost {
       nodePath: string;
       outputDirectories?: string[];
     },
-  ) {}
+  ) {
+    this.ledger = new StartLedger(options.dataDirectory);
+  }
+  private ready() {
+    if (this.closing) throw new Error("宿主正在切换或退出，请刷新后重试");
+  }
   async load() {
     this.descriptors = [];
     this.errors = [];
@@ -135,6 +192,16 @@ export class PluginHost {
           throw new Error("插件接口不完整");
         const descriptor = pluginSchema.parse(await plugin.describe());
         if (
+          descriptor.chains.some((c) => c.supportsResolveStart) &&
+          typeof plugin.resolveStart !== "function"
+        )
+          throw new Error("链路声明支持受理核对，但缺少 resolveStart");
+        if (
+          descriptor.chains.some((c) => c.supportsDraftScope) &&
+          typeof plugin.invalidateDraft !== "function"
+        )
+          throw new Error("链路声明支持草稿隔离，但缺少 invalidateDraft");
+        if (
           descriptor.chains.some((c) => c.supportsPrepareCases) &&
           typeof plugin.prepareCases !== "function"
         )
@@ -147,6 +214,7 @@ export class PluginHost {
         if (descriptor.id !== manifest.id || this.plugins.has(descriptor.id))
           throw new Error("插件身份不匹配或重复");
         this.plugins.set(descriptor.id, plugin);
+        this.pluginEntries.set(descriptor.id, file);
         this.descriptors.push(descriptor);
       } catch (e) {
         this.errors.push(
@@ -158,6 +226,7 @@ export class PluginHost {
   }
   catalog() {
     return {
+      hostId: this.hostId,
       plugins: structuredClone(this.descriptors),
       errors: [...this.errors],
     };
@@ -192,7 +261,11 @@ export class PluginHost {
     record?: AutomationRecord,
     directory = this.directory({ pluginId: task.pluginId, taskId: task.id }),
   ): Promise<AutomationTask> {
-    if (!hasFinalReport(task)) {
+    const final =
+      record?.reportState !== undefined
+        ? record.reportState === "final"
+        : hasFinalReport(task);
+    if (!final) {
       const receipt = this.receipts.get(task.pluginId + ":" + task.id);
       const issues = receipt?.scope.automaticPlan
         ? await discoveryFileIssues(directory, task, receipt.scope, true, false)
@@ -201,6 +274,7 @@ export class PluginHost {
         task,
         receipt?.scope,
         issues.join("；") || undefined,
+        false,
       );
     }
     const project = async (scope?: ConfirmedScope, issue?: string) => {
@@ -212,6 +286,21 @@ export class PluginHost {
         );
         if (record && !record.preview.canStart)
           issues.push("归档中的自动预览未确认可开始");
+        for (const row of task.discoveries ?? []) {
+          if (
+            !row.platforms.some((p) =>
+              p.groups.some((g) => g.expectedItems.some((m) => m.reuse)),
+            )
+          )
+            continue;
+          const verified = reusableDiscoverySchema.safeParse({
+            ...row,
+            taskId: task.id,
+            requestId: task.requestId,
+          });
+          if (!verified.success)
+            issues.push("平台复用定义不匹配：" + row.targetItemId);
+        }
       } else if (task.requestedTarget.buildMode === "automatic" && !scope) {
         issues.push("自动构建缺少已确认的全平台计划");
       }
@@ -224,7 +313,7 @@ export class PluginHost {
           attached.collectionId !== task.collectionId
         )
           issues.push("随附归档与当前执行结果的轮次身份不一致");
-        else if (!hasFinalReport(attached))
+        else if (record?.reportState !== "final" && !hasFinalReport(attached))
           issues.push("随附归档尚未报告本轮终态");
         else {
           if (
@@ -232,7 +321,7 @@ export class PluginHost {
             !isDeepStrictEqual(task.discoveries, attached.discoveries)
           )
             issues.push("随附归档的平台发现清单与本轮结果不一致");
-          const audited = accountResults(attached, scope);
+          const audited = accountResults(attached, scope, undefined, final);
           if (audited !== attached)
             issues.push(
               "随附归档结果不完整：" +
@@ -240,7 +329,24 @@ export class PluginHost {
             );
         }
       }
-      return accountResults(task, scope, issues.join("；") || undefined);
+      if (record) {
+        const ref = { pluginId: task.pluginId, taskId: task.id };
+        try {
+          const origin = await this.ledger.origin(ref);
+          if (
+            origin &&
+            (!matchesRecord(record, origin) ||
+              origin.requestId !== task.requestId ||
+              origin.chainId !== task.chainId ||
+              origin.previewId !== record.preview.id ||
+              digest(record.request.target) !== digest(task.requestedTarget))
+          )
+            issues.push("归档请求、目标或预览与原确认不一致");
+        } catch (e) {
+          issues.push("正式来源核对失败：" + String(e));
+        }
+      }
+      return accountResults(task, scope, issues.join("；") || undefined, final);
     };
     const key = task.pluginId + ":" + task.id;
     let receipt = this.receipts.get(key);
@@ -325,7 +431,10 @@ export class PluginHost {
         return structuredClone(cached.task);
       const record = recordSchema.parse(await readJson(recordFile));
       recordTask = record.task;
-      if (hasFinalReport(recordTask)) {
+      if (
+        record.reportState === "final" ||
+        (!record.reportState && hasFinalReport(recordTask))
+      ) {
         const task = await this.reconcile(recordTask, record, directory);
         this.finishedSummaries.set(directory, {
           stamp,
@@ -359,7 +468,8 @@ export class PluginHost {
       .find((p) => p.id === pluginId)
       ?.chains.find((c) => c.id === chainId);
   }
-  async prepareCases(pluginId: string, input: unknown) {
+  async prepareCases(pluginId: string, input: unknown, raw?: unknown) {
+    this.ready();
     const request = prepareCasesRequestSchema.parse(input);
     const plugin = this.plugin(pluginId);
     const chain = this.chain(pluginId, request.chainId);
@@ -375,14 +485,41 @@ export class PluginHost {
         throw new Error("准备请求与目标项编号不一致");
     }
     const { targetItemId, requestId } = request;
-    const result = prepareCasesResultSchema.parse(
-      await plugin.prepareCases(request),
-    );
+    const context =
+      raw == null ? undefined : preparationContextSchema.parse(raw);
+    const owner =
+      targetItemId && requestId && context
+        ? { pluginId, chainId: request.chainId, requestId, targetItemId, draftId: context.draftId, bindingRev: context.bindingRev }
+        : undefined;
+    const scope = context
+      ? { ...context, chainId: request.chainId }
+      : undefined;
+    if (scope) {
+      const { key, ticket } = this.advance(pluginId, scope);
+      await this.starting.get(key)?.catch(() => {});
+      this.ready();
+      if (this.drafts.get(key) !== ticket) throw new Error("取例请求已过期");
+    }
+    if (owner) this.sessions.prepare(owner);
+    this.operations++;
+    let result;
+    try {
+      result = prepareCasesResultSchema.parse(
+        await plugin.prepareCases(request, scope),
+      );
+    } finally {
+      this.operations--;
+    }
     if (result.targetItemId !== targetItemId || result.requestId !== requestId)
       throw new Error("准备回报与发起的目标项或请求编号不一致");
-    return result;
+    if (owner && result.sessionRef)
+      this.sessions.complete(owner, result.sessionRef, "session");
+    if (owner && result.instanceRef)
+      this.sessions.complete(owner, result.instanceRef, "instance");
+    return context ? { ...result, hostId: this.hostId } : result;
   }
-  async setupAction(pluginId: string, input: unknown) {
+  async setupAction(pluginId: string, input: unknown, control?: unknown) {
+    this.ready();
     const request = setupActionRequestSchema.parse(input);
     const plugin = this.plugin(pluginId);
     if (
@@ -392,15 +529,46 @@ export class PluginHost {
       )
     )
       throw new Error("该链路未提供此操作");
-    return setupActionResultSchema.parse(await plugin.setupAction(request));
+    const lifecycle =
+      pluginId === "creator-build" &&
+      request.chainId === "build" &&
+      ["queryLifecycle", "recheckLifecycle", "stopPreparation"].includes(request.actionId);
+    if (lifecycle && request.actionId !== "queryLifecycle") {
+      const owner = controlContextSchema.parse(control);
+      if (owner.hostId !== this.hostId || owner.requestId !== request.input.operationId)
+        throw new Error("现场操作已过期，请刷新原请求");
+    }
+    this.operations++;
+    try {
+      return await this.sessions.invoke(
+        pluginId,
+        request,
+        control,
+        async (action) => {
+          this.ready();
+          const result = setupActionResultSchema.parse(
+            await plugin.setupAction!(action),
+          );
+          return lifecycle ? { ...result, hostId: this.hostId } : result;
+        },
+        !!this.chain(pluginId, request.chainId)?.setupActions?.some(
+          (a) => a.id === "querySession",
+        ),
+      );
+    } finally {
+      this.operations--;
+    }
   }
   private owns(task: AutomationTask) {
     return (
       this.startedRequests.get(task.pluginId + ":" + task.id) === task.requestId
     );
   }
-  private observed(task: AutomationTask): AutomationTask {
-    if (hasFinalReport(task) || this.owns(task)) return task;
+  private observed(
+    task: AutomationTask,
+    final = hasFinalReport(task),
+  ): AutomationTask {
+    if (final || this.owns(task)) return task;
     return {
       ...task,
       lifecycle: "unknown",
@@ -411,7 +579,43 @@ export class PluginHost {
       errors: [...task.errors, "仅显示上次记录，当前宿主未持有这轮任务。"],
     };
   }
-  async preview(pluginId: string, input: TaskRequest) {
+  private draftKey(pluginId: string, scope: DraftScope) {
+    return JSON.stringify([pluginId, scope.chainId, scope.draftId]);
+  }
+  private advance(pluginId: string, scope: DraftScope) {
+    const key = this.draftKey(pluginId, scope);
+    const prior = this.drafts.get(key);
+    if (prior && scope.inputRev < prior.inputRev)
+      throw new Error("草稿已更新，请重新预览");
+    if (prior?.previewKey) this.previews.delete(prior.previewKey);
+    const ticket: { inputRev: number; previewKey?: string } = {
+      inputRev: scope.inputRev,
+    };
+    this.drafts.set(key, ticket);
+    return { key, ticket };
+  }
+  async invalidateDraft(pluginId: string, raw: unknown) {
+    this.ready();
+    const scope = draftScopeSchema.parse(raw);
+    const plugin = this.plugin(pluginId);
+    const { key, ticket } = this.advance(pluginId, scope);
+    if (scope.origin?.targets)
+      this.sessions.invalidateBindings(pluginId, scope.chainId, scope.draftId, scope.origin.targets, true);
+    await this.starting.get(key)?.catch(() => {});
+    if (this.drafts.get(key) !== ticket) return;
+    this.ready();
+    await plugin.invalidateDraft?.(scope);
+  }
+  async preview(pluginId: string, input: TaskRequest, rawContext?: unknown) {
+    this.ready();
+    // Even an invalid edit revokes the previous permit for this draft. A
+    // confirmed start is already pinned and is not in the permit map.
+    const context =
+      rawContext == null ? undefined : previewContextSchema.parse(rawContext);
+    const scope = context
+      ? draftScopeSchema.parse({ ...context, chainId: input?.chainId })
+      : undefined;
+    const draft = scope ? this.advance(pluginId, scope) : undefined;
     const request = requestSchema.parse(input);
     if (
       request.collection.pluginId !== pluginId ||
@@ -432,6 +636,26 @@ export class PluginHost {
     )
       throw new Error("动态成员缺少用例修订及对应定义快照");
     const automatic = request.target.buildMode === "automatic";
+    if (
+      pluginId === "creator-build" &&
+      request.target.retainAfterBuild === true &&
+      (!chain?.supportsSessionRefs ||
+        context?.origin?.targets?.length !== 1 ||
+        Array.isArray(request.target.versionItems))
+    )
+      throw new Error("单目标保留需要唯一的已确认版本项与现场引用能力");
+    if (
+      pluginId === "creator-build" &&
+      (request.target.retainAfterBuild === true ||
+        (Array.isArray(request.target.versionItems) &&
+          request.target.versionItems.some(
+            (row) => row?.retainAfterBuild === true,
+          ))) &&
+      (!chain?.supportsTargetUses ||
+        !chain.setupActions?.some((a) => a.id === "querySession") ||
+        !chain.setupActions?.some((a) => a.id === "handoffSession"))
+    )
+      throw new Error("执行器未声明可核验的保留及交接能力");
     if (automatic && (!chain?.supportsAutomaticBuild || !chain.caseTargets))
       throw new Error("当前链路未声明自动全平台构建");
     if (request.targetDefinitions && !chain?.caseTargets)
@@ -443,9 +667,26 @@ export class PluginHost {
       !request.targetDefinitions
     )
       throw new Error("多目标请求缺少按项定义");
-    const preview = previewSchema.parse(
-      await this.plugin(pluginId).preview(structuredClone(request)),
-    );
+    const current = () => {
+      this.ready();
+      if (draft && this.drafts.get(draft.key) !== draft.ticket)
+        throw new Error("预览已过期，请使用最新草稿");
+    };
+    if (draft) await this.starting.get(draft.key)?.catch(() => {});
+    current();
+    checkOrigin(request, context, chain?.caseTargets ?? chain?.targetQueue);
+    if (scope?.origin?.targets)
+      this.sessions.invalidateBindings(pluginId, scope.chainId, scope.draftId, scope.origin.targets, false);
+    this.operations++;
+    let preview;
+    try {
+      preview = previewSchema.parse(
+        await this.plugin(pluginId).preview(structuredClone(request), scope),
+      );
+    } finally {
+      this.operations--;
+    }
+    current();
     if (
       preview.pluginId !== pluginId ||
       preview.requestId !== request.requestId ||
@@ -453,11 +694,15 @@ export class PluginHost {
     )
       throw new Error("预览不属于本次请求");
     validateGroupPlan(request, preview, chain?.caseTargets);
-    this.previews.set(pluginId + ":" + preview.id, {
-      requestId: request.requestId,
-      collectionId: request.collection.id,
-      chainId: request.chainId,
-      canStart: preview.canStart,
+    const key = pluginId + ":" + preview.id;
+    if (this.issued.has(key)) {
+      this.previews.delete(key);
+      throw new Error("执行器重复使用预览编号，请重新预览");
+    }
+    this.issued.add(key);
+    if (draft) draft.ticket.previewKey = key;
+    this.previews.set(key, {
+      ...structuredClone({ request, preview, context }),
       scope: confirmedScope(
         request,
         preview,
@@ -465,53 +710,299 @@ export class PluginHost {
         chain?.caseTargets,
       ),
     });
-    return preview;
+    return context ? { ...preview, hostId: this.hostId } : preview;
   }
-  async start(pluginId: string, previewId: string) {
-    const expected = this.previews.get(pluginId + ":" + previewId);
+  async start(pluginId: string, previewId: string, raw?: unknown) {
+    this.ready();
+    const key = pluginId + ":" + previewId;
+    const expected = this.previews.get(key);
     if (!expected) throw new Error("请先取得当前执行器的计划预览");
-    if (!expected.canStart) throw new Error("执行器未允许开始此计划");
-    // A dispatched start cannot be repeated with the same token, even if its reply is lost.
-    this.previews.delete(pluginId + ":" + previewId);
-    this.pendingStarts++;
-    try {
-      const task = this.verify(
-        taskSchema.parse(await this.plugin(pluginId).start(previewId)),
-        pluginId,
-      );
+    const { request, preview, context, scope } = expected;
+    if (!preview.canStart)
+      throw new Error(preview.reason || "执行器未允许开始此计划");
+    if (context || raw != null) {
+      const checked = confirmationSchema.safeParse(raw);
+      if (!checked.success)
+        throw new Error("缺少当前宿主的确认凭据，请重新预览");
+      const confirmation = checked.data;
       if (
-        task.requestId !== expected.requestId ||
-        task.chainId !== expected.chainId ||
-        task.collectionId !== expected.collectionId
+        !context ||
+        confirmation.hostId !== this.hostId ||
+        confirmation.chainId !== request.chainId ||
+        confirmation.requestId !== request.requestId ||
+        confirmation.draftId !== context.draftId ||
+        confirmation.inputRev !== context.inputRev
       )
-        throw new Error("启动结果与本次预览身份不一致");
-      this.startedRequests.set(pluginId + ":" + task.id, task.requestId);
-      if (expected.scope) {
-        const receipt: ScopeReceipt = {
-          pluginId,
-          pluginVersion: task.pluginVersion,
-          collectionId: task.collectionId,
-          taskId: task.id,
-          requestId: task.requestId,
-          chainId: task.chainId,
-          previewId,
-          scope: expected.scope,
-        };
-        this.receipts.set(pluginId + ":" + task.id, receipt);
-        try {
-          await atomicWrite(
-            this.receiptPath({ pluginId, taskId: task.id }),
-            json(receipt),
-          );
-        } catch (e) {
-          task.errors.push(
-            "已发起本轮任务，确认范围凭据保存失败：" + String(e),
-          );
-        }
-      }
-      return this.reconcile(task);
+        throw new Error("确认与当前宿主、草稿或预览不一致");
+    }
+    const lane = context
+      ? this.draftKey(pluginId, { ...context, chainId: request.chainId })
+      : key;
+    this.previews.delete(key);
+    this.pendingStarts++;
+    const work = this.dispatch({ request, preview, context }, scope);
+    this.starting.set(lane, work);
+    try {
+      return await work;
     } finally {
       this.pendingStarts--;
+      this.starting.delete(lane);
+    }
+  }
+
+  private async dispatch(snapshot: StartSnapshot, scope?: ConfirmedScope) {
+    const { preview, request } = snapshot;
+    const ref = startRef(preview);
+    const { pluginId, previewId } = ref;
+    const plugin = this.plugin(pluginId);
+    const descriptor = this.descriptors.find((p) => p.id === pluginId)!;
+    const chain = this.chain(pluginId, ref.chainId);
+    // Reserve the request before the first await, including when publication
+    // fails and a different preview tries to reuse the number.
+    const requestKey = pluginId + ":" + ref.requestId;
+    if (this.attempted.has(requestKey))
+      throw new Error("该请求已登记，请按原请求核对，不能重复启动");
+    this.attempted.add(requestKey);
+    plugin.beginConfirmation?.({ ...ref });
+    try {
+      await this.ledger.begin(
+        snapshot,
+        descriptor.version,
+        this.pluginEntries.get(pluginId)!,
+        this.options.outputDirectory,
+        !!chain?.supportsReportState,
+      );
+    } catch (error) {
+      if (!plugin.cancelConfirmation) throw error;
+      const key = digest(ref);
+      // A duplicate intent belongs to the original writer. Never give its
+      // cancellation a fallback route, even if the ledger later disappears.
+      const failed = error instanceof IntentWriteError;
+      let reply;
+      try {
+        reply = await plugin.cancelConfirmation({ ...ref });
+      } catch (cancelError) {
+        if (failed) this.cancellations.set(key, { plugin });
+        throw new Error(
+          String(error) + "；原确认引用释放待核对：" + String(cancelError),
+        );
+      }
+      if (failed) {
+        try {
+          const result = parseStartResolution(ref, reply);
+          if (result.status === "not-accepted")
+            this.cancellations.set(key, { plugin, rejection: result });
+          else if (result.status === "unknown")
+            this.cancellations.set(key, { plugin });
+        } catch {
+          // An inconsistent reply cannot establish a recovery route.
+        }
+      }
+      throw error;
+    }
+    this.unsettled.add(digest(ref));
+    const task = this.verify(
+      taskSchema.parse(await plugin.start(previewId)),
+      pluginId,
+    );
+    if (
+      task.requestId !== request.requestId ||
+      task.chainId !== request.chainId ||
+      task.pluginVersion !== descriptor.version ||
+      task.collectionId !== request.collection.id ||
+      digest(task.requestedTarget) !== digest(request.target)
+    )
+      throw new Error("启动结果与本次预览身份或目标不一致");
+    const key = pluginId + ":" + task.id;
+    if (
+      this.startedRequests.has(key) ||
+      (await this.imported({ pluginId, taskId: task.id }))
+    )
+      throw new Error("任务编号与已有记录冲突，不能取得控制权");
+    const result = parseStartResolution(
+      ref,
+      {
+        ...ref,
+        status: "accepted",
+        taskId: task.id,
+        ...(task.targetUses && { targetUses: task.targetUses }),
+      },
+      this.targetIds(snapshot),
+    );
+    this.unlinked.set(digest(ref), result);
+    let existing;
+    try {
+      existing = await this.ledger.origin({ pluginId, taskId: task.id });
+    } catch (error) {
+      // The executor has already acknowledged the task. Preserve its identity
+      // for reconciliation without granting control over an ambiguous ID.
+      task.errors.push("任务已受理，正式来源待核对：" + String(error));
+      return task;
+    }
+    if (
+      existing &&
+      (!isDeepStrictEqual(startRefSchema.parse(existing), ref) ||
+        existing.requestDigest !== digest(request) ||
+        existing.previewDigest !== digest(preview))
+    )
+      throw new Error("任务编号与原启动确认冲突，不能取得控制权");
+    this.startedRequests.set(key, task.requestId);
+    this.active.set(key, {
+      ...snapshot,
+      admittedUses: structuredClone(task.targetUses),
+    });
+    if (scope) {
+      const receipt: ScopeReceipt = {
+        ...ref,
+        taskId: task.id,
+        pluginVersion: task.pluginVersion,
+        collectionId: task.collectionId,
+        scope,
+      };
+      this.receipts.set(key, receipt);
+      try {
+        await atomicWrite(
+          this.receiptPath({ pluginId, taskId: task.id }),
+          json(receipt),
+        );
+      } catch (e) {
+        task.errors.push("已发起本轮任务，确认范围凭据保存失败：" + String(e));
+      }
+    }
+    try {
+      await this.ledger.settle(result);
+      this.unlinked.delete(digest(ref));
+      this.unsettled.delete(digest(ref));
+    } catch (e) {
+      task.errors.push(
+        "已发起本轮任务，启动关联保存失败，请按原请求核对：" + String(e),
+      );
+    }
+    return this.reconcile(task);
+  }
+  private targetIds({ request, preview, context }: StartSnapshot) {
+    const chain = this.chain(preview.pluginId, request.chainId);
+    const descriptor = chain?.caseTargets ?? chain?.targetQueue;
+    return descriptor && Object.hasOwn(request.target, descriptor.itemsKey)
+      ? caseTargetIds(request.target, descriptor)
+      : context?.origin?.targets?.map((t) => t.targetItemId);
+  }
+  listPendingStarts() {
+    return this.ledger.pending();
+  }
+  confirmedStart(input: unknown) {
+    return this.ledger.confirmed(startRefSchema.parse(input));
+  }
+  private async imported(ref: TaskRef) {
+    try {
+      await stat(join(this.directory(ref), ".qa-import.json"));
+      return true;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw e;
+    }
+  }
+  async resolveStart(input: unknown): Promise<StartResolution> {
+    const ref = startRefSchema.parse(input);
+    const { pluginId, chainId, requestId, previewId } = ref;
+    try {
+      const cancellation = this.cancellations.get(digest(ref));
+      const saved = await this.ledger.read(ref).catch((error) => {
+        // A file occupying the ledger directory prevents both publication
+        // and lookup. Never suppress a corrupt or conflicting ledger entry.
+        if (cancellation && error.code === "ENOTDIR") return;
+        throw error;
+      });
+      if (
+        !saved &&
+        cancellation &&
+        cancellation.plugin === this.plugin(pluginId)
+      ) {
+        const { plugin } = cancellation;
+        if (cancellation.rejection) return { ...cancellation.rejection };
+        if (
+          this.chain(pluginId, chainId)?.supportsResolveStart &&
+          plugin.resolveStart
+        ) {
+          const result = parseStartResolution(
+            ref,
+            await plugin.resolveStart(requestId, previewId),
+          );
+          // A task reported for an unpublished intent is a conflict. A
+          // later refusal cannot safely override that observation.
+          if (result.status === "accepted")
+            this.cancellations.delete(digest(ref));
+          if (result.status === "not-accepted") {
+            cancellation.rejection = result;
+            return { ...result };
+          }
+        }
+        return unknownStart(ref, "原确认取消结果待核对");
+      }
+      if (!saved)
+        return unknownStart(ref, "未找到本地启动意图，不能推断未受理");
+      if (saved.resolution.status !== "unknown") {
+        if (
+          saved.resolution.status === "accepted" &&
+          (await this.imported(saved.resolution))
+        )
+          return unknownStart(ref, "导入记录不能替代原任务");
+        this.unsettled.delete(digest(ref));
+        return saved.resolution;
+      }
+      const descriptor = this.descriptors.find((p) => p.id === pluginId);
+      if (
+        !saved.snapshot ||
+        saved.pluginVersion !== descriptor?.version ||
+        saved.entry !== this.pluginEntries.get(pluginId) ||
+        saved.output !== this.options.outputDirectory
+      )
+        return unknownStart(ref, "原执行器或输出位置已变化，请核对原记录");
+      const plugin = this.plugin(pluginId);
+      const route = this.chain(pluginId, chainId);
+      let result: StartResolution;
+      const original = this.unlinked.get(digest(ref));
+      if (original) result = original;
+      else if (route?.supportsResolveStart && plugin.resolveStart) {
+        result = parseStartResolution(
+          ref,
+          await plugin.resolveStart(requestId, previewId),
+          this.targetIds(saved.snapshot),
+        );
+      } else {
+        // v1 may only have an attached immutable request. Never use an
+        // archive discovered by scanning or a matching task number alone.
+        const rows = (await plugin.list())
+          .map((t) => taskSchema.parse(t))
+          .filter(
+            (t) =>
+              t.pluginId === pluginId &&
+              t.chainId === chainId &&
+              t.requestId === requestId,
+          );
+        if (rows.length !== 1) return unknownStart(ref, "未唯一匹配原任务");
+        const taskId = rows[0].id;
+        if (await this.imported({ pluginId, taskId }))
+          return unknownStart(ref, "导入记录不能作为受理凭据");
+        const { record } = taskDetailSchema.parse(await plugin.detail(taskId));
+        if (
+          !record ||
+          record.task.id !== taskId ||
+          !matchesRecord(record, saved)
+        )
+          return unknownStart(ref, "缺少与原请求匹配的执行器归档");
+        result = { ...ref, status: "accepted", taskId };
+      }
+      if (result.status === "accepted" && (await this.imported(result)))
+        return unknownStart(ref, "原任务号与导入记录冲突");
+      await this.ledger.settle(result);
+      if (result.status !== "unknown") {
+        this.unlinked.delete(digest(ref));
+        this.unsettled.delete(digest(ref));
+      }
+      return result;
+    } catch (error) {
+      return unknownStart(ref, "受理核对失败：" + String(error));
     }
   }
   private async readBackendTasks() {
@@ -535,9 +1026,45 @@ export class PluginHost {
       );
     if (
       this.pendingStarts ||
-      tasks.some((task) => this.owns(task) && task.lifecycle !== "finished")
+      this.operations ||
+      this.unsettled.size ||
+      tasks.some(
+        (task) =>
+          this.owns(task) &&
+          ["preparing", "running", "stopping"].includes(task.lifecycle),
+      )
     )
       throw new Error("请等待执行任务收尾后再修改设置");
+    for (const [key, request] of this.active) {
+      const task = tasks.find(
+        (t) => t.pluginId + ":" + t.id === key && this.owns(t),
+      );
+      if (!task) throw new Error("无法确认执行器的任务状态，未修改设置");
+      if (
+        task.lifecycle === "unknown" ||
+        this.chain(task.pluginId, request.preview.chainId)?.supportsReportState
+      ) {
+        const detail = await this.detail({
+          pluginId: task.pluginId,
+          taskId: task.id,
+        });
+        if (!detail.host?.archiveVerified)
+          throw new Error("请等待执行任务收尾后再修改设置");
+      }
+    }
+  }
+  async changeSettings<T>(apply: () => Promise<T>) {
+    this.ready();
+    this.closing = true;
+    try {
+      await this.assertCanChangeSettings();
+      const next = await apply();
+      await this.shutdown();
+      return next;
+    } catch (error) {
+      this.closing = false;
+      throw error;
+    }
   }
   async list(source?: "archive") {
     const tasks = new Map<string, AutomationTask>();
@@ -572,7 +1099,13 @@ export class PluginHost {
             )
               throw new Error("多个输出目录包含同一轮任务：" + key);
             this.directories.set(key, directory);
-            tasks.set(key, this.observed(task));
+            tasks.set(
+              key,
+              this.observed(
+                task,
+                this.finishedSummaries.has(directory) || hasFinalReport(task),
+              ),
+            );
           } catch (e) {
             if ((e as NodeJS.ErrnoException).code !== "ENOENT")
               errors.push(`${dir.name}/${run.name}：${String(e)}`);
@@ -592,7 +1125,7 @@ export class PluginHost {
       const key = task.pluginId + ":" + task.id,
         archived = tasks.get(key);
       if (
-        archived?.lifecycle === "finished" &&
+        archived &&
         archived.requestId === task.requestId &&
         this.finishedSummaries.has(this.directories.get(key)!)
       )
@@ -640,63 +1173,180 @@ export class PluginHost {
     errors.push(...backend.errors);
     return result();
   }
-  async detail(ref: TaskRef): Promise<TaskDetail> {
+  async detail(ref: TaskRef): Promise<HostTaskDetail> {
     ref = taskRefSchema.parse(ref);
     const key = ref.pluginId + ":" + ref.taskId;
     if (!this.directories.has(key) && !this.startedRequests.has(key))
       await this.list("archive");
-    let archiveError = "";
-    let archiveFailure: unknown;
-    // Finished archives are read directly, independent of installed plugin code.
+    const directory = this.directory(ref);
+    const imported = await this.imported(ref);
+    const issues: string[] = [];
+    let origin;
     try {
-      const record = recordSchema.parse(
-        await readJson(join(this.directory(ref), "record.json")),
-      );
-      this.verify(record.task, ref.pluginId, ref.taskId);
-      if (hasFinalReport(record.task))
-        return {
-          task: await this.reconcile(record.task, record),
-          record,
-          logs: record.logs,
-        };
-      if (!this.owns(record.task))
-        return {
-          task: this.observed(record.task),
-          record,
-          logs: record.logs,
-        };
+      if (!imported) origin = await this.ledger.origin(ref);
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
-        archiveFailure = e;
-        archiveError = "归档读取失败：" + String(e);
-      }
+      issues.push("正式来源无法读取：" + String(e));
     }
+    let record: AutomationRecord | undefined;
+    try {
+      const parsed = recordSchema.parse(
+        await readJson(join(directory, "record.json")),
+      );
+      this.verify(parsed.task, ref.pluginId, ref.taskId);
+      record = parsed;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+        issues.push("归档读取失败：" + String(error));
+    }
+    const active = this.active.get(key);
+    const explicit =
+      origin?.explicitReport ||
+      (active &&
+        this.chain(ref.pluginId, active.request.chainId)?.supportsReportState);
+    const final =
+      record &&
+      (record.reportState === "final" ||
+        (!record.reportState && !explicit && hasFinalReport(record.task)));
     const plugin = this.plugins.get(ref.pluginId);
-    if (!this.startedRequests.has(ref.pluginId + ":" + ref.taskId)) {
+    let detail: TaskDetail;
+    let live = false;
+    if (record && (final || imported || !this.owns(record.task))) {
+      detail = {
+        task: this.observed(
+          await this.reconcile(record.task, record, directory),
+          !!final,
+        ),
+        record,
+        logs: record.logs,
+        ...(record.reportState && {
+          reportState: record.reportState,
+          archive: { status: final ? "saved" : "unknown" },
+        }),
+      };
+    } else if (plugin && active && !imported) {
+      detail = await this.readPluginDetail(ref, plugin, issues.join("；"));
+      live = this.owns(detail.task);
+    } else {
       try {
         const task = this.verify(
-          taskSchema.parse(
-            await readJson(join(this.directory(ref), "task.json")),
-          ),
+          taskSchema.parse(await readJson(join(directory, "task.json"))),
           ref.pluginId,
           ref.taskId,
         );
-        if (archiveError) task.errors.push(archiveError);
-        return { task: this.observed(await this.reconcile(task)), logs: "" };
+        task.errors.push(...issues);
+        detail = {
+          task: this.observed(await this.reconcile(task, undefined, directory)),
+          logs: "",
+        };
+        try {
+          const failure = z
+            .object({
+              taskId: z.string(),
+              requestId: z.string(),
+              reason: z.string().min(1),
+            })
+            .parse(await readJson(join(directory, "archive-failure.json")));
+          if (
+            failure.taskId !== task.id ||
+            failure.requestId !== task.requestId
+          )
+            throw new Error("归档错误凭据归属不符");
+          detail.archive = { status: "failed", reason: failure.reason };
+          detail.reportState = "final";
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== "ENOENT")
+            issues.push(String(e));
+        }
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-        if (!plugin) throw archiveFailure ?? e;
+        if (
+          (e as NodeJS.ErrnoException).code !== "ENOENT" ||
+          !plugin ||
+          imported
+        )
+          throw e;
+        detail = await this.readPluginDetail(ref, plugin, issues.join("；"));
       }
     }
-    if (!plugin) throw new Error("执行器未接入");
-    return this.readPluginDetail(ref, plugin, archiveError);
+    const task = detail.task;
+    if (
+      active &&
+      (task.requestId !== active.request.requestId ||
+        task.chainId !== active.request.chainId ||
+        task.collectionId !== active.request.collection.id ||
+        digest(task.requestedTarget) !== digest(active.request.target) ||
+        task.pluginVersion !==
+          this.descriptors.find((p) => p.id === ref.pluginId)?.version)
+    )
+      issues.push("任务与当前宿主持有的启动请求不一致");
+    if (
+      origin &&
+      (task.requestId !== origin.requestId ||
+        task.chainId !== origin.chainId ||
+        task.pluginVersion !== origin.pluginVersion ||
+        (detail.record && !matchesRecord(detail.record, origin)))
+    )
+      issues.push("任务或随附归档与正式来源不一致");
+    if (task.phase.id === "incomplete-results") issues.push(task.phase.label);
+    if (explicit && record && !record.reportState && !live)
+      issues.push("缺少可核验的终报标记");
+    if (detail.archive?.status === "saved" && !final) {
+      detail.archive = { status: "unknown", reason: "尚未从任务目录核实终报" };
+    }
+    if (active && !imported && !issues.length && (live || final)) {
+      try {
+        this.sessions.observe(
+          task,
+          this.targetIds(active),
+          active.admittedUses,
+        );
+      } catch (error) {
+        issues.push("现场使用关系未核实：" + String(error));
+      }
+    }
+    const archiveVerified = Boolean(final && !imported && !issues.length);
+    if (archiveVerified && origin && record) {
+      try {
+        origin = await this.ledger.finish(origin, record);
+      } catch (e) {
+        issues.push("确认缓存收尾失败：" + String(e));
+      }
+    }
+    const canControl =
+      live &&
+      !this.closing &&
+      !issues.length &&
+      !imported &&
+      ["preparing", "running", "stopping"].includes(task.lifecycle) &&
+      detail.reportState !== "final";
+    if (!canControl) delete detail.actions;
+    if (archiveVerified && !issues.length) {
+      this.active.delete(key);
+      this.startedRequests.delete(key);
+    }
+    const host: NonNullable<HostTaskDetail["host"]> = {
+      hostId: this.hostId,
+      observedAt: new Date().toISOString(),
+      source: imported
+        ? "import"
+        : final
+          ? "archive"
+          : live
+            ? "live"
+            : "last-known",
+      archiveVerified,
+      archiveReadable: !!record,
+      canControl,
+      issues,
+      ...(origin && !issues.length && { origin }),
+    };
+    return { ...detail, host };
   }
   private async readPluginDetail(
     ref: TaskRef,
     plugin: AutomationPlugin,
     archiveError = "",
   ): Promise<TaskDetail> {
-    const detail = await plugin.detail(ref.taskId);
+    const detail = taskDetailSchema.parse(await plugin.detail(ref.taskId));
     const task = this.verify(
       taskSchema.parse(detail.task),
       ref.pluginId,
@@ -728,29 +1378,72 @@ export class PluginHost {
       task: this.observed(await this.reconcile(task, record)),
       record,
       logs: detail.logs,
+      ...(detail.reportState && { reportState: detail.reportState }),
+      ...(detail.archive && { archive: detail.archive }),
       actions,
     };
   }
-  async taskAction(ref: TaskRef, input: unknown) {
+  private async controllable(ref: TaskRef, raw?: unknown) {
+    this.ready();
+    const key = ref.pluginId + ":" + ref.taskId;
+    const snapshot = this.active.get(key);
+    if (!snapshot || !this.startedRequests.has(key))
+      throw new Error("当前宿主未持有这轮任务，不能停止或操作");
+    if (raw != null || snapshot.context) {
+      const checked = controlContextSchema.safeParse(raw);
+      if (!checked.success)
+        throw new Error("缺少本轮任务的控制凭据，请返回任务页重新核对");
+      const control = checked.data;
+      if (
+        control.hostId !== this.hostId ||
+        control.requestId !== snapshot.request.requestId
+      )
+        throw new Error("操作使用了已失效的任务身份");
+    }
+    const detail = await this.detail(ref);
+    this.ready();
+    if (!detail.host?.canControl)
+      throw new Error("当前执行状态未核实或已结束，不能操作");
+    return detail;
+  }
+  async taskAction(ref: TaskRef, input: unknown, control?: unknown) {
     ref = taskRefSchema.parse(ref);
     const request = taskActionRequestSchema.parse(input);
+    const detail = await this.controllable(ref, control);
     const plugin = this.plugin(ref.pluginId);
     if (
       !plugin.taskAction ||
-      !this.startedRequests.has(ref.pluginId + ":" + ref.taskId)
+      !detail.actions?.some(
+        (a) => a.id === request.actionId && a.targetId === request.targetId,
+      )
     )
-      throw new Error("当前宿主未持有可操作的任务");
-    // The executor atomically rechecks action availability and handles duplicate
-    // request IDs. A previously rendered button is never an execution grant.
-    await plugin.taskAction(ref.taskId, request);
+      throw new Error("当前任务未开放该项操作");
+    this.sessions.track(
+      ref.pluginId,
+      detail.task.chainId,
+      detail.task.requestId,
+      request.requestId,
+      { ref, request },
+    );
+    this.operations++;
+    try {
+      await plugin.taskAction(ref.taskId, request);
+    } finally {
+      this.operations--;
+    }
   }
-  async stop(ref: TaskRef) {
+  async stop(ref: TaskRef, control?: unknown) {
     ref = taskRefSchema.parse(ref);
-    if (!this.startedRequests.has(ref.pluginId + ":" + ref.taskId))
-      throw new Error("当前宿主未持有这轮任务，不能停止");
-    await this.plugin(ref.pluginId).stop(ref.taskId);
+    await this.controllable(ref, control);
+    this.operations++;
+    try {
+      await this.plugin(ref.pluginId).stop(ref.taskId);
+    } finally {
+      this.operations--;
+    }
   }
   async importRecord(input: unknown) {
+    this.ready();
     const record = recordSchema.parse(input);
     const existing = await this.list();
     const ref = { pluginId: record.task.pluginId, taskId: record.task.id },
@@ -770,6 +1463,7 @@ export class PluginHost {
         throw new Error("已有同编号任务目录，未替换原记录");
       throw e;
     }
+    await atomicWrite(join(directory, ".qa-import.json"), json(ref));
     await atomicWrite(join(directory, "record.json"), json(record));
     await atomicWrite(join(directory, "task.json"), json(record.task));
   }
@@ -790,6 +1484,8 @@ export class PluginHost {
     return this.directory(ref);
   }
   async shutdown() {
+    this.closing = true;
+    await Promise.allSettled(this.starting.values());
     await Promise.all([...this.plugins.values()].map((p) => p.shutdown()));
   }
 }

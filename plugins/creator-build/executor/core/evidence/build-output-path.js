@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { createHash } = require('node:crypto');
 
 function lstatIfExists(file) {
     try { return fs.lstatSync(file); }
@@ -40,10 +41,58 @@ function checkWebEntryPoint(projectPath, task) {
 
 const alipayEntry = { file: 'game.json', title: '支付宝小游戏配置' };
 
-function checkBuildArtifact(projectPath, task) {
+function fingerprint(stat) {
+    return [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join('/');
+}
+
+// Creator can allocate a sibling output directory. Remember only Web entry
+// identities, never use the newest file as a substitute for the native task.
+function captureWebEntries(projectPath, prepared) {
+    if (!['web-desktop', 'web-mobile'].includes(prepared.platformId)) return;
+    const entries = new Map();
+    const parent = path.dirname(prepared.outputPath);
+    assertProjectOutput(projectPath, prepared.outputPath);
+    if (!lstatIfExists(parent)) return entries;
+    for (const item of fs.readdirSync(parent, { withFileTypes: true })) {
+        if (!item.isDirectory()) continue;
+        const file = path.join(parent, item.name, 'index.html');
+        const stat = lstatIfExists(file);
+        if (stat?.isFile()) entries.set(file, fingerprint(stat));
+    }
+    return entries;
+}
+
+function verifyWebEntry(projectPath, task, before) {
+    const entry = checkWebEntryPoint(projectPath, task);
+    if (!before || entry?.status !== 'passed') return entry;
+    let fd;
+    try {
+        fd = fs.openSync(entry.path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+        const stat = fs.fstatSync(fd);
+        const stamp = fingerprint(stat);
+        if (before.get(entry.path) === stamp) throw new Error('BUILD_ARTIFACT_UNCHANGED');
+        if (!stat.isFile() || !stat.size || stat.size !== entry.size) throw new Error('BUILD_ARTIFACT_CHANGED');
+        const hash = createHash('sha256');
+        const chunk = Buffer.alloc(65536);
+        for (let remaining = stat.size; remaining > 0;) {
+            const count = fs.readSync(fd, chunk, 0, Math.min(chunk.length, remaining), null);
+            if (!count) throw new Error('BUILD_ARTIFACT_CHANGED');
+            hash.update(chunk.subarray(0, count));
+            remaining -= count;
+        }
+        if (fingerprint(fs.lstatSync(entry.path)) !== stamp) throw new Error('BUILD_ARTIFACT_CHANGED');
+        return { ...entry, nativeTaskId: task.id, sha256: hash.digest('hex') };
+    } catch (error) {
+        return { status: 'failed', path: entry.path, nativeTaskId: task.id, reason: error.code || error.message };
+    } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+    }
+}
+
+function checkBuildArtifact(projectPath, task, webEntries) {
     if (task.state !== 'success') return;
     const entry = task.artifactEntry ?? (task.builderPlatform === 'alipay-mini-game' ? alipayEntry : undefined);
-    if (!entry) return checkWebEntryPoint(projectPath, task);
+    if (!entry) return verifyWebEntry(projectPath, task, webEntries);
     const { file, title, required } = entry;
     const checked = inspectArtifact(projectPath, task, file);
     if (checked.status === 'failed' && required === false) checked.status = 'unknown';
@@ -64,4 +113,4 @@ function inspectArtifact(projectPath, task, relative) {
     }
 }
 
-module.exports = { assertProjectOutput, assertTaskOutput, checkWebEntryPoint, checkBuildArtifact, lstatIfExists };
+module.exports = { assertProjectOutput, assertTaskOutput, checkWebEntryPoint, checkBuildArtifact, captureWebEntries, lstatIfExists };

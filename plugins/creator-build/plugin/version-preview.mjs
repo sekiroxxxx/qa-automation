@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { newPreviewId } from '../executor/application/preview-permits.mjs';
 import { chainId, normalizeTarget, pluginId, preparePreview } from './cases.mjs';
 
 const validId = id => typeof id === 'string' && /^[a-z\d][\w.-]{0,199}$/i.test(id);
@@ -6,7 +6,7 @@ const validId = id => typeof id === 'string' && /^[a-z\d][\w.-]{0,199}$/i.test(i
 export async function previewVersions(request, makeExecution) {
     const { collection, target } = request;
     const groups = collection.groups || [];
-    const preview = { id: randomUUID(), requestId: request.requestId, pluginId, chainId, title: request.title,
+    const preview = { id: newPreviewId(chainId), requestId: request.requestId, pluginId, chainId, title: request.title,
         canStart: false, reason: '', selectedCount: groups.reduce((count, group) => count + group.members.length, 0),
         resolvedCount: 0, plannedSubmissions: 0, groups: [], items: [], expectedItems: [] };
     const versions = new Map(), targets = [];
@@ -51,6 +51,8 @@ export async function previewVersions(request, makeExecution) {
                 preview[key].push(...resolved.preview[key].map(row => ({ ...row, targetItemId })));
             }
             preview.reason ||= resolved.preview.reason;
+            for (const issue of resolved.preview.diagnostics || [])
+                (preview.diagnostics ??= []).push({ ...issue, targetItemId });
             if (resolved.preview.canStart) targets.push({ ...resolved, targetItemId });
         }
         preview.resolvedCount = preview.expectedItems.length;

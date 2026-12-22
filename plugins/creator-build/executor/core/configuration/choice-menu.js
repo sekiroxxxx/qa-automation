@@ -2,7 +2,7 @@
 
 const { UiError } = require('../execution/case-errors');
 
-async function withChoiceMenu(control, frame, key, visit) {
+async function withChoiceMenu(control, frame, key, visit, authorize) {
     if (await control.count() !== 1 || !await control.isVisible()) {
         throw new UiError('UI_CHOICES_UNAVAILABLE', 'Missing unique visible choice control: ' + key);
     }
@@ -19,11 +19,12 @@ async function withChoiceMenu(control, frame, key, visit) {
     }
 
     const selected = (await control.innerText()).trim();
-    let listbox, opened = false, picking = false, failure;
+    let listbox, association, opened = false, picking = false, failure;
     try {
+        await authorize?.();
         await control.click();
         opened = true;
-        let association = await control.getAttribute('aria-controls');
+        association = await control.getAttribute('aria-controls');
         if (!association?.trim()) {
             await control.and(frame.locator('[aria-controls]')).waitFor({ state: 'visible' });
             association = await control.getAttribute('aria-controls');
@@ -48,28 +49,45 @@ async function withChoiceMenu(control, frame, key, visit) {
             if (matches.length !== 1 || !matches[0].enabled || await option.count() !== 1 || !await option.isEnabled()) {
                 throw new UiError('UI_CHOICE_UNAVAILABLE', 'Choice must be uniquely available in the current menu: ' + key);
             }
+            await authorize?.();
             onClick();
             picking = true;
             await option.click();
         };
         return await visit({ selected, options, pick });
     } catch (error) {
-        failure = error instanceof UiError ? error
-            : new UiError('UI_CHOICE_OBSERVATION_FAILED', 'Could not inspect the rendered choices: ' + key);
+        failure = error.stopObservation || error instanceof UiError ? error
+            : new UiError(!opened ? 'UI_CHOICE_OPEN_FAILED' : !listbox ? 'UI_CHOICE_MENU_UNBOUND' :
+                'UI_CHOICE_OBSERVATION_FAILED', 'Could not inspect the rendered choices: ' + key);
+        if (!opened && await control.getAttribute('aria-expanded').catch(() => null) !== 'false')
+            failure.stopObservation = true;
         throw failure;
     } finally {
-        if (opened && !picking) {
+        if (opened && !picking && !failure?.stopObservation) {
             try {
                 if (listbox) {
                     // A tooltip can consume Escape before the menu receives it.
-                    if (await listbox.isVisible()) await control.click();
+                    if (await listbox.isVisible()) {
+                        await authorize?.();
+                        // A searchable menu can close on blur while ownership is
+                        // checked. Clicking a collapsed trigger would reopen it.
+                        if (await control.getAttribute('aria-expanded') === 'true') {
+                            if (await control.getAttribute('aria-controls') !== association)
+                                throw new Error('Choice menu changed');
+                            await control.click();
+                        }
+                    }
                     await listbox.waitFor({ state: 'hidden' });
-                } else await control.press('Escape');
+                } else {
+                    await authorize?.();
+                    await control.press('Escape');
+                }
                 if (await control.getAttribute('aria-expanded') === 'true') throw new Error('Choice menu remains open');
                 if ((await control.innerText()).trim() !== selected) {
                     throw new UiError('UI_CHOICE_INSPECTION_CHANGED_VALUE', 'Reading choices changed the selection: ' + key);
                 }
             } catch (error) {
+                if (error.stopObservation) throw error;
                 const cleanup = error instanceof UiError ? error
                     : new UiError('UI_CHOICE_MENU_RESTORE_FAILED', 'Choice inspection did not restore the menu state: ' + key);
                 cleanup.choiceCleanupError = { code: cleanup.code, message: cleanup.message };

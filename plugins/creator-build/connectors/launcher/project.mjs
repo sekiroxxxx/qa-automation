@@ -2,9 +2,27 @@ import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { LaunchError, remaining } from './common.mjs';
 
+// No binding (including after an explicit unbind) grants permission to
+// launch a second editor for the same project. Check at dispatch time only.
+export function assertProjectAvailable(host, processes, app, project) {
+  const occupied = processes.some(entry =>
+    (host.isExecutable(entry, app.executable) || /\.app\/Contents\/MacOS\/CocosCreator /.test(entry.command)) &&
+    ['--project', '--path'].some(flag => host.hasProjectArgument(entry, flag, project)));
+  if (occupied) throw new LaunchError('startup', '选定工程已有运行实例，请使用原绑定重新接入或先退出原实例');
+}
+
 export function assertProjectCreationAllowed(signal) {
   if (signal?.aborted)
     throw Object.assign(new LaunchError('project-create', '已停止，尚未发起工程创建'), { outcome: 'stopped' });
+}
+
+// The same path can point to a newly created project. Do not use mtime:
+// Creator legitimately updates the project on first open.
+export async function projectIdentity(path) {
+  const entry = await lstat(path, { bigint: true });
+  if (!entry.isDirectory() || !entry.ino || await realpath(path) !== path)
+    throw new LaunchError('project', '无法核实原始工程目录');
+  return [entry.dev, entry.ino, entry.birthtimeNs].join(':');
 }
 
 export async function readProject(input, version, { justCreated = false } = {}) {

@@ -11,7 +11,9 @@ export type AgcMaterial = z.infer<typeof materialSchema>;
 export const creatorSettingsSchema = z.object({
   projectRoot: z.string(),
   defaultTemplate: template,
-  previewScope: z.enum(["all-platforms", "selected-groups"]).optional(),
+  previewScope: z
+    .enum(["all-platforms", "selected-groups", "stable"])
+    .optional(),
   retry: z.boolean().optional(),
   ...materialSchema.shape,
 });
@@ -29,6 +31,7 @@ const dashboardVersion = z.object({
 });
 export const automaticVersionSchema = dashboardVersion.extend({
   template: template.optional(),
+  retainAfterBuild: z.boolean().optional(),
   projectPath: z.string().min(1).optional(),
   creationReceiptId: z.string().min(1).optional(),
   ...materialSchema.shape,
@@ -102,7 +105,7 @@ export function automaticBuildTarget(
 export function automaticPreviewMatches(previewTarget: Target, draft: Draft) {
   const settings = draft.creatorSettings ?? defaultCreatorSettings;
   if (
-    settings.previewScope === "selected-groups" ||
+    (settings.previewScope ?? "all-platforms") !== "all-platforms" ||
     !Array.isArray(draft.target.versionItems)
   )
     return false;
@@ -190,10 +193,23 @@ export function setAgcMaterial<T extends Draft>(
   );
 }
 
-function projectIdentity(row: Target, settings: CreatorSettings) {
+// Explicit row/single selections are applied after the dialog reset the old
+// permission. Generic retargeting must never strip the newly checked grant.
+export function setTargetMaterial<T extends Draft>(
+  draft: T,
+  itemId: string | undefined,
+  material: AgcMaterial,
+): T {
+  if (itemId !== undefined) return setAgcMaterial(draft, itemId, material);
+  const { agcServiceConfigPath, replaceAgcServiceConfig, ...target } =
+    draft.target;
+  return { ...draft, target: { ...target, ...materialValues(material) } };
+}
+
+export function projectIdentity(row: Target, settings: CreatorSettings) {
   return JSON.stringify([
     row.launchMode,
-    row.dashboardPath,
+    row.launchMode === "dashboard" ? row.dashboardPath : undefined,
     row.creatorPath,
     row.version,
     row.projectPath
@@ -229,9 +245,11 @@ export function updateAutomaticMaterials<T extends Draft>(
         override !== filePath(old?.agcServiceConfigPath) ||
         (!override && changedDefault);
       if (!newProject && !newFile) return row;
+      const cleaned = freshMaterialTarget(row);
+      if (newProject) delete cleaned.retainAfterBuild;
       if (settings.replaceAgcServiceConfig && !override)
-        return { ...row, replaceAgcServiceConfig: false };
-      return freshMaterialTarget(row);
+        return { ...cleaned, replaceAgcServiceConfig: false };
+      return cleaned;
     },
   );
 }

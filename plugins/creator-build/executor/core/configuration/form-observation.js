@@ -47,6 +47,11 @@ async function readFormPresentation(frame, controlIds) {
             return { id: control && control.id, label: labelText(labelled) || control && control.getAttribute('aria-label') || label || undefined,
                 controlType: control && (control.getAttribute('role') || (control.tagName === 'INPUT' ? control.type : control.tagName.toLowerCase())),
                 controlVisible,
+                required: control?.required === true || control?.getAttribute('aria-required') === 'true'
+                    || !!row?.querySelector('.builder-required'),
+                ...(control?.minLength >= 0 && { minLength: control.minLength }),
+                ...(control?.maxLength >= 0 && { maxLength: control.maxLength }),
+                ...(control?.pattern && { pattern: control.pattern }),
                 editable: control ? controlVisible && !control.matches(':disabled') && !readonly && !closest(control, '[aria-disabled="true"]') : undefined,
                 group: group && group.getAttribute('aria-label') || undefined,
                 visible: visible(row || control), enabled: control ? !control.disabled && control.getAttribute('aria-disabled') !== 'true' : undefined,
@@ -60,7 +65,7 @@ async function readFormPresentation(frame, controlIds) {
     return observation.fields;
 }
 
-async function readPlatformCards(frame) {
+async function readPlatformCards(frame, authorize) {
     const ready = frame.locator('.platform-card,.home-scroll,.home-scenario-coming-soon,.home-empty-platforms')
         .filter({ visible: true }).first();
     const paint = () => frame.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
@@ -85,6 +90,7 @@ async function readPlatformCards(frame) {
             if (index === owned) continue;
             if (JSON.stringify(await tabs.allTextContents()) !== JSON.stringify(labels)
                 || await tabs.nth(owned).getAttribute('aria-selected') !== 'true') throw new Error('PLATFORM_TABS_CHANGED');
+            await authorize?.();
             await tabs.nth(index).click(); owned = index;
             if (await tabs.nth(index).getAttribute('aria-selected') !== 'true') throw new Error('PLATFORM_TABS_CHANGED');
             const pageCards = await read();
@@ -103,6 +109,7 @@ async function readPlatformCards(frame) {
             if (owned !== selected[0]) {
                 if (JSON.stringify(await tabs.allTextContents()) !== JSON.stringify(labels)
                     || await tabs.nth(owned).getAttribute('aria-selected') !== 'true') throw new Error('PLATFORM_TABS_CHANGED');
+                await authorize?.();
                 await tabs.nth(selected[0]).click(); await paint();
                 if (await tabs.nth(selected[0]).getAttribute('aria-selected') !== 'true') throw new Error('PLATFORM_TABS_RESTORE_FAILED');
             }
@@ -114,16 +121,18 @@ async function readPlatformCards(frame) {
     return cards;
 }
 
-async function selectPlatformCard(frame, label) {
+async function selectPlatformCard(frame, label, authorize) {
     const cards = () => frame.locator('.platform-card').filter({ has: frame.getByText(label, { exact: true }) }).filter({ visible: true });
     const click = async () => {
         if (await cards().count() > 1) throw new Error('PLATFORM_CARD_AMBIGUOUS: ' + label);
         if (await cards().count() !== 1) return false;
+        await authorize?.();
         await cards().click(); return true;
     };
     if (await click()) return;
     const tabs = frame.locator('.home-tabs [role="tab"]').filter({ visible: true });
     for (let index = 0; index < await tabs.count(); index++) {
+        await authorize?.();
         await tabs.nth(index).click();
         await frame.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
         if (await click()) return;

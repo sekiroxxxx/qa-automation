@@ -1,0 +1,474 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { chromium } from 'playwright-core';
+import vm from 'node:vm';
+import { connectBrowser, inspectCreatorWindow, observedCreatorPage } from '../connectors/launcher/creator-session.mjs';
+import { windowObservation } from '../connectors/launcher/window-observation.mjs';
+import { setObservedCheckbox } from '../connectors/launcher/observed-controls.mjs';
+import { remaining, withDeadline } from '../connectors/launcher/common.mjs';
+
+test('the installed Playwright never answers application dialogs during attach, use or detach', async t => {
+    const endpoint = 'http://127.0.0.1:31200';
+    const url = 'ws://127.0.0.1:31200/devtools/browser/fixture';
+    const targetInfo = { targetId: 'editor', type: 'page', url: 'file:///editor.html', attached: true, browserContextId: 'main' };
+    const frame = { id: targetInfo.targetId, url: targetInfo.url, loaderId: 'load' };
+    const commands = [];
+    let socket;
+    t.mock.method(globalThis, 'fetch', async () => Response.json({ webSocketDebuggerUrl: url }));
+    const original = globalThis.WebSocket;
+    t.after(() => { globalThis.WebSocket = original; });
+    // Run the actual Chromium adapter against an in-memory editor.
+    globalThis.WebSocket = class extends EventTarget {
+        constructor(address) {
+            super();
+            assert.equal(address, url);
+            socket = this;
+            queueMicrotask(() => this.dispatchEvent(new Event('open')));
+        }
+        emit(message) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) })); }
+        dialog(type) {
+            this.emit({ sessionId: 'main', method: 'Page.javascriptDialogOpening',
+                params: { type, url: frame.url, message: 'fixture', hasBrowserHandler: true } });
+        }
+        send(raw) {
+            const { id, sessionId, method } = JSON.parse(raw);
+            commands.push(method);
+            const result = {
+                'Browser.getVersion': { product: 'Chrome/130.0.0.0', userAgent: 'Chrome/130.0.0.0' },
+                'Target.getTargetInfo': { targetInfo },
+                'Page.getFrameTree': { frameTree: { frame } },
+                'Page.createIsolatedWorld': { executionContextId: 2 },
+            }[method] ?? {};
+            setImmediate(() => {
+                if (method === 'Target.setAutoAttach' && !sessionId)
+                    this.emit({ method: 'Target.attachedToTarget', params: { sessionId: 'main', targetInfo } });
+                if (method === 'Page.createIsolatedWorld') this.dialog('confirm');
+                this.emit({ id, sessionId, result });
+            });
+        }
+        close() {
+            this.dialog('beforeunload');
+            setImmediate(() => this.dispatchEvent(new Event('close')));
+        }
+    };
+    const browser = await connectBrowser(endpoint, Date.now() + 3000);
+    assert.equal(browser.contexts()[0].pages()[0].url(), frame.url);
+    socket.dialog('beforeunload');
+    socket.dialog('confirm');
+    await new Promise(resolve => setImmediate(resolve));
+    await browser.close();
+    assert.ok(commands.includes('Page.createIsolatedWorld'));
+    assert.ok(!commands.includes('Page.handleJavaScriptDialog'));
+    assert.ok(!commands.includes('Browser.close'));
+});
+
+test('readiness and CDP timeouts identify the phase without assuming an expired login', async () => {
+    assert.throws(() => remaining(Date.now() - 1, 'editor-ready'), error =>
+        error.code === 'LAUNCH_TIMEOUT' && error.stage === 'editor-ready' && /编辑器就绪/.test(error.message) &&
+        !/登录|过期/.test(error.message));
+    await assert.rejects(withDeadline(() => new Promise(() => {}), Date.now() + 30, 'cdp-endpoint'),
+        error => error.code === 'LAUNCH_TIMEOUT' && /调试连接/.test(error.message));
+});
+
+function renderer() {
+    const events = new Map(), modal = { visible: false };
+    const context = vm.createContext({
+        crypto,
+        document: { readyState: 'complete', querySelectorAll(selector) {
+            return modal.visible && selector.includes('dialog') ? [{ getClientRects: () => [1] }] : [];
+        } },
+        window: {
+            addEventListener(name, callback) { events.set(name, callback); },
+            removeEventListener(name, callback) { if (events.get(name) === callback) events.delete(name); },
+        },
+    });
+    const frame = {
+        isDetached: () => false,
+        evaluate(fn, input) { return vm.runInContext('(' + fn.toString() + ')', context)(input); },
+    };
+    return { frame, events, modal, window: context.window, context };
+}
+
+function fixture() {
+    const frames = [renderer(), renderer()];
+    const page = { url: () => 'controlled', mainFrame: () => frames[0].frame, frames: () => frames.map(item => item.frame) };
+    const context = Object.assign(new EventEmitter(), {
+        pages: () => [page],
+        exposeBinding(key, fn) {
+            for (const item of frames) item.window[key] = async () => fn({});
+        },
+        addInitScript() {},
+    });
+    const browser = { contexts: () => [context] };
+    page.context = () => context;
+    const monitor = windowObservation(url => url === 'controlled', { childFrames: true });
+    return { frames, browser, page, active: { browser, page }, monitor };
+}
+
+test('Creator 3 guards the editor and current Builder without inspecting background targets', async () => {
+    const { frames, browser, active, monitor } = fixture();
+    const context = browser.contexts()[0];
+    const builder = renderer();
+    const page = { url: () => 'controlled', mainFrame: () => builder.frame, frames: () => [builder.frame] };
+    const original = context.pages;
+    context.pages = () => [...original(), page,
+        { url: () => 'worker', mainFrame: () => assert.fail('unrelated target was inspected') }];
+    await monitor.begin(active);
+    assert.deepEqual((await monitor.inspect(active)).reasons, []);
+    builder.events.get('keydown')({ isTrusted: true, type: 'keydown', key: 'Tab' });
+    assert.deepEqual((await monitor.inspect(active)).reasons, []);
+    builder.events.get('input')({ isTrusted: true });
+    assert.deepEqual((await monitor.inspect(active)).reasons, ['input-observed']);
+    await monitor.remove(active);
+    assert.equal(frames[0].events.size, 0);
+});
+
+test('local dialog and unavailable editor are protected; a new clean document is verified currently', async () => {
+    const { frames, active, monitor } = fixture();
+    await monitor.begin(active);
+    frames[0].modal.visible = true;
+    const modal = await monitor.inspect(active);
+    assert.deepEqual(modal.reasons, ['modal-visible']);
+    assert.equal(modal.loginPending, true);
+    assert.equal(modal.safeToClose, false);
+    frames[0].modal.visible = false;
+    const original = frames[0].frame.evaluate;
+    frames[0].frame.evaluate = () => { throw new Error('unavailable'); };
+    assert.deepEqual((await monitor.inspect(active)).reasons, ['frame-unreadable']);
+    frames[0].frame.evaluate = original;
+    assert.equal((await monitor.inspect(active)).safeToClose, true);
+    // Ordinary reattachment to the same renderer leaves both capabilities intact.
+    await monitor.begin(active);
+    assert.equal((await monitor.inspect(active)).safeToClose, true);
+    frames[0] = renderer();
+    const changed = await monitor.inspect(active);
+    assert.deepEqual(changed.reasons, []);
+    assert.equal(changed.safeToClose, true);
+    assert.ok(frames[0].events.has('input'));
+    assert.equal((await monitor.inspect(active)).safeToClose, true);
+});
+
+test('Creator 3 rechecks native scene edits before cleanup without opening panels or weakening input protection', async () => {
+    const { frames, active, monitor } = fixture();
+    await monitor.begin(active);
+    const calls = [];
+    let dirty = false, open = true;
+    const query = { public: true, methods: ['default.query-dirty'] };
+    const Editor = {
+        Package: { getPackages: () => [{ info: { contributions: { messages: { 'query-dirty': query } } } }] },
+        Panel: { has: async name => open && name === 'scene' },
+        Message: { request(...args) { calls.push(args); return dirty; } },
+    };
+    active.page.evaluate = (fn, arg) => vm.runInNewContext('(' + fn + ')', { Editor })(arg);
+    const inspect = (version = '3.8.8', timeout = 1000) =>
+        inspectCreatorWindow(active, version, monitor, Date.now() + timeout);
+    assert.equal((await inspect('2.4.12')).safeToClose, true);
+    assert.equal((await inspect()).safeToClose, true);
+    dirty = true;
+    assert.deepEqual((await inspect()).reasons, ['modified']);
+    assert.deepEqual(calls, [['scene', 'query-dirty'], ['scene', 'query-dirty']]);
+    open = false;
+    assert.deepEqual((await inspect()).reasons, []);
+    assert.equal((await inspect()).safeToClose, true);
+    open = true;
+    query.public = false;
+    assert.deepEqual((await inspect('3.7.2')).reasons, []);
+    assert.equal((await inspect('3.7.2')).safeToClose, true);
+    assert.equal(calls.length, 2);
+    query.public = true;
+    dirty = 'false';
+    assert.deepEqual((await inspect()).reasons, []);
+    assert.equal((await inspect()).safeToClose, true);
+    dirty = new Promise(() => {});
+    assert.deepEqual((await inspect('3.8.8', 35)).reasons, []);
+    dirty = false;
+    frames[0].modal.visible = true;
+    frames[1].events.get('input')({ isTrusted: true });
+    assert.deepEqual((await inspect()).reasons, ['input-observed', 'modal-visible']);
+});
+
+test('only renderer entries in the verified application layout qualify for observation', {
+    skip: process.platform !== 'darwin',
+}, () => {
+    const appPath = '/Applications/Creator.app';
+    const check = (version, path) => observedCreatorPage('file://' + appPath + '/Contents/Resources/' + path, { appPath, version });
+    for (const version of ['2.4.12', '2.4.14']) {
+        for (const path of ['app.asar/editor/index.html', 'static/window.html'])
+            assert.ok(check(version, path));
+        assert.equal(check(version, 'unrelated/static/window.html'), false);
+    }
+    for (const version of ['3.8.7', '3.8.8']) {
+        for (const name of ['main', 'sub'])
+            assert.ok(check(version, 'app.asar/node_modules/@editor/creator/static/windows/' + name + '.html#panel'));
+        assert.equal(check(version, 'app.asar/node_modules/@base/electron-worker/static/worker.html'), false);
+        assert.equal(check(version, 'app.asar/node_modules/@editor/creator/static/windows/blank.html'), false);
+        assert.equal(check(version, 'static/general-worker.html'), false);
+        assert.equal(check(version, 'other/static/windows/sub.html'), false);
+    }
+});
+
+test('window activation alone never blocks reuse, an edit in a child frame does', async () => {
+    const { frames, browser, monitor, active } = fixture();
+    await monitor.begin(active);
+    assert.equal((await monitor.inspect(active)).safeToClose, true);
+    assert.ok(!frames[0].events.has('focus'));
+    frames[1].events.get('input')({ isTrusted: false });
+    assert.equal((await monitor.inspect(active)).safeToClose, true);
+    const event = { isTrusted: true, get data() { assert.fail('input content must not be read'); } };
+    frames[1].events.get('input')(event);
+    assert.deepEqual((await monitor.inspect(active)).reasons, ['input-observed']);
+    await monitor.begin(active);
+    assert.equal((await monitor.inspect(active)).safeToClose, false);
+    await monitor.remove(active);
+    for (const { events } of frames) assert.equal(events.size, 0);
+});
+
+// Model the renderer's native edit synchronously. Actual Chromium event
+// ordering and Creator form persistence are checked separately by QA.
+for (const mode of ['text', 'number', 'extra-input', 'manual-before', 'manual-after', 'lost-result',
+    'overlay', 'checkbox-overlay', 'lost-write', 'missing-reply']) {
+    const lifecycleCase = ['overlay', 'checkbox-overlay', 'lost-write', 'missing-reply'].includes(mode);
+    test((lifecycleCase ? 'R12' : 'R6') + ': control-local input attribution: ' + mode, async t => {
+        const { applyObservedCase } = await import('../executor/core/configuration/apply-observed-case.js');
+        const { assertInteractive } = await import('../executor/lifecycle.mjs');
+        const { frames, browser, monitor, active } = fixture();
+        const { frame, context, events } = frames[0];
+        const page = browser.contexts()[0].pages()[0];
+        page.context = () => browser.contexts()[0];
+        const number = mode === 'number', before = number ? 1 : 'old', target = number ? 23 : 'new';
+        let saved = before, edits = 0;
+        const fire = (type, node) => events.get(type)({ type, isTrusted: true, composedPath: () => [node] });
+        const { document } = context;
+        context.HTMLInputElement = class {};
+        const input = Object.assign(new context.HTMLInputElement(), {
+            ownerDocument: document, getRootNode: () => document, isConnected: true,
+            getBoundingClientRect: () => ({ x: 0, y: 0, width: 20, height: 20 }),
+            closest: () => null, matches: () => false, type: number ? 'number' : 'text', value: String(before),
+            focus() { document.activeElement = this; }, select() {},
+            blur() { fire('change', this); saved = number ? Number(this.value) : this.value; },
+        });
+        const checkbox = mode === 'checkbox-overlay';
+        if (checkbox) Object.assign(input, { type: 'checkbox', checked: true });
+        document.elementFromPoint = () => mode.endsWith('overlay') ? {} : input;
+        document.execCommand = (command, _, value) => {
+            assert.equal(command, 'insertText');
+            input.value = value;
+            edits++;
+            fire('input', input);
+            if (mode === 'extra-input') fire('input', {});
+            return true;
+        };
+        const handle = {
+            ownerFrame: () => ({ parentFrame: () => null }), boundingBox: () => input.getBoundingClientRect(),
+            isVisible: () => true, isEnabled: () => true, scrollIntoViewIfNeeded() {}, waitForElementState() {},
+            async evaluate(fn, args) {
+                const ok = vm.runInContext('(' + fn.toString() + ')', context)(input, args);
+                if (mode === 'lost-result' || mode === 'lost-write') throw new Error('lost');
+                if (mode === 'missing-reply') return undefined;
+                return ok;
+            },
+            async dispose() {},
+        };
+        const control = { filter() { return this; }, count: () => 1, isVisible: () => true, isEnabled: () => true,
+            page: () => page, elementHandle: () => handle, inputValue: () => input.value,
+            fill: () => assert.fail('unexpected fallback') };
+        await monitor.begin(active);
+        const check = () => assertInteractive({ inspectWindow: () => monitor.inspect(active) });
+        if (lifecycleCase) {
+            const { Lifecycle } = await import('../executor/lifecycle.mjs');
+            const { observeBuilder } = await import('../executor/core/execution/builder-observation.js');
+            const { executionHold } = await import('../executor/core/execution/dispatch-order.js');
+            const { executionEvidence } = await import('../executor/recovery.mjs');
+            const dir = await mkdtemp(join(tmpdir(), 'input-refusal-'));
+            t.after(() => rm(dir, { recursive: true, force: true }));
+            const life = new Lifecycle(dir), key = checkbox ? 'md5Cache' : 'name';
+            const platform = { platformId: 'web-desktop', categoryId: 'native' };
+            const fields = [{ id: key, key, visible: true, editable: true, controlType: input.type }];
+            const root = { childFrames: () => [], locator: () => ({ ...control,
+                evaluateAll: () => ({ fields }), isChecked: () => input.checked,
+                setChecked: () => assert.fail('unobserved fallback') }) };
+            let report;
+            await life.run('op', async () => {
+                report = await observeBuilder({
+                    host: { version: '3.8.8', projectPath: dir, os: 'darwin', builderUiVersion: '1', builderWebVersion: '1' },
+                    view: { root }, guardInteraction: check,
+                    selections: [{ platform, steps: [checkbox ? { purpose: 'md5', target: false } : { purpose: 'name', target }] }],
+                    builder: { getSupportedPlatforms: () => [platform.platformId],
+                        getPlatformBuildSchema: () => ({ common: { properties: { [key]: { type: checkbox ? 'boolean' : 'string' } } },
+                            platformOptions: { plugins: [] } }), preferences: { get: () => ({ [key]: checkbox ? true : saved }) } },
+                    readCatalog: () => ({ catalog: { categories: [{ id: 'native' }],
+                        platforms: [{ id: platform.platformId, categoryId: 'native', title: 'Web' }] } }),
+                    createNavigationAdapter: () => ({ root, navigation: () => ({ route: 'form', category: 'native' }),
+                        platformId: entry => entry.id, isForm: () => true, bindForm: () => ({ status: 'read', fields }) }),
+                    readQueue: () => ({ tasks: [], free: true }),
+                    readNative: () => ({ idle: true, count: 0, taskRecords: {}, records: {} }),
+                    run: { id: 'test' }, build: { preflight() {}, prepare() { assert.fail('unexpected build'); } },
+                    onStage(stage, pendingWrite) { life.stage(stage, { pendingWrite }); },
+                });
+                const reason = executionHold(report);
+                if (reason) life.hold(reason, executionEvidence(report));
+            });
+            const restarted = new Lifecycle(dir);
+            assert.equal(report.buildSubmitted, false);
+            if (mode.endsWith('overlay')) {
+                assert.equal(report.execution.cases[0].inputRefused, true, JSON.stringify(report.execution));
+                assert.equal(report.detachOnly, true);
+                assert.equal(report.configurationPending, undefined);
+                assert.equal(document.activeElement, undefined);
+                assert.equal(edits, 0);
+                assert.equal(saved, before);
+                assert.deepEqual(life.snapshot(), []);
+                assert.deepEqual(restarted.snapshot(), []);
+            } else {
+                assert.equal(edits, 1);
+                assert.equal(report.configurationPending, true);
+                assert.deepEqual(restarted.snapshot().map(row => row.stage), ['configuration']);
+            }
+            return monitor.remove(active);
+        }
+        if (mode === 'manual-before') fire('keydown', input);
+        const run = () => applyObservedCase({ identity: { adapter: 'creator3' }, authorize: check,
+            testCase: { platform: { platformId: 'web' }, requirements: [], operations: [{
+                purpose: 'name', binding: { controlId: 'name', key: 'name' }, before, target,
+            }] }, template: { name: { type: number ? 'number' : 'string', control: 'text' } },
+            ownsForm: async () => true, frame: { locator: () => control },
+            waitFor: async read => assert.ok(await read()), api: async () => ({ name: saved }) });
+        if (['extra-input', 'manual-before', 'lost-result'].includes(mode)) await assert.rejects(run());
+        else assert.equal((await run()).saved.name, target);
+        if (mode === 'manual-after') fire('keydown', input);
+        if (['text', 'number'].includes(mode)) await check();
+        else await assert.rejects(check());
+        assert.equal(edits, mode === 'manual-before' ? 0 : 1);
+        await monitor.remove(active);
+    });
+}
+
+test('late Builder documents, checkbox attribution and input continuity across CDP connections', {
+    skip: !process.env.CREATOR_TEST_BROWSER && 'Set CREATOR_TEST_BROWSER for the isolated headless fixture',
+}, async t => {
+    const root = await mkdtemp(join(tmpdir(), 'creator-monitor-'));
+    let browser;
+    const peer = await chromium.launchPersistentContext(root, {
+        headless: true, executablePath: process.env.CREATOR_TEST_BROWSER, args: ['--remote-debugging-port=0'],
+    });
+    t.after(async () => {
+        await browser?.close();
+        await peer.close();
+        await rm(root, { recursive: true, force: true });
+    });
+    const port = (await readFile(join(root, 'DevToolsActivePort'), 'utf8')).split('\n')[0];
+    const endpoint = 'http://127.0.0.1:' + port;
+    const { webSocketDebuggerUrl: socket } = await (await fetch(endpoint + '/json/version')).json();
+    const connect = () => chromium.connectOverCDP(socket, { noDefaults: true });
+    const url = pathToFileURL(join(root, 'editor.html')).href;
+    await writeFile(join(root, 'editor.html'), '<input type="checkbox"><input type="checkbox">');
+    const main = peer.pages()[0];
+    await main.goto(url);
+    browser = await connect();
+    const matches = href => href === url || href === url + '#panel';
+    const monitor = windowObservation(matches, { childFrames: true, entries: () => [url] });
+    const current = () => ({ browser, page: browser.contexts()[0].pages().find(page => page.url() === url) });
+    const attach = async () => {
+        await monitor.begin(current());
+        return current().page;
+    };
+    const verify = async count => {
+        // Check readiness on the observing CDP client, not the peer that
+        // created the document. Their load notifications are independent.
+        const frames = browser.contexts()[0].pages().flatMap(page => page.frames());
+        await Promise.all(frames.map(frame => frame.locator('input').first().waitFor({ timeout: 2000 })));
+        const result = await monitor.inspect(current());
+        assert.equal(frames.length, count);
+        assert.deepEqual(result.reasons, []);
+    };
+    const detach = async () => {
+        await browser.close();
+    };
+    let page = await attach();
+    await verify(1);
+    const addFrame = () => main.evaluate(() => new Promise(resolve => {
+        const child = document.createElement('iframe');
+        child.onload = () => resolve();
+        child.src = location.href;
+        document.body.append(child);
+    }));
+    await addFrame();
+    await verify(2);
+    await detach();
+    browser = await connect();
+    page = await attach();
+    const panel = await peer.newPage();
+    await panel.goto(url + '#panel');
+    await addFrame();
+    await verify(4);
+    await panel.reload();
+    await verify(4);
+    const checkbox = page.frameLocator('iframe').first().locator('input').first();
+    await main.evaluate(() => {
+        const cover = document.body.appendChild(document.createElement('div'));
+        cover.style = 'position:fixed;inset:0;background:black;z-index:10';
+    });
+    assert.equal(await setObservedCheckbox(checkbox, false, true), false);
+    assert.equal(await checkbox.isChecked(), false);
+    await main.locator('div').evaluate(node => node.remove());
+    await checkbox.evaluate(input => {
+        window.clicks = 0;
+        window.addEventListener('click', () => window.clicks++, true);
+    });
+    assert.equal(await setObservedCheckbox(checkbox, false, true), true);
+    assert.equal(await setObservedCheckbox(checkbox, false, true), false);
+    assert.equal(await checkbox.evaluate(() => window.clicks), 1);
+    // Creator 2's native checkbox is inside an open DIV shadow root.
+    // Its trusted change does not reach the window capture listener.
+    await checkbox.evaluate(() => {
+        const root = document.body.appendChild(document.createElement('div')).attachShadow({ mode: 'open' });
+        root.innerHTML = '<input id="md5" type="checkbox" checked>';
+        window.activation = [];
+        for (const type of ['click', 'input', 'change'])
+            root.addEventListener(type, event => window.activation.push([type, event.isTrusted, event.composed]), true);
+        const cover = document.body.appendChild(document.createElement('div'));
+        cover.id = 'cover';
+        cover.style = 'position:fixed;inset:0;background:black;z-index:10';
+    });
+    const shadow = page.frameLocator('iframe').first().locator('#md5');
+    assert.equal(await setObservedCheckbox(shadow, true, false), false);
+    assert.equal(await shadow.isChecked(), true);
+    await shadow.evaluate(() => document.querySelector('#cover').remove());
+    assert.equal(await setObservedCheckbox(shadow, true, false), true);
+    assert.equal(await shadow.isChecked(), false);
+    assert.equal(await setObservedCheckbox(shadow, true, false), false);
+    assert.deepEqual(await shadow.evaluate(() => window.activation),
+        [['click', false, true], ['input', true, true], ['change', true, false]]);
+    await verify(4);
+    await panel.evaluate(() => {
+        const marker = document.body.appendChild(document.createElement('dialog'));
+        marker.dataset.dirty = 'true';
+        marker.showModal();
+    });
+    const replaced = await monitor.inspect(current());
+    assert.ok(replaced.reasons.includes('modified') && replaced.reasons.includes('modal-visible'));
+    await panel.locator('dialog').evaluate(node => node.remove());
+    await checkbox.evaluate(input => { input.disabled = true; });
+    assert.equal(await setObservedCheckbox(checkbox, true, false), false);
+    await checkbox.evaluate(input => { input.disabled = false; });
+    await checkbox.evaluate(input => input.addEventListener('click', () => input.nextElementSibling.click()));
+    await assert.rejects(setObservedCheckbox(checkbox, true, false), { inputPerformed: true });
+    await main.evaluate(() => document.querySelector('iframe').remove());
+    assert.ok((await monitor.inspect(current())).reasons.includes('input-observed'));
+    await monitor.remove(current());
+
+    const next = windowObservation(matches, { childFrames: true, entries: () => [url] });
+    await next.begin(current());
+    assert.deepEqual((await next.inspect(current())).reasons, []);
+    await browser.close();
+    await main.locator('input').first().setChecked(true);
+    browser = await connect();
+    await next.begin(current());
+    assert.ok((await next.inspect(current())).reasons.includes('input-observed'));
+    await next.remove(current());
+});

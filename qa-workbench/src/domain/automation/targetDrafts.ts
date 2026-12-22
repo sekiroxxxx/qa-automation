@@ -21,6 +21,7 @@ export const targetCaseDraftSchema = z.object({
   targetItemId: z.string().min(1),
   definitions: z.array(caseSchema),
   preparedFingerprint: z.string().optional(),
+  toolsChanged: z.boolean().optional(),
   attempt: attemptSchema.optional(),
   replacement: z.array(caseSchema).optional(),
 });
@@ -31,6 +32,7 @@ type TargetDraftState = {
   collection: Collection;
   caseTargets?: CaseTargets;
   targetDrafts?: TargetCaseDraft[];
+  excluded?: string[];
 };
 
 export function caseTargetRows(
@@ -43,8 +45,12 @@ export function caseTargetRows(
 export function targetFingerprint(target: Target, pluginId?: string): string {
   // These are run inputs. Neither is used by the Creator catalog reader.
   if (pluginId === "creator-build") {
-    const { agcServiceConfigPath, replaceAgcServiceConfig, ...catalogTarget } =
-      target;
+    const {
+      agcServiceConfigPath,
+      replaceAgcServiceConfig,
+      retainAfterBuild,
+      ...catalogTarget
+    } = target;
     target = catalogTarget;
   }
   return JSON.stringify(target, (_key, value) => {
@@ -208,6 +214,7 @@ export function receiveTargetPreparation<T extends TargetDraftState>(
   };
   if (result.status === "failed")
     return replaceBucket(draft, { ...bucket, attempt });
+  const { toolsChanged, ...observed } = bucket;
   const members =
     draft.collection.groups
       ?.filter((g) => g.targetItemId === bucket.targetItemId)
@@ -221,16 +228,17 @@ export function receiveTargetPreparation<T extends TargetDraftState>(
     draft,
     compatible
       ? {
-          ...bucket,
+          ...observed,
           attempt,
           definitions: result.definitions,
           preparedFingerprint: attempt.fingerprint,
           replacement: undefined,
         }
-      : { ...bucket, attempt, replacement: result.definitions },
+      : { ...observed, attempt, replacement: result.definitions },
   );
 }
-/** Explicitly accept a changed catalog and clear the selections for that target only. */
+/** Explicit adoption changes only the incompatible selected members. A
+ * missing excluded group stays editable against its original definition. */
 export function adoptTargetPreparation<T extends TargetDraftState>(
   draft: T,
   descriptor: CaseTargets,
@@ -248,29 +256,72 @@ export function adoptTargetPreparation<T extends TargetDraftState>(
       targetFingerprint(target, draft.collection.pluginId)
   )
     return draft;
+  const candidate = bucket.replacement;
+  const excluded = new Set(draft.excluded);
+  const missing = (member: Collection["cases"][number]) =>
+    !candidate.some(
+      (d) => d.id === member.caseId && d.revision === member.caseRevision,
+    );
+  const groups = draft.collection.groups?.map((group) => {
+    if (group.targetItemId !== targetItemId || excluded.has(group.groupId))
+      return group;
+    return { ...group, members: group.members.filter((m) => !missing(m)) };
+  });
+  const retained =
+    groups
+      ?.filter((g) => g.targetItemId === targetItemId)
+      .flatMap((g) => g.members)
+      .filter(missing) ?? [];
+  const old = bucket.definitions.filter((d) =>
+    retained.some((m) => m.caseId === d.id && m.caseRevision === d.revision),
+  );
   const next = replaceBucket(draft, {
     ...bucket,
-    definitions: bucket.replacement,
+    definitions: [
+      ...candidate.filter((d) => !old.some((o) => o.id === d.id)),
+      ...old,
+    ],
     preparedFingerprint: bucket.attempt.fingerprint,
-    replacement: undefined,
+    replacement: retained.length ? candidate : undefined,
   });
-  return {
-    ...next,
-    collection: {
-      ...draft.collection,
-      groups: draft.collection.groups?.map((g) =>
-        g.targetItemId === targetItemId ? { ...g, members: [] } : g,
-      ),
-    },
-  };
+  return { ...next, collection: { ...draft.collection, groups } };
 }
+
+/** Only an observed catalog for this target may authorize the selected scope. */
+export function currentCatalog(
+  bucket: TargetCaseDraft | undefined,
+  fingerprint: string,
+  label: string,
+) {
+  const attempt = bucket?.attempt;
+  if (
+    !bucket ||
+    (attempt &&
+      (attempt.fingerprint !== fingerprint ||
+        !attempt.status ||
+        attempt.status === "failed")) ||
+    (bucket.replacement ? !attempt : bucket.preparedFingerprint !== fingerprint)
+  ) {
+    throw new Error("请先取得并确认当前目标的用例：" + label);
+  }
+  return bucket.replacement ?? bucket.definitions;
+}
+
 /** Preserve cached options in the draft; send only selected revisions to preview. */
 export function targetDefinitionsForPreview(
   draft: TargetDraftState,
   descriptor: CaseTargets,
+  reportMissingByGroup = false,
 ) {
   return caseTargetRows(draft.target, descriptor).map((row) => {
     const targetItemId = row[descriptor.itemIdKey] as string;
+    const label =
+      typeof row.version === "string"
+        ? "Creator " +
+          row.version +
+          " · " +
+          String(row.projectPath ?? "未选择工程")
+        : targetItemId;
     const members =
       draft.collection.groups
         ?.filter((g) => g.targetItemId === targetItemId)
@@ -282,19 +333,19 @@ export function targetDefinitionsForPreview(
       (d) => d.targetItemId === targetItemId,
     );
     const fingerprint = targetFingerprint(row, draft.collection.pluginId);
+    // A failed attempt invalidates this target's old catalog. Keep its
+    // members in the review so QA can explicitly preview the others.
     if (
-      !bucket ||
-      bucket.preparedFingerprint !== fingerprint ||
-      bucket.replacement ||
-      (bucket.attempt &&
-        bucket.attempt.fingerprint === fingerprint &&
-        (!bucket.attempt.status || bucket.attempt.status === "failed"))
+      reportMissingByGroup &&
+      bucket?.attempt?.status === "failed" &&
+      bucket.attempt.fingerprint === fingerprint
     )
-      throw new Error("请先取得并确认当前目标的用例：" + targetItemId);
-    const definitions: CaseDefinition[] = bucket.definitions.filter((d) =>
+      return { targetItemId, definitions: [] };
+    const definitions = currentCatalog(bucket, fingerprint, label).filter((d) =>
       members.some((m) => m.caseId === d.id && m.caseRevision === d.revision),
     );
     if (
+      !reportMissingByGroup &&
       members.some(
         (m) =>
           !definitions.some(
@@ -302,7 +353,9 @@ export function targetDefinitionsForPreview(
           ),
       )
     )
-      throw new Error("所选成员与目标项目录修订不一致：" + targetItemId);
+      throw new Error("所选成员与目标项目录修订不一致：" + label);
+    if (new Set(definitions.map((d) => d.id)).size !== definitions.length)
+      throw new Error(label + " 的选中用例包含多个修订，请分开预览。");
     return { targetItemId, definitions };
   });
 }

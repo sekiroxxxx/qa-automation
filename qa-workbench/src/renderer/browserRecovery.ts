@@ -30,8 +30,8 @@ export async function saveBrowserRecovery(
       transaction.oncomplete = () => resolve();
       transaction.onabort = () => reject(transaction.error);
       const store = transaction.objectStore(storeName);
-      store.put(current, "before-restore");
-      if (legacy !== null) store.put(legacy, "legacy-before-restore");
+      store.put(current, "before-restore:v3");
+      if (legacy !== null) store.put(legacy, "legacy-before-restore:v3");
     });
   } catch {
     throw new Error(
@@ -47,8 +47,13 @@ export async function readBrowserRecovery(): Promise<string | undefined> {
   try {
     return await new Promise((resolve, reject) => {
       const transaction = database.transaction(storeName, "readonly");
-      const request = transaction.objectStore(storeName).get("before-restore");
-      request.onsuccess = () => resolve(request.result);
+      const store = transaction.objectStore(storeName);
+      const request = store.get("before-restore:v3");
+      request.onsuccess = () => {
+        if (request.result !== undefined) return resolve(request.result);
+        const old = store.get("before-restore");
+        old.onsuccess = () => resolve(old.result);
+      };
       request.onerror = () => reject(request.error);
       transaction.onabort = () => reject(transaction.error);
     });

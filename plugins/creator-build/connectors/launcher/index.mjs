@@ -1,13 +1,14 @@
+import { dashboardOwnership, dashboardWitness } from './dashboard-ownership.mjs';
 import { dashboardDriver } from './dashboard.mjs';
 import { connectBrowser, creatorSession, pagePath, pages, reportStatus } from './creator-session.mjs';
-import { assertProjectCreationAllowed, creationDestination, lookupGiTemplate, readProject } from './project.mjs';
-import { LaunchError, deadline, remaining, waitFor, withDeadline } from './common.mjs';
+import { assertProjectAvailable, assertProjectCreationAllowed, creationDestination, lookupGiTemplate, projectIdentity, readProject } from './project.mjs';
+import { LaunchError, checkStop, deadline, remaining, waitFor, withDeadline } from './common.mjs';
 import * as host from './macos.mjs';
 
-async function launchDirect(app, { project, projectFlag }, until) {
-  if ((await host.processes()).some(p => host.isExecutable(p, app.executable) && host.hasProjectArgument(p, projectFlag, project)))
-    throw new LaunchError('startup', '选定工程已有运行实例');
+async function launchDirect(app, { project, projectFlag }, until, signal) {
+  assertProjectAvailable(host, await host.processes(), app, project);
   remaining(until, 'startup');
+  checkStop(signal, 'startup');
   const pid = await host.spawnWithCdp(app.executable, [projectFlag, project], project);
   try {
     return await waitFor(async () => {
@@ -29,14 +30,14 @@ async function readCreator(creatorPath, version) {
   return app;
 }
 
-async function createProject(dashboard, app, { projectPath, template, signal }, until, onCreating) {
+async function createProject(dashboard, app, { projectPath, template, signal, requestId }, until, onCreating) {
   assertProjectCreationAllowed(signal);
   if (!dashboard || !['hello-world', 'gi'].includes(template))
     throw new LaunchError('project-template', '请选择 Dashboard 支持的 Hello World 或 GI 模板');
   const destination = await creationDestination(projectPath);
   const onlineTemplate = template === 'gi' ? await lookupGiTemplate(app.version, until) : undefined;
   onCreating?.(destination.project);
-  return dashboard.create(app, destination, onlineTemplate, until, signal);
+  return dashboard.create(app, destination, onlineTemplate, until, signal, requestId);
 }
 
 async function openVersion(options, dashboard, receipt) {
@@ -58,19 +59,26 @@ async function openVersion(options, dashboard, receipt) {
       target.projectPath = path;
       reportStatus(onStatus, { ...target, state: 'creating', template });
     }) : undefined;
-    const justCreated = Boolean(created || receipt);
+    const justCreated = Boolean(created || (receipt?.firstOpen === true && receipt.directoryIdentity));
     const prepared = created?.prepared ?? await readProject(projectPath, app.version, { justCreated });
+    const directoryIdentity = await projectIdentity(prepared.project);
+    if (receipt?.directoryIdentity && receipt.directoryIdentity !== directoryIdentity)
+      throw new LaunchError('project', '建项回执对应的原工程已被替换');
     if (receipt && (receipt.projectPath !== prepared.project || receipt.creatorPath !== app.appPath || receipt.version !== app.version))
       throw new LaunchError('project', '工程创建回执与所选安装版本或工程路径不一致');
     target.projectPath = prepared.project;
     reportStatus(onStatus, { ...target, state: 'starting' });
+    checkStop(options.signal, 'startup');
     const owner = dashboard
-      ? await dashboard.launch(app, prepared, { justCreated, until })
-      : await launchDirect(app, prepared, until);
-    const session = creatorSession(host, owner, app, prepared.project, target, onStatus, created?.template ?? receipt?.templateId);
-    // Keep the owned process reachable even if editor readiness or CDP fails.
-    try { return await session.connect({ until }); }
-    catch (error) { throw Object.assign(error, { session }); }
+      ? await dashboard.launch(app, prepared, { justCreated: Boolean(created || receipt), until, signal: options.signal, taskId, versionItemId, operationId: options.launchId })
+      : await launchDirect(app, prepared, until, options.signal);
+    const session = creatorSession(host, owner, app, prepared.project, target, onStatus, created?.template ?? receipt?.templateId,
+      directoryIdentity);
+    // Binding is local to the owner of this launch. Editor readiness and
+    // permission to run a task are established separately.
+    options.onOwned?.(session);
+    try { return await session.connect({ until, signal: options.signal }); }
+    catch (error) { throw Object.assign(error, { session, beforeObservation: true }); }
   };
 
   try {
@@ -92,7 +100,7 @@ export async function startCreator(options) {
   return openVersion(options);
 }
 
-async function readDashboardOwner(pid, app, until) {
+async function readDashboardOwner(host, pid, app, until) {
   const current = (await withDeadline(host.processes, until, 'dashboard-identity')).find(entry => entry.pid === pid);
   if (!current) return null;
   if (!current.startedAt || current.parent !== process.pid || !host.isExecutable(current, app.executable))
@@ -100,51 +108,146 @@ async function readDashboardOwner(pid, app, until) {
   return current;
 }
 
-export async function startDashboard({ dashboardPath, timeoutMs }) {
-  const app = await host.readApp(dashboardPath, 'dashboard');
-  if (app.version !== '2.2.2') throw new LaunchError('dashboard', '当前自动打开接口按 Dashboard 2.2.2 验证');
+async function assertDashboardStopped(host, app) {
   if ((await host.processes()).some(p => host.isExecutable(p, app.executable)))
-    throw new LaunchError('startup', '该 Dashboard 正在运行，当前入口需要启动受控实例');
-  const until = deadline(timeoutMs);
-  const pid = await host.spawnWithCdp(app.executable, []);
-  let owner;
-  let browser;
-  try {
-    owner = await readDashboardOwner(pid, app, until);
-    if (!owner) throw new LaunchError('startup', 'Dashboard 在接入前退出');
-    const endpoint = await host.waitForOwnedCdp(pid, until);
-    browser = await connectBrowser(endpoint, until);
-    const page = await waitFor(async () => {
-      const candidates = pages(browser).filter(p => pagePath(p.url(), app.appPath).endsWith('/dashboard-render/static/html/main.html'));
-      if (candidates.length > 1) throw new LaunchError('dashboard', 'Dashboard 页面目标不唯一');
-      const p = candidates[0];
-      if (p && await withDeadline(() => p.evaluate(() => typeof globalThis.Dashboard?.Project?.open === 'function'), until, 'dashboard'))
-        return p;
-      return null;
-    }, until, 'dashboard');
-    const driver = dashboardDriver(host, page, app, pid);
-    const identity = await driver.request({ action: 'inspect' }, until);
-    if (identity.version !== app.version || !identity.canOpen)
-      throw new LaunchError('dashboard', '实际 Dashboard 版本或打开工程入口不匹配');
+    throw new LaunchError('startup', '该 Dashboard 正在运行，无法确认控制权。请保存工作并退出该实例，再从工作台开启 Dashboard');
+}
 
-    let released = false;
+export function startDashboard(options) {
+  return connectDashboard(options, host, connectBrowser);
+}
+
+export async function connectDashboard({ dashboardPath, timeoutMs, dataDirectory, inspectOnly = false, signal },
+  host, connect) {
+  const app = await host.readApp(dashboardPath, 'dashboard');
+  const until = deadline(timeoutMs);
+  const control = await dashboardOwnership(app, dataDirectory, host);
+  const { borrowed, token } = control;
+  let owner = control.owner, pid = owner?.pid, browser;
+  try {
+    if (!borrowed) {
+      if (inspectOnly) throw new LaunchError('dashboard-identity', '只读核对未找到可信的原 Dashboard');
+      await assertDashboardStopped(host, app);
+      checkStop(signal, 'startup');
+      pid = await host.spawnWithCdp(app.executable, []);
+      owner = await readDashboardOwner(host, pid, app, until);
+    }
+    if (!owner) throw new LaunchError('startup', 'Dashboard 在接入前退出');
+    await control.bind(owner);
+    let endpoint, page;
+    // Keep the original serial queue and its pending-operation guard across CDP reconnects.
+    const driver = dashboardDriver(host, { evaluate: (...args) => page.evaluate(...args) }, app, pid, control, () => witness(deadline(5000)));
     let detaching;
     const detach = until => withDeadline(() => {
-      if (released) return;
+      if (!browser) return;
       detaching ??= Promise.resolve().then(() => browser.close())
-        .then(() => { released = true; })
+        .then(() => { browser = page = undefined; })
         .finally(() => { detaching = undefined; });
       return detaching;
     }, until, 'dashboard-detach');
+    function mainPage() {
+      if (!browser || browser.isConnected?.() === false) return;
+      const candidates = pages(browser).filter(p => !p.isClosed?.() &&
+        pagePath(p.url(), app.appPath).endsWith('/dashboard-render/static/html/main.html'));
+      if (candidates.length > 1) throw new LaunchError('dashboard', 'Dashboard 页面目标不唯一');
+      return candidates[0];
+    }
+    let connected = false;
+    async function witness(until, install = false) {
+      await control.verify();
+      if (!page || mainPage() !== page ||
+          !await withDeadline(() => page.evaluate(dashboardWitness, { token, install }), until, 'dashboard-identity'))
+        throw new LaunchError('dashboard-identity', '原 Dashboard 页面已变化、存在登录弹窗或已由 QA 接手');
+    }
+    async function inspect(until, initialSignal) {
+      // The driver verifies the lease before reading the Dashboard version.
+      const identity = await driver.request({ action: 'inspect' }, until, 'dashboard', initialSignal);
+      if (identity.version !== app.version || !identity.canOpen || mainPage() !== page ||
+          !await withDeadline(() => host.ownedProcess(owner), until, 'dashboard-identity', initialSignal))
+        throw new LaunchError('dashboard-identity', 'Dashboard 进程、页面或版本无法核实');
+    }
+    async function attach(until, install = false) {
+      // Existing manual launches may have no debugging endpoint. Never
+      // restart or terminate them to gain access.
+      if (borrowed) until = Math.min(until, deadline(10000));
+      const initialSignal = connected ? undefined : signal;
+      endpoint = await host.waitForOwnedCdp(pid, until, initialSignal);
+      browser = await connect(endpoint, until, initialSignal);
+      page = await waitFor(async () => {
+        const p = mainPage();
+        if (p && await withDeadline(() => p.evaluate(() => typeof globalThis.Dashboard?.Project?.open === 'function'), until, 'dashboard', initialSignal))
+          return p;
+        return null;
+      }, until, 'dashboard', initialSignal);
+      await inspect(until, initialSignal);
+      checkStop(initialSignal, 'dashboard-identity');
+      if (install) await withDeadline(() => page.evaluate(dashboardWitness, { token, install: true }),
+        until, 'dashboard-identity');
+    }
+    await attach(until, true);
+    connected = true;
+    if (control.pending && control.originalProcess) {
+      // A missing receipt limits writes only. Queries and explicit reconciliation
+      // remain available, and no prior command is ever replayed here.
+      const proof = await driver.reconcile(until).catch(() => undefined);
+      if (proof) await control.complete(proof.receipt);
+    }
     return {
-      pid, endpoint, version: identity.version,
-      listCreators: () => driver.request({ action: 'list' }, deadline(timeoutMs)),
+      pid, borrowed, get endpoint() { return endpoint; }, version: app.version,
+      get pendingId() { return control.pending?.id; },
+      get pendingOperation() { return driver.pendingOperation || control.pending?.stage; },
+      async reconcileOperation(requestId) {
+        return driver.serial(async () => {
+          const limit = deadline(12000);
+          await inspect(limit);
+          if (control.pending?.id === requestId) {
+            if (!control.originalProcess) throw new LaunchError('dashboard-identity', 'Dashboard 已更换，请核对原请求 ' + requestId);
+            const proof = await driver.reconcile(limit);
+            await control.complete(proof.receipt);
+            driver.acknowledge();
+          }
+          return control.proof(requestId);
+        }, { closing: true });
+      },
+      retire: () => driver.serial(async () => {
+        try { await detach(deadline(5000)); } finally { await control.release(); }
+      }, { closing: true }),
+      ensureConnected() {
+        return driver.serial(async () => {
+          const until = deadline(10000);
+          let present;
+          try { present = await withDeadline(() => host.ownedProcess(owner), until, 'dashboard-identity'); }
+          catch (error) {
+            // Only a different, verifiable start time proves PID reuse.
+            const replacement = (await withDeadline(host.processes, until, 'dashboard-identity')).find(p => p.pid === pid);
+            if (!replacement?.startedAt || replacement.startedAt === owner.startedAt) throw error;
+          }
+          if (!present) {
+            await detach(until);
+            // The next acquisition checks for a unique live installation.
+            // A replacement process has no relation to this lease.
+            return 'closed';
+          }
+          if (!detaching && page && mainPage() === page) {
+            try { await inspect(until); return 'connected'; }
+            catch (error) { if (error.stage === 'dashboard-identity') throw error; }
+          }
+          // A failed read may be retried, never an open/create request.
+          await detach(until);
+          try {
+            await attach(until);
+            return 'reconnected';
+          } catch (error) {
+            await detach(deadline(3000));
+            throw new LaunchError('dashboard-reconnect', '无法重新核验原 Dashboard，请确认窗口状态后重试', { cause: error });
+          }
+        }, { closing: true });
+      },
+      listCreators: () => driver.serial(() => driver.request({ action: 'list' }, deadline(timeoutMs)), { closing: true }),
       addCreator(creatorPath) {
         return driver.serial(async () => {
           const selected = await host.readApp(creatorPath, 'creator');
-          return driver.request({
-            action: 'register', appPath: selected.appPath, version: selected.version,
-          }, deadline(timeoutMs));
+          return driver.register(selected, deadline(timeoutMs));
         });
       },
       openCreator(options) {
@@ -152,6 +255,7 @@ export async function startDashboard({ dashboardPath, timeoutMs }) {
       },
       async listProjectTemplates({ creatorPath, version, timeoutMs: requestTimeout }) {
         const selected = await readCreator(creatorPath, version);
+        await control.verify();
         const until = deadline(requestTimeout ?? timeoutMs);
         const [local, gi] = await Promise.allSettled([
           driver.request({
@@ -173,11 +277,24 @@ export async function startDashboard({ dashboardPath, timeoutMs }) {
       },
       createProjectFromTemplate(options) {
         return driver.serial(async () => {
-          const selected = await readCreator(options.creatorPath, options.version);
-          const created = await createProject(driver, selected, options, deadline(options.timeoutMs ?? timeoutMs));
+          let selected, created;
+          try {
+            selected = await readCreator(options.creatorPath, options.version);
+            created = await createProject(driver, selected, options, deadline(options.timeoutMs ?? timeoutMs));
+          } catch (error) {
+            // The driver's dispatch boundary marks every ambiguous native
+            // request unknown. All remaining failures precede it or are a
+            // definite negative reply with no destination.
+            error.outcome ??= 'blocked';
+            throw error;
+          }
+          let directoryIdentity;
+          try { directoryIdentity = await projectIdentity(created.prepared.project); }
+          catch (error) { throw Object.assign(error, { outcome: 'unknown' }); }
           return {
             dashboardPath: app.appPath, creatorPath: selected.appPath, version: selected.version,
             projectPath: created.prepared.project, template: options.template, templateId: created.template,
+            directoryIdentity, firstOpen: true,
           };
         });
       },
@@ -193,33 +310,32 @@ export async function startDashboard({ dashboardPath, timeoutMs }) {
       },
       disconnect: () => driver.serial(() => detach(deadline(10000)), { closing: true }),
       close({ timeoutMs = 10000 } = {}) {
-        // The caller must settle Creator first. Keep the driver's admission
-        // check so an uncertain project launch cannot be cleared by closing.
         return driver.serial(async () => {
+          if (borrowed) throw new LaunchError('dashboard-close', '重新接入的 Dashboard 仅供使用，保留原窗口');
           const until = deadline(timeoutMs);
-          await detach(until);
-          await host.stopOwnedProcess(owner, until, 'dashboard-close');
-          return { pid: owner.pid, state: 'closed' };
+          // Losing permission before dispatch is a normal detach, never an
+          // instruction to kill or retry. Errors *after* dispatch still surface.
+          try {
+            try {
+              if (!await host.ownedProcess(owner)) return { pid, state: 'closed' };
+              await witness(until);
+            } catch {
+              // A replaced PID or an unreadable page revokes disposal rights.
+              return { pid, state: 'disconnected' };
+            }
+            await detach(until);
+            await host.stopOwnedProcess(owner, until, 'dashboard-close');
+            return { pid, state: 'closed' };
+          } finally {
+            try { await detach(deadline(5000)); } finally { await control.release(); }
+          }
         });
       },
     };
   } catch (error) {
-    // Startup may already have used its entire budget. Give cleanup a separate
-    // bounded window, and never signal a Dashboard whose owner cannot be proved.
-    const cleanupUntil = deadline(5000);
-    let processState = 'unknown';
-    let cleanupError;
-    try {
-      if (owner === undefined) owner = await readDashboardOwner(pid, app, cleanupUntil);
-      if (owner) await host.stopOwnedProcess(owner, cleanupUntil, 'dashboard-cleanup');
-      processState = 'closed';
-    } catch (failure) { cleanupError = failure.message; }
-    if (browser) {
-      try { await withDeadline(() => browser.close(), cleanupUntil, 'dashboard-cleanup'); }
-      catch (failure) { cleanupError ??= failure.message; }
-    }
-    throw Object.assign(error, {
-      pid, processState, cleanupError, outcome: cleanupError ? 'unknown' : 'blocked',
-    });
+    // Attaching, including after a crash, never implies permission to close.
+    if (browser) await withDeadline(() => browser.close(), deadline(5000), 'dashboard-cleanup').catch(() => {});
+    await control.release();
+    throw Object.assign(error, { pid, processState: 'unknown', outcome: error.outcome ?? 'blocked' });
   }
 }

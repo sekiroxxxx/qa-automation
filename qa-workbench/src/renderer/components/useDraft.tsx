@@ -11,11 +11,13 @@ import { createPortal } from "react-dom";
 import { DialogDraftSlot } from "./Dialog";
 import {
   draftFailure,
+  draftPending,
   draftsReady,
   draftRevision,
   readStoredDraft,
   storedDraftKeys,
   subscribeDrafts,
+  unreadableDraft,
   writeStoredDraft,
 } from "../draftStore";
 
@@ -111,10 +113,11 @@ export function useDraft<T>(
       storedEntry.current = { raw: readDraft(key), entry: next };
     setEntry(next);
   }
-  function removeStored() {
-    return writeStoredDraft(key, null, critical);
+  function removeStored(discardUnreadable = false) {
+    return writeStoredDraft(key, null, critical, discardUnreadable);
   }
   const setDraft = (next: SetStateAction<T>) => {
+    if (unreadableDraft(key)) return;
     const value =
       typeof next === "function"
         ? (next as (previous: T) => T)(latestValue())
@@ -134,7 +137,7 @@ export function useDraft<T>(
       publish({ value: latest, present: true, error: "" });
       return;
     }
-    const error = removeStored();
+    const error = removeStored(reset);
     publish({
       value: reset ? baseline.current : latest,
       present: false,
@@ -147,6 +150,7 @@ export function useDraft<T>(
     setDraft,
     clearDraft,
     hasDraft: entry.present,
+    saving: draftPending(key),
     hasChanges: !same(entry.value),
     storageError: critical ? failure?.message || entry.error : "",
     storageDetail: critical ? failure?.detail : undefined,

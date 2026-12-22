@@ -5,14 +5,18 @@ import {
   cp,
   mkdir,
   mkdtemp,
-  readdir,
   readFile,
   rename,
   rm,
   writeFile,
 } from "node:fs/promises";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
-import { stageTrialApplication } from "./stage-trial-resources.mjs";
+import { basename, dirname, join, resolve } from "node:path";
+import { parseArgs } from "node:util";
+import {
+  stageCreatorInputs,
+  stageTrialApplication,
+  treeDigest,
+} from "./stage-trial-resources.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const contractRoot = resolve(root, "../contracts/automation");
@@ -20,9 +24,19 @@ const { platform, arch } = process;
 const productName = "QA Workbench";
 const executableName = "QA-Workbench";
 const bundleId = "com.pinktest.qa-workbench";
-const args = process.argv.slice(2);
-const notarize = args.length === 1 && args[0] === "--notarize";
-if (args.length && !notarize) throw new Error("可用参数为 --notarize。");
+const {
+  values: { notarize, "bundle-plugins": creator },
+} = parseArgs({
+  options: {
+    notarize: { type: "boolean" },
+    "bundle-plugins": { type: "string" },
+  },
+});
+if (
+  creator !== undefined &&
+  (creator !== "creator-build" || platform !== "darwin" || arch !== "arm64")
+)
+  throw new Error("配套包仅支持 Mac arm64 的 --bundle-plugins creator-build。");
 if (platform !== "win32" && platform !== "darwin")
   throw new Error("请在 macOS 或 Windows 上构建对应平台的体验包。");
 if (notarize && platform !== "darwin")
@@ -57,23 +71,10 @@ async function copyInputs(from, to, entries) {
     await cp(join(from, file), join(to, file), { recursive: true });
 }
 
-async function sourceDigest(directory) {
-  const entries = await readdir(directory, {
-    recursive: true,
-    withFileTypes: true,
-  });
-  const files = entries
-    .filter((entry) => entry.isFile())
-    .map((entry) => relative(directory, join(entry.parentPath, entry.name)))
-    .sort();
-  const hash = createHash("sha256");
-  for (const file of files) {
-    const digest = createHash("sha256")
-      .update(await readFile(join(directory, file)))
-      .digest("hex");
-    hash.update(JSON.stringify([file.split(sep).join("/"), digest]));
-  }
-  return hash.digest("hex");
+async function sha256(file) {
+  return createHash("sha256")
+    .update(await readFile(file))
+    .digest("hex");
 }
 
 function baseCommit() {
@@ -116,8 +117,38 @@ try {
     "tsconfig.json",
     "tsconfig.node.json",
     "vite.config.ts",
-    "TRIAL.md",
+    creator ? "TRIAL-BUNDLED.md" : "TRIAL.md",
   ]);
+
+  const plugins = join(scratch, "plugins");
+  await mkdir(plugins);
+  const bundledPlugins = [];
+  if (creator) {
+    const destination = join(plugins, creator);
+    const info = await stageCreatorInputs(
+      resolve(root, "../plugins", creator),
+      destination,
+    );
+    await access(join(destination, info.entry));
+    npm(
+      destination,
+      "ci",
+      "--omit=dev",
+      "--no-bin-links",
+      "--ignore-scripts",
+      "--prefer-offline",
+      "--no-audit",
+      "--no-fund",
+    );
+    const playwright = await readJson(
+      join(destination, "node_modules/playwright-core/package.json"),
+    );
+    bundledPlugins.push({
+      ...info,
+      dependencies: { "playwright-core": playwright.version },
+      filesSha256: await treeDigest(destination),
+    });
+  }
 
   const pkg = await readJson(join(workbench, "package.json"));
   const contractPkg = await readJson(join(contract, "package.json"));
@@ -134,7 +165,8 @@ try {
     electronVersion: pkg.devDependencies.electron,
     platform,
     arch,
-    source: { baseCommit: commit, inputsSha256: await sourceDigest(source) },
+    source: { baseCommit: commit, inputsSha256: await treeDigest(source) },
+    ...(creator && { bundledPlugins }),
     executable:
       platform === "darwin"
         ? `${productName}.app/Contents/MacOS/${executableName}`
@@ -161,10 +193,18 @@ try {
   }
 
   const app = join(scratch, "app");
-  const plugins = join(scratch, "plugins");
+  build.contractDistSha256 = await treeDigest(join(contract, "dist"));
   await stageTrialApplication(workbench, app, productName, build);
-  await mkdir(plugins);
   const appVersion = pkg.version.split(/[-+]/)[0];
+  const electronZipDir = process.env.QA_ELECTRON_ZIP_DIR?.trim();
+  if (electronZipDir) {
+    const filename = `electron-v${build.electronVersion}-${platform}-${arch}.zip`;
+    const checksums = await readJson(
+      join(workbench, "node_modules/electron/checksums.json"),
+    );
+    if ((await sha256(join(electronZipDir, filename))) !== checksums[filename])
+      throw new Error("本地 Electron ZIP 与锁定版本的校验值不一致。");
+  }
   const [assembled] = await packager({
     dir: app,
     out: join(scratch, "bundles"),
@@ -173,6 +213,7 @@ try {
     executableName,
     appVersion,
     electronVersion: build.electronVersion,
+    ...(electronZipDir && { electronZipDir: resolve(electronZipDir) }),
     platform,
     arch,
     asar: false,
@@ -203,7 +244,14 @@ try {
     }),
   });
 
-  const name = [executableName, pkg.version, platform, arch, buildId].join("-");
+  const name = [
+    executableName,
+    pkg.version,
+    platform,
+    arch,
+    ...(creator ? ["with", creator] : []),
+    buildId,
+  ].join("-");
   const delivery = join(scratch, name);
   await rename(assembled, delivery);
   if (platform === "win32") {
@@ -224,7 +272,10 @@ try {
       },
     );
   }
-  await cp(join(workbench, "TRIAL.md"), join(delivery, "使用说明.md"));
+  await cp(
+    join(workbench, creator ? "TRIAL-BUNDLED.md" : "TRIAL.md"),
+    join(delivery, "使用说明.md"),
+  );
   await writeFile(
     join(delivery, "build-info.json"),
     JSON.stringify(build, null, 2) + "\n",
@@ -244,6 +295,10 @@ try {
   }
   const output = join(releaseRoot, `${name}.zip`);
   await rename(zip, output);
+  await writeFile(
+    output + ".sha256",
+    `${await sha256(output)}  ${basename(output)}\n`,
+  );
   console.log(output);
 } finally {
   await rm(scratch, { recursive: true, force: true });

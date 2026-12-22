@@ -1,16 +1,19 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { collectEvidence } from './diagnostics.mjs';
 import { constants, createWriteStream } from 'node:fs';
 import { lstat, mkdir, open, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { applyAgcMaterialCheck, applyFieldChecks, writeJson } from './results.mjs';
+import { applyAgcMaterialCheck, applyFieldChecks, caseResultReason, verifyLive, writeJson } from './results.mjs';
 import templates from '../executor/core/configuration/case-templates.js';
 import paths from '../executor/core/evidence/build-output-path.js';
 import dispatch from '../executor/core/execution/dispatch-order.js';
 
 async function snapshotEntry(directory, project, row, relativePath, file) {
     const check = row.artifactCheck;
+    if (check.nativeTaskId !== undefined && check.nativeTaskId !== row.task.id)
+        throw new Error('入口文件核验不属于本组原生任务');
     const source = join(row.task.outputPath, file);
     paths.assertProjectOutput(project, dirname(source), { mustExist: true });
     if (source !== check.path) throw new Error('入口文件与本组任务目录不匹配');
@@ -29,8 +32,11 @@ async function snapshotEntry(directory, project, row, relativePath, file) {
         const after = await lstat(check.path);
         if (size !== check.size || after.ino !== before.ino || after.dev !== before.dev || after.mtimeMs !== before.mtimeMs)
             throw new Error('采集期间入口文件已变化');
+        const sha256 = hash.digest('hex');
+        if (check.sha256 !== undefined && check.sha256 !== sha256)
+            throw new Error('入口文件内容与本组原生任务核验时的摘要不一致');
         await rename(temporary, destination);
-        return { path: relativePath, originalPath: check.path, size, sha256: hash.digest('hex') };
+        return { path: relativePath, originalPath: check.path, size, sha256 };
     } finally { await handle.close(); await rm(temporary, { force: true }); }
 }
 
@@ -61,7 +67,8 @@ function projectResult(group, members, itemMap, row, report) {
     }
     group.status = row.outcome === 'not-run' ? 'skipped' : row.outcome;
     applyAgcMaterialCheck(group, row);
-    if (row.task?.failureMessage || row.reason) group.reason = row.task?.failureMessage || row.reason;
+    const reason = caseResultReason(row);
+    if (reason) group.reason = reason;
     if (row.task) {
         group.nativeTasks = [row.task, ...(row.linkedTasks || [])].map(({ id, state, progress }) =>
             ({ id, state, ...(Number.isFinite(progress) && { progress }) }));
@@ -94,16 +101,28 @@ export async function executeGroups(state, plan, session, artifacts, checkpoint)
         group.status = 'running';
         for (const m of unit.members) itemMap.get(m.member.instanceId).status = 'running';
         groupProgress(task, group, { state: 'configuring' }); checkpoint();
-        const report = await unit.execute(session, { signal: abort.signal, onProgress(progress) {
+        const report = await unit.execute(session, { signal: abort.signal,
+            ...state.submissions?.({ targetItemId: plan.targetItemId ?? plan.singleTargetItemId, groupId: group.groupId, checkpoint,
+                items: task.items.filter(item => item.groupId === group.groupId),
+                verify: () => verifyLive(session, plan.target) }),
+            onProgress(progress) {
             groupProgress(task, group, progress); checkpoint();
         } });
         task.actualTarget = { ...task.actualTarget, ...report.identity };
+        collectEvidence(state, report, { groupId: group.groupId, targetItemId: plan.targetItemId ?? plan.singleTargetItemId,
+            members: unit.members });
         const rows = report.execution?.cases || [];
         const row = rows.length === 1 && rows[0].platform.platformId === unit.selection.platform.platformId ? rows[0] : undefined;
         projectResult(group, unit.members, itemMap, row, report);
         if (row?.preserveWindow) task.actualTarget.preserveWindow = true;
         unsafe = dispatch.executionHold(report);
+        const readFailed = !unsafe && report.detachOnly;
+        if (readFailed) {
+            state.onReadFailure?.();
+            task.errors.push(group.reason || report.error || '本组读取或交互受阻');
+        }
         if (!row && report.buildSubmitted !== false) unsafe ||= '本组提交或归属状态不明';
+        if (unsafe) state.onExecutionHold?.(report);
         const base = (plan.targetItemId ? 'targets/' + plan.targetItemId + '/' : '') + 'groups/' + group.groupId;
         const entry = { groupId: group.groupId, instanceIds: unit.members.map(m => m.member.instanceId), report };
         let archiveError;
@@ -130,10 +149,16 @@ export async function executeGroups(state, plan, session, artifacts, checkpoint)
             group.reason ||= archiveError;
         }
         if (group.status !== 'skipped') task.counts.completed += unit.members.length;
-        if (unsafe) { group.status = 'unknown'; group.reason ||= unsafe; task.errors.push(unsafe); }
+        if (unsafe) {
+            if (archiveError || !dispatch.verifiedGroupWithClosedPanel(report, row)) {
+                group.status = 'unknown';
+                group.reason ||= unsafe;
+            }
+            task.errors.push(unsafe);
+        }
         checkpoint();
-        if (unsafe || archiveError || row?.preserveWindow) {
-            markRemaining(task, 'skipped', unsafe || archiveError || row.reason);
+        if (readFailed || unsafe || archiveError || row?.preserveWindow) {
+            markRemaining(task, 'skipped', unsafe || archiveError || group.reason || '当前窗口已保留');
             break;
         }
     }

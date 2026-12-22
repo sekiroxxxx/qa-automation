@@ -73,7 +73,7 @@ async function automation(t, options = {}) {
                     state = 'closed';
                     return this.status();
                 },
-                disconnect() { state = 'disconnected'; steps.push('retain:' + versionItemId); return this.status(); },
+                disconnect() { active = false; state = 'disconnected'; steps.push('retain:' + versionItemId); return this.status(); },
                 handoff() {
                     active = false;
                     state = 'handed-off';
@@ -104,6 +104,13 @@ async function automation(t, options = {}) {
             await writeFile(join(path, targetItemId + '.json'), 'existing manifest');
         }
         const identity = { creatorVersion: session.version, projectPath: session.project };
+        if (options.readTimeout && targetItemId === 'A') {
+            const { prepareVersionBuild } = await import('../executor/index.mjs');
+            session.page = { async evaluate() { throw Object.assign(new Error('read timeout'), { code: 'LAUNCH_TIMEOUT' }); } };
+            session.browser = {};
+            // Exercise the actual 3.x readiness gate.
+            return prepareVersionBuild(session, { targetItemId, expectedTarget });
+        }
         if (options.historyOpen && targetItemId === 'A') {
             return prepareAutomaticVersion({
                 identity, status: 'partial', buildSubmitted: false, preserveWindow: true,
@@ -127,6 +134,18 @@ async function automation(t, options = {}) {
                         assert.equal(manifest.taskId, taskId);
                         assert.equal((await readJson(join(context.outputDirectory, taskId, 'task.json')))
                             .discoveries.find(row => row.targetItemId === targetItemId).status, 'complete');
+                        if (options.firstRead && targetItemId === 'A') {
+                            const { observeBuilder } = require('../executor/core/execution/builder-observation');
+                            const fail = () => { throw new Error('read failed: ' + options.firstRead); };
+                            return observeBuilder({
+                                host: { version: session.version, projectPath: session.project },
+                                readQueue: options.firstRead === 'queue' ? fail : () => ({ free: true, tasks: [] }),
+                                readNative: options.firstRead === 'native' ? fail :
+                                    () => ({ idle: true, count: 0, records: {}, taskRecords: {} }),
+                                builder: { getSupportedPlatforms: () => [platformId] }, readCatalog: fail,
+                                build: {}, selections: [{ platform, steps: [] }], run: { id: 'first-read' },
+                            });
+                        }
                         steps.push('build:' + targetItemId + ':' + platformId);
                         if (options.hold && targetItemId === 'A')
                             return { identity, buildSubmitted: null, tasks: { error: '原生任务归属待核验' } };
@@ -172,8 +191,68 @@ async function automation(t, options = {}) {
         }
         assert.fail(JSON.stringify(await plugin.detail(task.id)));
     }
-    return { context, steps, request, run, plugin };
+    return { context, steps, request, run, plugin, sessions };
 }
+
+test('a hold between preview and start expires the permit without registering a skipped round', async t => {
+    const { plugin, request, steps, sessions } = await automation(t);
+    const preview = await plugin.preview(request);
+    assert.equal(preview.canStart, true);
+    sessions.uncertain = '建项回执缺失';
+    await assert.rejects(plugin.start(preview.id), /建项回执缺失/);
+    await assert.rejects(plugin.start(preview.id), /预览/);
+    const blocked = await plugin.preview(request);
+    assert.equal(blocked.canStart, false);
+    assert.match(blocked.reason, /建项回执缺失/);
+    await assert.rejects(plugin.start(blocked.id), /预览/);
+    assert.deepEqual(await plugin.list(), []);
+    assert.deepEqual(steps, []);
+});
+
+test('an unresolved click is not replayed by a fresh preview or an unused older permit', async t => {
+    const { plugin, request, run, steps } = await automation(t, { hold: true });
+    const old = await plugin.preview(request);
+    const { task } = await run(request);
+    const original = [...steps];
+    assert.equal(task.outcome, 'unknown');
+    await assert.rejects(plugin.start(old.id), /预览/);
+    assert.equal((await plugin.preview(request)).canStart, false);
+    assert.deepEqual(steps, original);
+    assert.equal((await plugin.list()).length, 1);
+});
+
+test('a receipt that changed after preview cannot open the wrong project or register a new round', async t => {
+    const { context, plugin, request, run, steps } = await automation(t, { launchBlocked: true });
+    request.target.versionItems = request.target.versionItems.slice(0, 1);
+    const { task } = await run(request);
+    const { projectPath, creationReceiptId } = task.actualTarget.versionItems[0];
+    Object.assign(request.target.versionItems[0], { projectPath, creationReceiptId });
+    request.requestId = 'retry';
+    const preview = await plugin.preview(request);
+    assert.ok(preview.canStart, preview.reason);
+    const path = join(context.dataDirectory, 'project-creations', creationReceiptId + '.json');
+    const entry = await readJson(path);
+    entry.receipt.projectPath = context.outputDirectory;
+    await writeFile(path, JSON.stringify(entry));
+    const before = [...steps];
+    await assert.rejects(plugin.start(preview.id), /回执/);
+    assert.deepEqual(steps, before);
+    assert.equal((await plugin.list()).length, 1);
+});
+
+for (const allPass of [true, false]) test('an intentional rerun reuses the project after a settled ' + (allPass ? 'pass' : 'failure'), async t => {
+    const { request, run, steps } = await automation(t, { allPass });
+    request.target.versionItems = request.target.versionItems.slice(0, 1);
+    const { task: original } = await run(request);
+    const { creationReceiptId, projectPath } = original.actualTarget.versionItems[0];
+    request.requestId = 'second';
+    Object.assign(request.target.versionItems[0], { creationReceiptId, projectPath });
+    const { task: next } = await run(request);
+    assert.notEqual(next.id, original.id);
+    assert.equal(next.outcome, allPass ? 'passed' : 'failed');
+    assert.equal(steps.filter(s => s.startsWith('create:')).length, 1);
+    assert.equal(steps.filter(s => s === 'build:A:web').length, 2);
+});
 
 test('automatic builds freeze version order and discover before submitting, then continue after a known failure', async t => {
     const { request, steps, run, context, plugin } = await automation(t);
@@ -263,6 +342,35 @@ test('an automatic version with an open history edit is handed off and the next 
     assert.deepEqual(steps.filter(step => step.startsWith('build:')), ['build:B:web']);
 });
 
+test('R1: same automatic round continues after a read timeout without closing an unverified editor', async t => {
+    const { request, steps, run } = await automation(t, { readTimeout: true, allPass: true });
+    request.target.versionItems[0].version = '3.8.4';
+    const { task } = await run(request);
+    assert.deepEqual(task.actualTarget.versionItems.map(row => row.status), ['blocked', 'passed']);
+    assert.deepEqual(steps.filter(step => step.startsWith('build:')), ['build:B:web']);
+    assert.ok(!steps.includes('close:A'));
+    assert.equal(task.outcome, 'blocked');
+    assert.equal(task.discoveries[0].status, 'interrupted');
+    assert.equal(task.discoveries[1].status, 'complete');
+    assert.ok(task.targetUses.every(row => row.state === 'released'));
+});
+
+for (const firstRead of ['queue', 'native', 'catalog']) {
+    test('R5: failed ' + firstRead + ' read after discovery releases this use and allows B and a new preview', async t => {
+        const { request, steps, run, sessions, plugin } = await automation(t, { firstRead, allPass: true });
+        const { task } = await run(request);
+        assert.deepEqual(task.actualTarget.versionItems.map(row => row.status), ['blocked', 'passed']);
+        assert.deepEqual(task.groups.map(group => group.status), ['blocked', 'skipped', 'passed']);
+        assert.equal(task.groups[1].reason, 'read failed: ' + firstRead);
+        assert.deepEqual(steps.filter(step => step.startsWith('build:')), ['build:B:web']);
+        assert.ok(!steps.includes('close:A'));
+        assert.ok(task.targetUses.every(row => row.state === 'released'));
+        assert.equal(sessions.pending, undefined);
+        const next = await plugin.preview({ ...request, requestId: 'next-preview' });
+        assert.equal(next.canStart, true, next.reason);
+    });
+}
+
 test('unconfirmed native submission retains the session and prevents the next platform and version', async t => {
     const { request, steps, run, context } = await automation(t, { hold: true });
     const { task } = await run(request);
@@ -284,15 +392,18 @@ test('an explicit template rejection is reported and lets the next version creat
     assert.ok(!steps.includes('open:A'));
 });
 
-test('an unconfirmed create or close holds later versions', async t => {
+test('unconfirmed shared creation stops dispatch, but a lost close protects only its own project', async t => {
     for (const options of [{ creationUnknown: true }, { cleanupUnknown: true, allPass: true }]) {
         const { request, steps, run } = await automation(t, options);
         const { task } = await run(request);
         assert.equal(task.outcome, 'unknown');
-        assert.equal(task.actualTarget.versionItems[1].status, 'skipped');
+        assert.equal(task.actualTarget.versionItems[1].status, options.cleanupUnknown ? 'passed' : 'skipped');
         assert.equal(steps.at(-1), 'retain-dashboard');
-        assert.ok(!steps.includes('create:3.8.7:gi'));
-        if (options.cleanupUnknown) assert.ok(steps.includes('retain:A'));
+        assert.equal(steps.includes('create:3.8.7:gi'), !!options.cleanupUnknown);
+        if (options.cleanupUnknown) {
+            assert.ok(steps.includes('retain:A'));
+            assert.equal(steps.filter(s => s === 'build:B:web').length, 1);
+        }
     }
 });
 

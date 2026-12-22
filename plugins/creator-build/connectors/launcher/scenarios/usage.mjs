@@ -27,6 +27,7 @@ mock.module('playwright-core', {
 });
 const { startCreator, startDashboard } = await import('../index.mjs');
 const { createPlugin } = await import('../../../plugin/index.mjs');
+const { CreatorSessions } = await import('../../../executor/session.mjs');
 
 async function fixture(t) {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'creator-cdp-scenario-'));
@@ -116,11 +117,13 @@ async function fixture(t) {
     return { Editor, document: { readyState: ready ? 'complete' : 'loading' } };
   };
 
+  let browserSocket;
   class PageSocket extends EventTarget {
     constructor(url) {
       super();
       const id = new URL(url);
       this.base = 'http://' + id.host;
+      if (id.pathname.startsWith('/devtools/browser/')) browserSocket = this;
       if (state.expireCdpProbe) {
         state.expireCdpProbe();
         return;
@@ -158,6 +161,8 @@ async function fixture(t) {
     }
     const current = sessions.get(location.origin);
     assert.ok(current);
+    if (location.pathname === '/json/version')
+      return Response.json({ webSocketDebuggerUrl: 'ws://' + location.host + '/devtools/browser/' + current.pid });
     assert.equal(location.pathname, '/json/list');
     return Response.json([{ type: 'page', url: target(current.p),
       webSocketDebuggerUrl: 'ws://' + location.host + '/devtools/page/' + current.pid }]);
@@ -170,8 +175,13 @@ async function fixture(t) {
 
   const records = () => [two, three].filter(p => registeredEditors.has(p.appPath))
     .map(p => ({ file: p.appPath, version: p.version, progress: 'finish', state: 'success' }));
+  // Each simulated Dashboard renderer owns its own input witness and receipts.
+  const dashboards = new Map();
   async function dashboardEval(fn, argument) {
-    const prevReq = globalThis.require, prevDash = globalThis.Dashboard;
+    if (!dashboards.has(dashboardPid)) dashboards.set(dashboardPid, vm.createContext({
+      setTimeout, clearTimeout, addEventListener() {}, document: { querySelectorAll: () => [] },
+    }));
+    const scope = dashboards.get(dashboardPid);
     const ipc = {
       sendSync: channel => { assert.equal(channel, 'lib-config:getAppVersion'); return dash.version; },
       send(channel, ...args) {
@@ -217,13 +227,13 @@ async function fixture(t) {
     };
     const profile = { get: () => options, set: (_, v) => { options = v; }, remove: () => { options = undefined; } };
     const dashboardRender = join(dash.resourcesPath, 'cocos.asar/dashboard-render/dist');
-    globalThis.require = name => ({
+    scope.require = name => ({
       '@base/electron-base-ipc': ipc, '@base/electron-profile': { load: () => profile },
       fs: { realpathSync: p => p, lstatSync, statSync }, path: { isAbsolute, join, relative, sep },
       [join(dashboardRender, 'vue-component/license/license')]: { default: () => true },
       [join(dashboardRender, 'editor-plugins/config')]: { IProducts: { Creator: 'creator' } },
     })[name];
-    globalThis.Dashboard = { Project: { async open(p, editor) {
+    scope.Dashboard = { Project: { async open(p, editor) {
       assert.equal(openInFlight, false, 'Dashboard launch requests must be serialized');
       openInFlight = true;
       try {
@@ -236,32 +246,55 @@ async function fixture(t) {
         return true;
       } finally { openInFlight = false; }
     } } };
-    try { return await fn(argument); }
-    finally {
-      if (prevReq === undefined) delete globalThis.require; else globalThis.require = prevReq;
-      if (prevDash === undefined) delete globalThis.Dashboard; else globalThis.Dashboard = prevDash;
-    }
+    return structuredClone(await vm.runInContext('(' + fn + ')', scope)(argument));
   }
-  const connect = async (base, config) => {
+  const connect = async (transport, config) => {
+    const base = browserSocket.base;
     const s = sessions.get(base);
     assert.ok(s);
     assert.equal(config.noDefaults, true);
     if (s.p !== dash) assert.ok(probes.get(base) > 1, 'Playwright must wait for editor identity');
     events.push(['playwright-connect', s.p.version, s.pid]);
     let closed = false;
+    const renderer = s.renderer ??= vm.createContext({ ...snapshot(s), window: { addEventListener() {}, removeEventListener() {} },
+      crypto, console });
+    renderer.Editor = snapshot(s).Editor;
+    const quit = () => {
+      events.push(['native-quit', s.pid]);
+      if (state.onNativeQuit) return state.onNativeQuit(s.pid);
+      if (state.nativeQuitPending) return;
+      const current = processTable.find(p => p.pid === s.pid);
+      if (current) processTable.splice(processTable.indexOf(current), 1);
+      if (state.loseQuitReply) throw new Error('Application exited before reply');
+    };
+    renderer.Editor.App ??= {};
+    if (!state.missingQuit) renderer.Editor.App.quit = quit;
+    renderer.Editor.Package = { getPackages: () => [{ info: { contributions: { messages: {
+      'query-dirty': { public: true, methods: ['default.query-dirty'] },
+    } } } }] };
+    renderer.Editor.Panel.has = () => true;
+    renderer.Editor.Message = { request() { return state.sceneUnavailable ? undefined : state.sceneDirty === true; } };
+    renderer.require = () => ({ remote: { app: state.missingQuit ? {} : { quit } } });
+    renderer.document.querySelectorAll = selector => state.modalVisible && selector.includes('dialog') ? [{ getClientRects: () => [1] }] : [];
     const page = {
       url: () => target(s.p),
+      mainFrame: () => page, frames: () => [page],
       evaluate(fn, argument) {
         if (closed) throw new Error('Session closed');
-        return s.p === dash ? dashboardEval(fn, argument) : vm.runInNewContext('(' + fn.toString() + ')()', snapshot(s));
+        if (fn.name === 'creatorIdentity' && state.identityRead) return state.identityRead();
+        if (fn.name === 'requestNativeQuit' && state.beforeNativeQuit) state.beforeNativeQuit();
+        return s.p === dash ? dashboardEval(fn, argument) : vm.runInContext('(' + fn.toString() + ')', renderer)(argument);
       },
     };
+    const context = { pages: () => [page], exposeBinding() {}, addInitScript() {} };
+    page.context = () => context;
     const browser = Object.assign(new EventEmitter(), {
-      contexts: () => [{ pages: () => [page] }],
+      contexts: () => [context],
       isConnected: () => !closed,
       async close() {
         if (state.beforeBrowserClose) await state.beforeBrowserClose(s);
         closed = true;
+        transport.close();
         events.push(['disconnect', s.pid]);
         this.emit('disconnected');
       },
@@ -276,7 +309,13 @@ async function fixture(t) {
 
 test('QA supplies one Creator executable and receives its project session', async t => {
   const f = await fixture(t);
-  const session = await startCreator({ creatorPath: f.two.executable, projectPath: f.project2 });
+  let owned;
+  const session = await startCreator({ creatorPath: f.two.executable, projectPath: f.project2, onOwned(handle) {
+    owned = handle;
+    assert.equal(handle.status().state, 'disconnected');
+    assert.equal(f.events.some(e => e[0] === 'readiness'), false);
+  } });
+  assert.equal(owned, session);
   assert.deepEqual(f.events.find(e => e[0] === 'start'), ['start', f.two.version, ['--path', f.project2]]);
   assert.equal(f.events.some(e => e[0] === 'ipc'), false);
   assert.deepEqual(f.events.filter(e => e[0] === 'readiness').map(e => e[2]), [false, true]);
@@ -284,6 +323,141 @@ test('QA supplies one Creator executable and receives its project session', asyn
   assert.equal(session.version, f.two.version);
   await session.disconnect();
   assert.ok(f.processTable.some(p => p.pid === session.pid));
+});
+
+test('stopping a stalled identity read releases the executor and preserves the original instance', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  const sessions = new CreatorSessions();
+  const targets = [
+    { launchMode: 'direct', creatorPath: f.three.appPath, version: f.three.version, projectPath: f.project3 },
+    { launchMode: 'direct', creatorPath: f.two.appPath, version: f.two.version, projectPath: f.project2 },
+  ];
+  const prepared = [];
+  const plugin = createPlugin({ dataDirectory: join(f.root, 'data'), outputDirectory: join(f.root, 'tasks') }, {
+    sessions, prepare: async session => {
+      prepared.push(session.pid);
+      return { status: 'passed', buildSubmitted: false, tasks: { idle: true, unchanged: true },
+        restoration: { status: 'passed' }, identity: { creatorVersion: session.version, projectPath: session.project },
+        cases: [{ platform: { categoryId: 'native', platformId: 'web-desktop' }, title: 'Web', editableFields: [], steps: [] }] };
+    },
+  });
+  const take = (index, requestId) => plugin.prepareCases({ chainId: 'build', target: targets[index],
+    targetItemId: 'item' + index, requestId }, { chainId: 'build', draftId: 'draft', bindingRev: 1, inputRev: 1 });
+  const setup = (actionId, input = {}) => plugin.setupAction({ chainId: 'build', actionId, input });
+  const entered = Promise.withResolvers(), reply = Promise.withResolvers();
+  f.state.identityRead = () => { entered.resolve(); return reply.promise; };
+  const pending = take(0, 'first');
+  await entered.promise;
+  const [live] = (await setup('queryLifecycle')).lifecycle;
+  await setup('stopPreparation', { operationId: live.operationId });
+  const stopped = await pending;
+  assert.equal(stopped.diagnostics[0].code, 'CREATOR_PREPARATION_STOPPED');
+  assert.ok(stopped.instanceRef);
+  assert.equal(stopped.dispatchHold, undefined);
+  assert.equal(stopped.actualTarget.state, 'disconnected');
+  assert.deepEqual(prepared, []);
+  reply.resolve({ version: f.three.version, project: f.project3 });
+  const again = Promise.withResolvers();
+  f.state.identityRead = () => { again.resolve(); return new Promise(() => {}); };
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const retry = take(0, 'retry');
+  await again.promise;
+  t.mock.timers.tick(120000);
+  const timeout = await retry;
+  assert.equal(timeout.dispatchHold, undefined);
+  assert.equal(timeout.actualTarget.pid, stopped.actualTarget.pid);
+  assert.ok(timeout.instanceRef);
+  assert.deepEqual((await setup('queryLifecycle')).lifecycle, []);
+  t.mock.timers.reset();
+
+  // The same identity is read a second time before allowing interaction on reuse.
+  const inspecting = Promise.withResolvers();
+  let reads = 0;
+  f.state.identityRead = () => {
+    if (++reads === 1) return { version: f.three.version, project: f.project3 };
+    inspecting.resolve();
+    return new Promise(() => {});
+  };
+  const reuse = take(0, 'reuse');
+  await inspecting.promise;
+  const [next] = (await setup('queryLifecycle')).lifecycle;
+  await setup('stopPreparation', { operationId: next.operationId });
+  const interrupted = await reuse;
+  assert.equal(interrupted.diagnostics[0].code, 'CREATOR_PREPARATION_STOPPED');
+  assert.equal(interrupted.dispatchHold, undefined);
+  assert.deepEqual(prepared, []);
+
+  f.state.identityRead = undefined;
+  assert.equal((await take(1, 'independent')).status, 'ready');
+  assert.equal(prepared.length, 1);
+  assert.notEqual(prepared[0], stopped.actualTarget.pid);
+  assert.equal((await take(0, 'resume')).status, 'ready');
+  assert.equal(prepared[1], stopped.actualTarget.pid);
+  assert.equal(f.events.filter(e => e[0] === 'start').length, 2);
+  assert.equal(f.events.filter(e => e[0] === 'native-quit' || e[0] === 'stop-owned').length, 0);
+});
+
+test('the same workbench reconnects its Dashboard after CDP loss, detach and an operator exit', async t => {
+  const f = await fixture(t);
+  const sessions = new CreatorSessions();
+  const acquire = () => sessions.dashboardFor(f.dash.appPath, 'query');
+  const first = await acquire();
+  await f.browsers.get(first.pid).close();
+  assert.equal(await acquire(), first);
+  assert.equal((await first.listCreators())[0].version, f.three.version);
+  sessions.keepDashboard = true;
+  await sessions.finishDashboard(false);
+  assert.equal(await acquire(), first);
+  await sessions.finishDashboard(false);
+  assert.equal(f.events.filter(e => e[0] === 'start').length, 1);
+  assert.equal(f.events.filter(e => e[0] === 'stop-owned').length, 0);
+  f.processTable.splice(0, 1);
+  const next = await acquire();
+  assert.notEqual(next.pid, first.pid);
+  assert.equal(f.events.filter(e => e[0] === 'start').length, 2);
+  await sessions.shutdown();
+  assert.deepEqual(f.events.filter(e => e[0] === 'stop-owned'), [['stop-owned', next.pid]]);
+});
+
+test('a replacement Dashboard is freshly verified, exclusive and never inherits disposal rights', async t => {
+  const f = await fixture(t);
+  const sessions = new CreatorSessions();
+  const first = await sessions.dashboardFor(f.dash.appPath);
+  f.processTable[0] = { ...f.processTable[0], startedAt: 'other' };
+  const replacement = await sessions.dashboardFor(f.dash.appPath);
+  assert.notEqual(replacement, first);
+  assert.equal(replacement.borrowed, true);
+  assert.equal(replacement.pid, first.pid);
+  await assert.rejects(new CreatorSessions().dashboardFor(f.dash.appPath), /控制锁|其他工作台/);
+  await assert.rejects(replacement.close(), /保留原窗口/);
+  await sessions.shutdown();
+  assert.deepEqual(f.events.filter(e => e[0] === 'stop-owned'), []);
+  assert.equal(f.events.filter(e => e[0] === 'start').length, 1);
+});
+
+test('CDP reattachment never clears an unknown native creation or replays it', async t => {
+  const f = await fixture(t);
+  const controller = await startDashboard({ dashboardPath: f.dash.appPath });
+  f.state.uncertainCreate = true;
+  const input = { creatorPath: f.three.appPath, template: 'gi', projectPath: join(f.root, 'new') };
+  await assert.rejects(controller.createProjectFromTemplate(input), { outcome: 'unknown' });
+  await controller.disconnect();
+  assert.equal(await controller.ensureConnected(), 'reconnected');
+  assert.equal((await controller.listCreators())[0].version, f.three.version);
+  await assert.rejects(controller.createProjectFromTemplate(input), /工程创建请求状态不明/);
+  await assert.rejects(controller.close(), { outcome: 'unknown' });
+  assert.equal(f.events.filter(e => e[1] === 'lib-project:generateFromProduct').length, 1);
+  await controller.disconnect();
+});
+
+test('handoff requires the original editor page even if its process survived', async t => {
+  const f = await fixture(t);
+  const editor = await startCreator({ creatorPath: f.three.appPath, projectPath: f.project3 });
+  editor.page.isClosed = () => true;
+  await assert.rejects(editor.handoff(), { outcome: 'unknown', stage: 'creator-identity' });
+  assert.equal(editor.status().state, 'disconnected');
+  assert.equal(f.browsers.get(editor.pid).isConnected(), false);
+  assert.equal(f.events.filter(e => e[0] === 'stop-owned').length, 0);
 });
 
 test('the workbench plugin creates once without opening Creator and saves a receipt for first launch', async t => {
@@ -483,7 +657,7 @@ test('reports an unexpected disconnect and never closes a reused PID', async t =
   const index = f.processTable.findIndex(p => p.pid === session.pid);
   f.processTable[index] = { ...f.processTable[index], startedAt: 'reused-pid' };
   await assert.rejects(session.close(), /身份已变化/);
-  assert.equal(session.status().state, 'uncertain');
+  assert.equal(session.status().state, 'disconnected');
   assert.equal(f.events.filter(e => e[0] === 'stop-owned').length, 0);
 });
 
@@ -539,22 +713,24 @@ test('closing an owned Dashboard after Creator exits allows the next command to 
   await next.close();
 });
 
-test('a Dashboard startup failure reaps the owned process and allows a clean retry', async t => {
+test('a Dashboard startup failure leaves the process for a fresh connection without duplicate launch', async t => {
   const f = await fixture(t);
   f.state.dashboardCdpFailure = () => {};
   await assert.rejects(startDashboard({ dashboardPath: f.dash.appPath }), error => {
     assert.equal(error.stage, 'cdp-endpoint');
-    assert.equal(error.processState, 'closed');
+    assert.equal(error.processState, 'unknown');
     assert.equal(error.outcome, 'blocked');
-    assert.deepEqual(f.events.filter(e => e[0] === 'stop-owned'), [['stop-owned', error.pid]]);
+    assert.deepEqual(f.events.filter(e => e[0] === 'stop-owned'), []);
     return true;
   });
-  assert.deepEqual(f.processTable, []);
-
+  assert.equal(f.processTable.length, 1);
   f.state.dashboardCdpFailure = undefined;
   const dashboard = await startDashboard({ dashboardPath: f.dash.appPath });
   assert.equal(dashboard.version, '2.2.2');
-  await dashboard.disconnect();
+  assert.equal(dashboard.borrowed, true);
+  assert.equal(dashboard.pid, f.processTable[0].pid);
+  assert.equal(f.events.filter(event => event[0] === 'start').length, 1);
+  await dashboard.retire();
 });
 
 test('Dashboard startup reports an uncertain result when the process identity changes', async t => {
@@ -565,8 +741,9 @@ test('Dashboard startup reports an uncertain result when the process identity ch
   await assert.rejects(startDashboard({ dashboardPath: f.dash.appPath }), error => {
     assert.equal(error.pid, f.processTable[0].pid);
     assert.equal(error.processState, 'unknown');
-    assert.equal(error.outcome, 'unknown');
-    assert.match(error.cleanupError, /身份已变化/);
+    assert.equal(error.stage, 'cdp-endpoint');
+    assert.equal(error.outcome, 'blocked');
+    assert.equal(f.processTable[0].startedAt, 'reused');
     return true;
   });
   assert.equal(f.events.filter(e => e[0] === 'stop-owned').length, 0);
@@ -602,7 +779,7 @@ test('close includes the transport deadline and does not stop the process later 
   };
   const isUnknownDetach = error => error.stage === 'session-detach' && error.outcome === 'unknown';
   await assert.rejects(session.close({ timeoutMs: 30 }), isUnknownDetach);
-  assert.equal(session.status().state, 'uncertain');
+  assert.equal(session.status().state, 'connected');
   await assert.rejects(session.handoff({ timeoutMs: 30 }), isUnknownDetach);
   assert.equal(disconnects, 1);
   assert.ok(f.processTable.some(p => p.pid === session.pid));
@@ -614,3 +791,89 @@ test('close includes the transport deadline and does not stop the process later 
   assert.equal(disconnects, 1);
 });
 
+
+test('safe close reconnects the original Creator and confirms native exit without terminating it', async t => {
+  const f = await fixture(t);
+  for (const [install, project] of [[f.two, f.project2], [f.three, f.project3]]) {
+    const session = await startCreator({ creatorPath: install.appPath, projectPath: project });
+    assert.equal(await session.checkProcess(), 'running');
+    await session.disconnect();
+    f.state.loseQuitReply = install === f.three;
+    assert.equal((await session.close({ requireSafe: true })).state, 'closed');
+    assert.equal(await session.checkProcess(), 'closed');
+    assert.equal(f.events.filter(event => event[0] === 'native-quit' && event[1] === session.pid).length, 1);
+  }
+  assert.deepEqual(f.events.filter(event => event[0] === 'stop-owned'), []);
+});
+
+test('native quit waits for disappearance when ps loses the command during exit', async t => {
+  const f = await fixture(t);
+  const session = await startCreator({ creatorPath: f.three.appPath, projectPath: f.project3 });
+  f.state.onNativeQuit = pid => {
+    const row = f.processTable.findIndex(p => p.pid === pid);
+    f.processTable[row] = { ...f.processTable[row], command: '(CocosCreator)' };
+    setTimeout(() => f.processTable.splice(row, 1), 30);
+  };
+  assert.equal((await session.close({ requireSafe: true })).state, 'closed');
+  assert.equal(f.processTable.length, 0);
+  assert.equal(f.events.filter(e => e[0] === 'native-quit').length, 1);
+  assert.equal(f.events.some(e => e[0] === 'stop-owned'), false);
+});
+
+test('native quit does not confirm a reused PID', async t => {
+  const f = await fixture(t);
+  const session = await startCreator({ creatorPath: f.two.appPath, projectPath: f.project2 });
+  f.state.onNativeQuit = () => {
+    f.processTable[0] = { ...f.processTable[0], startedAt: 'replacement' };
+  };
+  await assert.rejects(session.close({ requireSafe: true }), { closeIssued: true, outcome: 'unknown' });
+  assert.equal(session.status().processState, 'unknown');
+  assert.equal(session.status().state, 'disconnected');
+  assert.equal(f.events.some(e => e[0] === 'stop-owned'), false);
+});
+
+test('safe close preserves dirty scene, login and a last-moment refusal', async t => {
+  const f = await fixture(t);
+  const session = await startCreator({ creatorPath: f.three.appPath, projectPath: f.project3 });
+  for (const reason of ['sceneDirty', 'modalVisible', 'beforeNativeQuit']) {
+    f.state[reason] = reason === 'beforeNativeQuit' ? () => { f.state.modalVisible = true; } : true;
+    await assert.rejects(session.close({ requireSafe: true }), { closeIssued: false });
+    assert.equal(await session.checkProcess(), 'running');
+    delete f.state[reason];
+  }
+  f.state.modalVisible = false;
+  // This failure preserves the connected session and never falls back to SIGTERM.
+  f.state.nativeQuitPending = true;
+  f.state.sceneUnavailable = true;
+  await assert.rejects(session.close({ requireSafe: true, timeoutMs: 500 }), { closeIssued: true, outcome: 'unknown' });
+  assert.equal(await session.checkProcess(), 'running');
+  await assert.rejects(session.close({ requireSafe: true }), { closeIssued: true, outcome: 'unknown' });
+  assert.equal(f.events.filter(event => event[0] === 'native-quit').length, 1);
+  assert.deepEqual(f.events.filter(event => event[0] === 'stop-owned'), []);
+});
+
+test('safe close with an unavailable native quit API does not terminate the process', async t => {
+  const f = await fixture(t);
+  f.state.missingQuit = true;
+  const session = await startCreator({ creatorPath: f.three.appPath, projectPath: f.project3 });
+  await assert.rejects(session.close({ requireSafe: true }), { closeIssued: false });
+  assert.equal(await session.checkProcess(), 'running');
+  assert.deepEqual(f.events.filter(event => ['native-quit', 'stop-owned'].includes(event[0])), []);
+});
+
+test('unbind releases the detached Creator without reconnecting or closing it', async t => {
+  const f = await fixture(t);
+  const session = await startCreator({ creatorPath: f.two.appPath, projectPath: f.project2 });
+  await session.disconnect();
+  const count = f.events.length;
+  assert.equal((await session.unbind()).state, 'unbound');
+  assert.equal(session.status().state, 'unbound');
+  assert.equal(await session.checkProcess(), 'running');
+  await assert.rejects(session.connect(), /已解除/);
+  assert.equal(f.events.length, count);
+  await assert.rejects(startCreator({ creatorPath: f.two.appPath, projectPath: f.project2 }), /已有运行实例/);
+  assert.equal(f.events.filter(e => e[0] === 'start').length, 1);
+  const index = f.processTable.findIndex(p => p.pid === session.pid);
+  f.processTable[index] = { ...f.processTable[index], startedAt: 'reused-pid' };
+  await assert.rejects(session.checkProcess(), /身份已变化/);
+});

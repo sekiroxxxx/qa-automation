@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { newPreviewId } from '../executor/application/preview-permits.mjs';
 import { realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { chainId, definitionFor, normalizeTarget, pluginId } from './cases.mjs';
@@ -34,7 +35,7 @@ async function directory(path, label) {
 export async function previewAutomaticBuild(request, projectCreation) {
     const { target, collection } = request;
     const versionItems = target.versionItems;
-    const preview = { id: randomUUID(), requestId: request.requestId, pluginId, chainId, title: request.title,
+    const preview = { id: newPreviewId(chainId), requestId: request.requestId, pluginId, chainId, title: request.title,
         selectedCount: Array.isArray(versionItems) ? versionItems.length : 0, canStart: false, reason: '',
         resolvedCount: null, plannedSubmissions: null, items: [] };
     const targets = [];
@@ -142,6 +143,9 @@ export async function registerAutomaticDiscovery(state, item, prepared, checkpoi
     if (prepared.targetItemId !== targetItemId || !['complete', 'interrupted'].includes(status))
         throw new Error('Builder 发现结果与当前版本项不一致');
     const candidates = new Map(prepared.groups.map(group => [group.platformId, group]));
+    if (candidates.size !== prepared.groups.length || prepared.identity?.creatorVersion !== item.target.version ||
+        prepared.identity?.projectPath !== item.target.projectPath)
+        throw new Error('发现清单与核验的 Creator 版本、工程或平台不匹配');
     const seen = new Set(), groups = [], groupResults = [], itemResults = [];
     const platforms = prepared.discovery.platforms.map(platform => {
         const { platformId, title, readiness } = platform;
@@ -155,16 +159,21 @@ export async function registerAutomaticDiscovery(state, item, prepared, checkpoi
         const groupId = 'group-' + randomUUID(), instanceId = 'member-' + randomUUID(), id = 'result-' + randomUUID();
         if (platform.reason) entry.reason = platform.reason;
         const { selection, execute } = candidate;
+        if (readiness !== 'ready' || selection.platform.platformId !== platformId ||
+            selection.useCurrentConfiguration !== true || selection.steps?.length !== 0)
+            throw new Error('发现清单只能登记当次平台的沿用工程配置用例');
         const definition = definitionFor({ platform: selection.platform, title, steps: [], editableFields: [] }, prepared.identity);
         const member = { instanceId, caseId: definition.id };
         const scope = { groupId, targetItemId, platformId };
         const pending = () => ({ title, status: 'pending', checks: [], nativeTasks: [], evidence: [] });
-        entry.groups.push({ groupId, title, expectedItems: [{ id, ...member }] });
+        const reuse = { version: 1, useCurrentConfiguration: true, caseRevision: definition.revision, definition };
+        entry.groups.push({ groupId, title, expectedItems: [{ id, ...member, reuse }] });
         groups.push({ ...scope, title, selection, execute, members: [{ member, definition, selection }] });
         groupResults.push({ ...scope, ...pending() });
         itemResults.push({ ...scope, ...pending(), id, ...member, target: platformId });
         return entry;
     });
+    if ([...candidates.keys()].some(id => !seen.has(id))) throw new Error('执行组合超出本轮发现平台');
     const discovery = { targetItemId, status, ...(reason && { reason }), platforms };
     const index = task.discoveries.findIndex(row => row.targetItemId === targetItemId);
     if (task.discoveries[index]?.status !== 'pending') throw new Error('平台清单已登记');

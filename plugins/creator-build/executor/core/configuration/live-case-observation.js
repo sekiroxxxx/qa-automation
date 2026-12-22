@@ -1,14 +1,14 @@
 'use strict';
 
 const { fieldDefinitions, schemaFields: declaredFields, targetPurposes } = require('./case-fields');
-const { fieldResult } = require('./case-credibility');
+const { fieldResult, isBuilderRequired } = require('./case-credibility');
 const { lockedRemoteValue, supportsBundleLink } = require('./main-bundle-configuration');
 const { readRenderedChoices } = require('./configuration-session');
-const { readOpenPaasGames } = require('./openpaas-game');
+const { readOpenPaasGames, platformGameKey } = require('./openpaas-game');
 const { readAndroidApiLevels } = require('./android-api-level');
 const { defaultTarget } = require('../planning/case-generation');
 
-async function readCaseFields(frame, form, schema, identity, platform, targets, assertCurrent, { sdkPending = false, only } = {}) {
+async function readCaseFields(frame, form, schema, identity, platform, targets, assertCurrent, { sdkPending = false, only, authorize } = {}) {
     const template = fieldDefinitions(identity, schema);
     const purposes = targetPurposes(targets, template);
     if (supportsBundleLink(identity, template) && lockedRemoteValue(targets?.compression) !== undefined
@@ -18,24 +18,34 @@ async function readCaseFields(frame, form, schema, identity, platform, targets, 
         if (only && !only.has(purpose)) continue;
         const expected = Object.prototype.hasOwnProperty.call(template, purpose) && template[purpose];
         if (!expected) continue;
-        if (expected.control === 'game' && platform.platformId !== 'openpaas') continue;
+        if (expected.binding.targetPlatform && expected.binding.targetPlatform !== platform.platformId) continue;
+        if (expected.control === 'game' && expected.key !== platformGameKey(platform.platformId)) continue;
         const { binding, property } = expected;
         const options = property.editPresentationOptions;
         const declaration = { binding, type: expected.type, values: property.enum, hidden: property.hidden && expected.control !== 'game',
             readonly: property.builderReadonly || options?.readonly || options?.disabled, verifyRules: property.external?.verifyRules,
-            builderRequired: property.builderRequired,
+            builderRequired: isBuilderRequired(property),
             minLength: property.minLength, maxLength: property.maxLength, pattern: property.pattern,
             minimum: property.minimum, maximum: property.maximum, exclusiveMinimum: property.exclusiveMinimum,
             exclusiveMaximum: property.exclusiveMaximum, multipleOf: property.multipleOf, integer: property.type === 'integer' };
         schemaFields.push(declaration);
         const matches = form.fields.filter(field => field.key === expected.key);
         const visible = matches.filter(field => field.visible === true);
+        if (visible.length === 1) {
+            const rendered = visible[0];
+            if (rendered.required) declaration.builderRequired = true;
+            if (expected.control === 'text') {
+                if (rendered.minLength != null) declaration.minLength = Math.max(declaration.minLength ?? 0, rendered.minLength);
+                if (rendered.maxLength != null) declaration.maxLength = Math.min(declaration.maxLength ?? Infinity, rendered.maxLength);
+                if (rendered.pattern && !declaration.pattern) declaration.pattern = '^(?:' + rendered.pattern + ')$';
+            }
+        }
         for (const field of matches) {
             const row = { binding, id: field.id, group: field.group, type: field.controlType,
                 label: field.label, visible: field.visible, editable: field.editable };
             controls.push(row);
             if (expected.androidApiLevel && sdkPending) {
-                row.reason = 'Android SDK 设置写入待确认';
+                row.reason = 'ANDROID_SDK_WRITE_PENDING';
                 continue;
             }
             if (visible.length !== 1 || row.visible !== true || !row.id) continue;
@@ -52,7 +62,7 @@ async function readCaseFields(frame, form, schema, identity, platform, targets, 
                     await control.and(frame.locator(':enabled:not([aria-disabled="true"])')).waitFor({ state: 'visible' });
                     if (assertCurrent) await assertCurrent();
                     row.editable = true;
-                    const observed = await readOpenPaasGames(control, frame);
+                    const observed = await readOpenPaasGames(control, frame, authorize, binding.key);
                     row.value = observed.selected;
                     row.choices = observed.choices;
                 } catch (error) {
@@ -68,7 +78,7 @@ async function readCaseFields(frame, form, schema, identity, platform, targets, 
             if (expected.control === 'text' && row.type === 'text') row.value = await control.inputValue();
             if (expected.control === 'number' && row.type === 'number') {
                 const value = await control.inputValue();
-                if (value !== '') row.value = Number(value);
+                if (value.trim() !== '') row.value = Number(value);
             }
             if (expected.control === 'toggle' && ['checkbox', 'switch'].includes(row.type)) row.value = await control.isChecked();
             if (expected.control === 'menu' && ['button', 'combobox'].includes(row.type)) {
@@ -82,17 +92,18 @@ async function readCaseFields(frame, form, schema, identity, platform, targets, 
                             .waitFor({ state: 'visible', timeout: 3000 });
                     }
                     if (expected.androidApiLevel) {
-                        observed = await readAndroidApiLevels(control, frame, expected);
+                        observed = await readAndroidApiLevels(control, frame, expected, authorize);
                         declaration.values = observed.options.map(choice => choice.value);
                         expected.property = { ...property, enum: declaration.values,
                             enumDescriptions: observed.options.map(choice => choice.label) };
                     } else {
                         observed = await readRenderedChoices(control, frame,
-                            { enum: property.enum, enumDescriptions: property.enumDescriptions }, expected.key);
+                            { enum: property.enum, enumDescriptions: property.enumDescriptions }, expected.key, authorize);
                     }
                 } catch (error) {
                     if (error.choiceCleanupError || error.code === 'UI_CHOICE_MENU_ALREADY_OPEN') error.stopObservation = true;
                     row.reason = error.code || error.message;
+                    if (expected.androidApiLevel && error.availableChoices) row.availableChoices = error.availableChoices;
                     if (error.stopObservation) {
                         error.fieldIssue = { field: binding.key, purpose, stage: 'binding', reason: row.reason };
                         throw error;
@@ -140,11 +151,15 @@ function fieldDiagnostics(observation, schema, form, editableFields, fromModel =
     const result = declared.filter(field => !offered.has(field.purpose)).map(field => {
         const group = form.fields.find(control => control.key === field.key && control.visible === true);
         const observed = observation.controls.find(control => control.binding.key === field.key && control.reason);
+        const known = group || fromModel.has(field.purpose) || field.binding.targetPlatform || field.property.builderBindingError;
         const readiness = !field.unavailable && observation.template[field.purpose]
             && fieldResult(observation, observation.template[field.purpose], field.purpose, { explicit: false, requiredChoices: [] });
         return { id: field.purpose, key: field.key, scope: field.binding.schemaOwner,
             title: group?.label || field.property.title || field.property.label || field.key,
-            ...((group || fromModel.has(field.purpose)) && field.property.builderRequired && { required: true }),
+            ...((field.control === 'game' || field.sharedField && field.key.endsWith('.appid')) && { game: true }),
+            ...(field.sharedField && { sharedField: true }),
+            ...(known && (isBuilderRequired(field.property) || group?.required) && { required: true }),
+            ...(observed?.availableChoices && { availableChoices: observed.availableChoices }),
             reason: field.unavailable || field.property.inventoryReason || fromModel.get(field.purpose)?.reason
                 || observed?.reason || readiness?.reason || 'FIELD_CHOICES_UNAVAILABLE' };
     });

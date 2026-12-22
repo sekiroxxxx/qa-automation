@@ -19,8 +19,6 @@ const writeJSON = (path, value) => writeFile(path, JSON.stringify(value));
 function materialNote(target, row) {
   const file = row.agcServiceConfigPath ?? target.agcServiceConfigPath;
   if (!file) return;
-  if (file.endsWith("/unreadable.json"))
-    return "AGC 补充文件不是可读取的本机 JSON 文件，执行时先检查工程现有配置";
   if (row.agcServiceConfigPath)
     return "AGC 补充文件将在 " + row.version + " 执行时核对";
   const replace = row.replaceAgcServiceConfig ?? target.replaceAgcServiceConfig;
@@ -383,6 +381,7 @@ export async function createPlugin(context) {
     },
     async start(previewId) {
       const { request, plan, mode } = plans.get(previewId);
+      plans.delete(previewId);
       await log("start", { previewId, requestId: request.requestId });
       if (mode === "agc-start-error") throw new Error("模拟派发回报中断");
       const record = resultFor(request, plan, mode);

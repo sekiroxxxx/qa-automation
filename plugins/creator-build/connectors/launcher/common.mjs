@@ -1,8 +1,8 @@
 export const cdpArgs = ['--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1'];
 
 export class LaunchError extends Error {
-  constructor(stage, message) {
-    super(message);
+  constructor(stage, message, options) {
+    super(message, options);
     this.name = 'LaunchError';
     this.stage = stage;
   }
@@ -13,23 +13,54 @@ export function deadline(timeoutMs = 45000) {
   return Date.now() + timeoutMs;
 }
 
+function launchTimeout(stage) {
+  const message = {
+    'cdp-endpoint': '等待本轮进程的调试连接超时，请核对原进程和窗口',
+    'editor-ready': '等待 Creator 编辑器就绪超时，未能核实版本和工程。请检查原窗口是否有待处理的对话框',
+    'creator-identity': '核验 Creator 页面身份超时，请检查原窗口',
+    'dashboard': '等待 Dashboard 回报超时，请核对原请求',
+  }[stage];
+  return Object.assign(new LaunchError(stage, message || '等待超时'), { code: 'LAUNCH_TIMEOUT' });
+}
+
 export function remaining(until, stage) {
   const ms = until - Date.now();
-  if (ms <= 0) throw new LaunchError(stage, '等待超时');
+  if (ms <= 0) throw launchTimeout(stage);
   return ms;
 }
 
-export function withDeadline(action, until, stage) {
+// Pass a signal only for reads that can safely be abandoned without a receipt.
+export function withDeadline(action, until, stage, signal) {
+  checkStop(signal, stage);
   const ms = remaining(until, stage);
-  let timer;
+  let timer, abort;
   const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new LaunchError(stage, '等待超时')), ms);
+    timer = setTimeout(() => reject(launchTimeout(stage)), ms);
+    if (signal) {
+      abort = () => reject(stopError(stage));
+      signal.addEventListener('abort', abort, { once: true });
+    }
   });
-  return Promise.race([Promise.resolve().then(action), timeout]).finally(() => clearTimeout(timer));
+  return Promise.race([Promise.resolve().then(() => {
+    checkStop(signal, stage);
+    return action();
+  }), timeout]).finally(() => {
+    clearTimeout(timer);
+    if (abort) signal.removeEventListener('abort', abort);
+  });
 }
 
-export async function waitFor(check, until, stage) {
+function stopError(stage) {
+  return Object.assign(new LaunchError(stage, '已停止后续启动操作'), { outcome: 'stopped' });
+}
+
+export function checkStop(signal, stage) {
+  if (signal?.aborted) throw stopError(stage);
+}
+
+export async function waitFor(check, until, stage, signal) {
   while (true) {
+    checkStop(signal, stage);
     remaining(until, stage);
     const result = await check();
     if (result) return result;

@@ -16,6 +16,71 @@ function waitFor(predicate) {
     return predicate().then(result => assert.equal(result, true));
 }
 
+test('AGC import rebinds the explicit Android package; later invalidation must not echo the saved value', async t => {
+    const { freezePlan } = require('../executor/core/planning/frozen-plan');
+    const { contentDigest } = require('../executor/core/content-digest');
+    const projectPath = await realpath(await mkdtemp(join(tmpdir(), 'creator-package-reread-')));
+    t.after(() => rm(projectPath, { recursive: true, force: true }));
+    const sourcePath = join(projectPath, 'material.json'), destination = join(projectPath, 'settings/agconnect-services.json');
+    await mkdir(join(projectPath, 'settings'));
+    await writeFile(sourcePath, '{}');
+    const key = 'packages.android.packageName', id = 'field-package:android:packageName', target = 'com.example.explicit';
+    const platform = { categoryId: 'native', platformId: 'huawei-agc' };
+    const identity = { adapter: 'creator3', creatorVersion: '3.8.8', os: 'darwin', builderUiVersion: 'test',
+        builderWebVersion: 'test', projectPath };
+    const plan = freezePlan({ identity, mode: 'build', scope: [platform], cases: [{
+        id: 'agc', platform, intent: { steps: [{ purpose: key, target }], agcMaterial: { sourcePath } },
+        operations: [], requirements: [], retained: [], source: { hostDigest: contentDigest(identity) },
+    }], diagnostics: [] });
+    const schema = { common: { properties: {} }, platformOptions: { plugins: [
+        { pluginId: 'android', optionsKey: 'packages.android', builtin: true, views: [{}], properties: { packageName: { type: 'string' } } },
+        { pluginId: 'huawei-agc', optionsKey: 'packages.huawei-agc', builtin: true, views: [{}], properties: { serviceConfigPath: { type: 'string' } } },
+    ] } };
+    const fields = [{ key, id }, { key: agcConfigField, id: agcConfigControl }].map(field =>
+        ({ ...field, visible: true, editable: true, controlType: 'text' }));
+    let imported = false, rendered = target, saved = target;
+    const edits = [];
+    const root = { childFrames: () => [], locator(selector) {
+        const material = selector.includes(agcConfigControl);
+        return { filter() { return this; }, count: async () => 1, evaluateAll: async () => ({ fields }),
+            isVisible: async () => true, isEditable: async () => true, isEnabled: async () => true,
+            inputValue: async () => rendered, async fill(value) {
+                if (!material) { edits.push(value); rendered = value; }
+            }, async press() {
+                if (material) {
+                    await copyFile(sourcePath, destination);
+                    imported = true;
+                    rendered = 'com.example.frommaterial';
+                }
+                saved = rendered;
+            } };
+    } };
+    const adapter = { root, navigation: async () => ({ route: 'form', category: 'native', title: 'AGC', rebuild: false }),
+        platformId: entry => entry.id, isForm: state => state.route === 'form', bindForm: () => ({ status: 'read', fields }),
+        buildControl: () => ({ filter() { return this; }, count: async () => 1, isVisible: async () => true,
+            isEnabled: async () => false, click: async () => assert.fail('Unexpected submission') }) };
+    const page = { frames: () => [{ evaluate: async () => {
+        rendered = '';
+        return { invalid: [{ controlId: id, label: '应用 ID 名称', messages: ['不能为空'] }] };
+    } }] };
+    const result = await buildPlan(page, { configuration: { approval: { identity, digest: plan.digest }, plan, runId: 'package' },
+        identity, registered: [platform.platformId], catalog: { platforms: [{ id: platform.platformId,
+            categoryId: platform.categoryId, title: 'AGC' }] } }, async method => {
+        if (method === 'task-state') return { taskIds: [], idle: true };
+        if (method === 'schema') return schema;
+        if (method === 'guard' || method === 'resolve-build') return true;
+        if (method === 'agc-config-state') return { valid: imported, path: destination };
+        if (method === 'saved-fields') return { [key]: saved };
+        assert.fail('Unexpected action ' + method);
+    }, adapter);
+    const [row] = result.execution.cases;
+    assert.match(row.reason, /不能为空/);
+    assert.equal(row.submission.status, 'not-submitted');
+    assert.deepEqual(edits, [target]);
+    assert.equal(row.configuration.saved[key], target);
+    assert.equal(row.configuration.fieldIssues.find(issue => issue.stage === 'validation').actual, '');
+});
+
 test('optional AGC material leaves the existing configuration and native validation in control', async () => {
     const input = {
         projectPath: '/fixture/project',
@@ -52,6 +117,18 @@ test('AGC imports the supplied file through Builder and confirms the destination
         },
         waitFor,
     };
+    let pending;
+    await assert.rejects(prepareAgcMaterial({
+        ...input, platformId: 'registered-fixture',
+        beginWrite(write) { pending = write; return () => { pending = undefined; }; },
+        async importConfig(_, start) {
+            start();
+            assert.equal(pending.platformId, 'registered-fixture');
+            throw Object.assign(new Error('control refused input'), { inputRefused: true, stopObservation: true });
+        },
+    }), { inputRefused: true });
+    assert.equal(pending, undefined);
+    assert.equal(imported, 0);
     assert.deepEqual(await prepareAgcMaterial(input), { status: 'imported' });
     assert.equal(await readFile(target, 'utf8'), '{"fixture":true}');
     await writeFile(target, '{"existing":true}');

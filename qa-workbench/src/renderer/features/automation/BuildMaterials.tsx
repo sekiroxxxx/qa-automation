@@ -1,4 +1,8 @@
+import { Segmented } from "../../components/Controls";
 import { useState } from "react";
+import { setupActionResultSchema } from "@qa/automation-contracts";
+import type { PreparationUse } from "../../../domain/automation/buildDraft";
+import { queryAndroidTools } from "./buildReferences";
 import { Dialog, PathInput } from "../../components/Dialog";
 import { SchemaInput } from "../structured/SchemaInput";
 import { message } from "./presentation";
@@ -168,6 +172,25 @@ export function AutomaticAgcDialog({
   );
 }
 
+// Only a lost reply to a submitted write supersedes earlier field results.
+export function toolApplicationReply(
+  request: Promise<SetupActionResult>,
+  submitted: readonly string[],
+  onError: (reason: string) => void,
+): Promise<SetupActionResult> {
+  return request.catch((error) => {
+    onError(message(error));
+    const reason = "本次应用结果未核实";
+    return {
+      message: reason,
+      items: submitted.map((field) => ({
+        title: (field === "sdkPath" ? "SDK" : "NDK") + " · " + reason,
+        values: { field, status: "unknown", error: reason },
+      })),
+    };
+  });
+}
+
 export function BuildMaterials({
   pluginId,
   chain,
@@ -177,6 +200,9 @@ export function BuildMaterials({
   applying,
   applied,
   toolsOnly = false,
+  observation,
+  preparation,
+  lastApplied,
 }: {
   pluginId: string;
   chain: BuildChain;
@@ -184,7 +210,10 @@ export function BuildMaterials({
   change: (next: BuildTarget) => void;
   close: () => void;
   applying: () => void;
-  applied: (message: string) => void;
+  applied: (report: SetupActionResult, submitted: string[]) => void;
+  observation?: unknown;
+  preparation?: PreparationUse;
+  lastApplied?: SetupActionResult;
   toolsOnly?: boolean;
 }) {
   const props = chain.targetSchema.properties ?? {};
@@ -205,6 +234,24 @@ export function BuildMaterials({
   const [tab, setTab] = useState<"files" | "tools">(
     agc || manifest ? "files" : "tools",
   );
+  const [query, setQuery] = useState<SetupActionResult>();
+  const canQuery =
+    !!preparation &&
+    chain.setupActions?.some((a) => a.id === "queryAndroidTools");
+  const observed = setupActionResultSchema.safeParse(observation).data;
+  async function readTools() {
+    if (!preparation || busy || !canQuery) return;
+    setBusy(true);
+    setError("");
+    setQuery(undefined);
+    try {
+      setQuery(await queryAndroidTools(window.qa, preparation));
+    } catch (e) {
+      setError("未能核实当前工具路径。" + message(e));
+    } finally {
+      setBusy(false);
+    }
+  }
   const fileChanged =
     file !== String(target[key] ?? "") ||
     replace !== (target.replaceAgcServiceConfig === true);
@@ -218,8 +265,8 @@ export function BuildMaterials({
     delete next.replaceAgcServiceConfig;
     if (file.trim()) {
       next[key] = file.trim();
-      if (agc && props.replaceAgcServiceConfig && replace)
-        next.replaceAgcServiceConfig = true;
+      if (agc && props.replaceAgcServiceConfig)
+        next.replaceAgcServiceConfig = replace;
     }
     change(next);
     close();
@@ -230,19 +277,29 @@ export function BuildMaterials({
     setBusy(true);
     setError("");
     setResult(undefined);
+    setQuery(undefined);
     try {
       const fields = Object.fromEntries(
         Object.entries(toolValues).filter(
           ([, v]) => typeof v === "string" && v.trim(),
         ),
       );
-      const response = await window.qa.setupAction(pluginId, {
+      const submitted = Object.keys(fields);
+      if (!submitted.length) return;
+      const request = window.qa.setupAction(pluginId, {
         chainId: chain.id,
         actionId: action.id,
-        input: { ...target, ...fields },
+        input: {
+          ...target,
+          ...fields,
+          ...(action.inputSchema.properties?.requestId && {
+            requestId: crypto.randomUUID(),
+          }),
+        },
       });
+      const response = await toolApplicationReply(request, submitted, setError);
       setResult(response);
-      applied(response.message);
+      applied(response, submitted);
     } catch (e) {
       setError(message(e));
     } finally {
@@ -251,7 +308,7 @@ export function BuildMaterials({
   }
   return (
     <Dialog
-      title={toolsOnly ? "Android 工具路径" : "材料与工具"}
+      title={toolsOnly ? "Android 工具路径" : agc ? "环境与工具" : "材料与工具"}
       onClose={() => {
         if (!busy) close();
       }}
@@ -262,7 +319,7 @@ export function BuildMaterials({
           </button>
           {(tab === "files" || fileChanged) && (
             <button className="primary" disabled={busy} onClick={useFile}>
-              用于本轮
+              {agc ? "用于当前版本" : "用于本轮"}
             </button>
           )}
         </>
@@ -274,17 +331,16 @@ export function BuildMaterials({
       </p>
       <fieldset className="plain-fieldset" disabled={busy}>
         {action && (agc || manifest) && (
-          <div className="toolbar studio-tabbar">
-            {(["files", "tools"] as const).map((t) => (
-              <button
-                key={t}
-                aria-pressed={tab === t}
-                onClick={() => setTab(t)}
-              >
-                {t === "tools" ? "Android 工具路径" : "本轮材料"}
-              </button>
-            ))}
-          </div>
+          <Segmented
+            label="环境与工具"
+            className="studio-tabbar"
+            value={tab}
+            onChange={setTab}
+            options={[
+              ["files", agc ? "华为 AGC" : "本轮材料"],
+              ["tools", "Android 工具路径"],
+            ]}
+          />
         )}
         {tab === "files" && (agc || manifest) && (
           <section className="studio-form">
@@ -310,7 +366,8 @@ export function BuildMaterials({
                   disabled={!file.trim()}
                   onChange={(e) => setReplace(e.target.checked)}
                 />
-                {props.replaceAgcServiceConfig.title}
+                {props.replaceAgcServiceConfig.title ||
+                  "允许替换未通过校验的 AGC 配置"}
               </label>
             )}
             {file && (
@@ -321,7 +378,7 @@ export function BuildMaterials({
                   setReplace(false);
                 }}
               >
-                移除本轮文件
+                {agc ? "移除此版本文件" : "移除本轮文件"}
               </button>
             )}
           </section>
@@ -330,6 +387,35 @@ export function BuildMaterials({
           <section className="studio-form">
             <h3>{action.title}</h3>
             <p>{action.inputSchema.description}</p>
+            <p className="hint">
+              分别选择 SDK 和 NDK
+              的根目录。只提交本次填写的路径，工具链可用性仍由 Builder 核验。
+            </p>
+            {canQuery ? (
+              <button type="button" onClick={() => void readTools()}>
+                查询当前路径
+              </button>
+            ) : (
+              <p className="hint">
+                当前路径未核实。需要支持查询的执行器和有效的取例现场。
+              </p>
+            )}
+            {query ? (
+              <ToolReadback result={query} label="本次查询" />
+            ) : (
+              <>
+                {observed && (
+                  <ToolReadback result={observed} label="上次取例时的配置" />
+                )}
+                {!result && lastApplied && (
+                  <ToolReadback
+                    result={lastApplied}
+                    label="各目录最近一次应用回报"
+                  />
+                )}
+              </>
+            )}
+            <strong>本次修改</strong>
             {Object.entries(action.inputSchema.properties ?? {})
               .filter(([key]) => !Object.hasOwn(props, key))
               .map(([key, schema]) => (
@@ -385,5 +471,60 @@ export function BuildMaterials({
         )}
       </fieldset>
     </Dialog>
+  );
+}
+
+export function ToolReadback({
+  result,
+  label,
+}: {
+  result: SetupActionResult;
+  label: string;
+}) {
+  return (
+    <div role="status">
+      <strong>{label}</strong>
+      {(["sdkPath", "ndkPath"] as const).map((field) => {
+        const entries = result.items?.filter((i) => i.values.field === field);
+        const row = entries?.length === 1 ? entries[0].values : undefined;
+        const status = row?.status;
+        const saved =
+          (status === "read" || status === "saved") &&
+          typeof row?.path === "string" &&
+          row.path
+            ? row.path
+            : status === "unset"
+              ? "未设置"
+              : status === "pending"
+                ? "写入待确认"
+                : status === "failed"
+                  ? typeof row?.path === "string" && row.path
+                    ? "应用失败，实际回读 " + row.path
+                    : "应用失败"
+                  : status === "skipped"
+                    ? "未执行"
+                    : "未核实";
+        const runtime =
+          row?.runtimeStatus === "matched"
+            ? "运行路径一致"
+            : row?.runtimeStatus === "different" &&
+                typeof row.runtimePath === "string"
+              ? "运行路径不同 · " + row.runtimePath
+              : row?.runtimeStatus === "unset"
+                ? "运行路径未设置"
+                : "运行路径未核实";
+        return (
+          <p key={field} className="fullpath">
+            {field === "sdkPath" ? "SDK" : "NDK"} · {saved}
+            <br />
+            <small>
+              {runtime}
+              {typeof row?.error === "string" && " · " + row.error}
+            </small>
+          </p>
+        );
+      })}
+      {!result.items?.length && <p>{result.message}</p>}
+    </div>
   );
 }

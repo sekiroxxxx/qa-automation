@@ -1,0 +1,210 @@
+.creator-task[data-v4]:has(.creator-directory) {
+  grid-template-areas: "stages stages" "directory progress" "directory err" "directory body" "directory actions";
+  grid-template-rows: var(--heading-height) auto auto minmax(0, 1fr) auto;
+}
+.creator-task[data-v4]:has(.creator-directory) > .build-progress-header {
+  grid-area: progress;
+}
+.creator-task[data-v4][data-report] {
+  display: grid;
+  grid-template-areas: "stages" "err" "body" "actions";
+  grid-template-rows: var(--heading-height) auto minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
+  height: 100dvh;
+  min-width: 0;
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
+  font:
+    14px/1.5 -apple-system,
+    BlinkMacSystemFont,
+    "PingFang SC",
+    sans-serif;
+}
+.creator-task[data-report] > .error-text {
+  grid-area: err;
+}
+.creator-task[data-report] .studio-result-layout {
+  grid-area: body;
+  overflow: auto;
+  padding: 17px var(--studio-pad);
+  display: block;
+}
+.creator-task[data-report] .studio-result-layout > div {
+  margin: auto;
+  max-width: 1100px;
+  overflow: visible;
+}
+.v4-report {
+  font-size: 14px;
+  margin-bottom: 12px;
+}
+.v4-report > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 15px;
+  flex-wrap: wrap;
+}
+.v4-report h1 {
+  font-size: 22px;
+  margin: 0 0 5px;
+}
+.v4-report header p,
+.v4-report small,
+.v4-metrics {
+  color: var(--muted);
+  font-weight: 400;
+}
+.v4-report header p {
+  margin: 0;
+}
+.v4-report button {
+  font-size: 13px;
+}
+.v4-report .v4-metrics {
+  padding: 20px 22px 32px;
+  display: flex;
+  gap: clamp(18px, 6vw, 90px);
+  margin-top: 20px;
+  flex-wrap: wrap;
+  background: #f7f8f4;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  font-size: 13px;
+}
+.v4-metrics strong {
+  display: block;
+  color: var(--ink);
+  font-size: 24px;
+  margin-top: 4px;
+}
+.v4-metrics span:last-child {
+  margin-left: auto;
+  text-align: right;
+}
+.v4-bars {
+  display: flex;
+  gap: 1px;
+  height: 5px;
+  margin: -22px 22px 41px;
+  border-radius: 4px;
+  overflow: hidden;
+}
+.v4-bars i {
+  background: #ac9157;
+  flex: 1;
+}
+.v4-bars i[data-status="passed"] {
+  background: #299563;
+}
+.v4-bars i[data-status="failed"] {
+  background: #dd5141;
+}
+.v4-report table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 13px;
+}
+.v4-report table th,
+.v4-report table td {
+  text-align: left;
+  padding: 10px 12px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  vertical-align: middle;
+  overflow-wrap: anywhere;
+}
+.v4-report table th {
+  background: #eeefea;
+  color: #595b55;
+}
+.v4-report th:is(:first-child, :nth-child(2)) {
+  width: 18%;
+}
+.v4-report th:nth-child(3) {
+  width: 32%;
+}
+.v4-report th:last-child {
+  width: 96px;
+}
+.v4-report td small {
+  display: block;
+  font-size: 12px;
+  margin-top: 4px;
+}
+.v4-report td p {
+  margin: 5px 0 0;
+}
+.v4-report [data-status="passed"] .v4-verdict,
+.v4-metrics [data-status="passed"] strong {
+  color: var(--pass);
+}
+.v4-report [data-status="failed"] td:nth-child(4),
+.v4-metrics [data-status="failed"] strong {
+  color: var(--failure);
+}
+.v4-report tr + tr td {
+  background: var(--control);
+}
+.v4-id {
+  display: block;
+  margin-top: 14px;
+  overflow-wrap: anywhere;
+}
+.v4-scroll {
+  overflow-x: auto;
+}
+.v4-more {
+  margin-top: 16px;
+}
+.v4-more .build-version-list ol {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.v4-more .build-version-list li {
+  flex: 1;
+  min-width: 170px;
+}
+.creator-task[data-report] .creator-run-actions {
+  border-top: 1px solid var(--line);
+  padding: 12px var(--studio-pad);
+  flex-wrap: wrap;
+}
+@media (max-width: 760px) {
+  .creator-task[data-v4]:has(.creator-directory) {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "stages" "directory" "progress" "err" "body" "actions";
+    grid-template-rows: auto auto auto auto minmax(0, 1fr) auto;
+  }
+  .v4-report table {
+    min-width: 680px;
+  }
+  .v4-report .v4-metrics {
+    gap: 15px;
+  }
+}
+
+.v4-report h3 {
+  margin-bottom: 12px;
+}
+.v4-verdict:before {
+  content: "●";
+  margin-right: 7px;
+  font-size: 10px;
+}
+.v4-report td details {
+  margin-top: 10px;
+}
+.v4-report td details summary {
+  font-weight: 550;
+}
+.v4-report td details code {
+  margin: 5px 0;
+}
+.v4-report .v4-id {
+  color: var(--muted);
+  font-size: 12px;
+}

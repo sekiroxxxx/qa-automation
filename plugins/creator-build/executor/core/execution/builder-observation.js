@@ -1,7 +1,12 @@
 'use strict';
 
 const { createHash } = require('crypto');
+const { contentDigest } = require('../content-digest');
+const { captureWebEntries } = require('../evidence/build-output-path');
+const { collectBuilderErrors } = require('../evidence/builder-console');
+const { builderDiagnostics } = require('../evidence/builder-diagnostics');
 const { isDeepStrictEqual } = require('util');
+const { canDetach } = require('./dispatch-order');
 const { collectObservation, buildPlan, waitFor, visibleForm } = require('./builder-ui');
 const { navigationAdapter } = require('../../adapters/creator3/navigation');
 const { queueIsIdle, activeQueueError, activeQueueCode } = require('../evidence/history-checks');
@@ -36,7 +41,7 @@ function resolveBuildTargets(identity, testCase, targets, schema) {
         if (!allowed.includes(targets[step.purpose])) throw new Error('BUILD_RULE_TARGET_INVALID');
     }
     return { ...testCase, operations: Object.entries(targets).map(([purpose, target]) =>
-        ({ binding: { key: template[purpose].key }, target })) };
+        ({ binding: { ...template[purpose].binding, key: template[purpose].key }, target })) };
 }
 
 function summarizeTasks(value, count) {
@@ -77,7 +82,7 @@ function normalizeCatalog(catalog) {
     return { categories: Array.from(categories.values()), platforms };
 }
 
-async function observeBuilder({ host, builder, view, platformIds, selections, run, build, readCatalog, signal,
+async function observeBuilder({ host, onStage, guardInteraction, builder, view, platformIds, selections, run, build, readCatalog, signal, reconnectQueue,
     refreshAndroidForm, androidToolsPending = [], formChecks,
     openCategory, openPlatform, readCategory, readNative, readQueue, createNavigationAdapter = navigationAdapter }) {
     const report = { kind: 'creator-builder-observation', formatVersion: 1, status: 'failed', buildSubmitted: false,
@@ -85,21 +90,87 @@ async function observeBuilder({ host, builder, view, platformIds, selections, ru
             builderWebVersion: host.builderWebVersion, projectPath: host.projectPath },
         startedAt: new Date().toISOString(), tasks: {}, restoration: { status: 'not-needed' } };
     const identity = { ...report.identity, adapter: 'creator' + host.version[0] };
-    const readTasks = async ({ allowActive = false } = {}) => {
-        const queue = await readQueue();
-        const idle = queueIsIdle(queue);
-        if (!allowActive && !idle) throw activeQueueError();
+    const capture = collectBuilderErrors(view);
+    const panelClosed = () => view?.page?.isClosed?.() || view?.root?.isDetached?.();
+    let readingCatalog = false, catalogReadFailed = false;
+    // Keep the original queue evidence when the plan runner wraps a
+    // read error. A subsequent complete audit can establish idleness.
+    function failedRead(error) {
+        if (error.code === activeQueueCode || error.message === 'OBSERVATION_NATIVE_TASK_STATE_UNSAFE') {
+            report.tasks.idle = false;
+            // A native busy observation requires both sources to be checked
+            // again. A later API error cannot reduce that requirement.
+            if (error.message === 'OBSERVATION_NATIVE_TASK_STATE_UNSAFE') report.tasks.busy = 'native';
+            else report.tasks.busy ||= 'api';
+        } else if (!error.stopObservation || !baseline) report.tasks.readInterrupted = true;
+        throw error;
+    }
+    function assertUnchanged(current) {
+        if (!isDeepStrictEqual(baseline.summary, current.summary)) {
+            report.tasks.scopeChanged = true;
+            throw new Error('OBSERVATION_TASKS_CHANGED');
+        }
+    }
+    // A profile can be observed between truncate and write. Retry only reads
+    // of native evidence, never a configuration change, journal call or click.
+    async function readEvidence(read, stage) {
+        for (let attempt = 0; ; attempt++) {
+            try { return await read(); }
+            catch (error) {
+                if (!(error instanceof SyntaxError)) throw error;
+                if (attempt === 2) throw Object.assign(new Error('BUILD_NATIVE_JSON_UNREADABLE'), { stage });
+                (report.tasks.readRetries ||= []).push({ stage, reason: 'BUILD_NATIVE_JSON_UNREADABLE' });
+                await new Promise(resolve => setTimeout(resolve, 60 * (attempt + 1)));
+            }
+        }
+    }
+    // Only recover reads after the submission boundary. Never run the click,
+    // configuration or navigation a second time.
+    async function queryQueue() {
+        try { return await readQueue(); }
+        catch (error) {
+            if ((!prepared && !completed.length) || !reconnectQueue) throw error;
+            const reconnect = reconnectQueue;
+            reconnectQueue = undefined;
+            readQueue = await reconnect();
+            return readQueue();
+        }
+    }
+    const readTasks = async ({ allowActive = false, queue = undefined } = {}) => {
+        if (!queue) {
+            try { queue = await queryQueue(); }
+            catch (error) { failedRead(error); }
+        }
+        let idle;
+        try { idle = queueIsIdle(queue); }
+        catch (error) { failedRead(error); }
+        if (!allowActive && !idle) failedRead(activeQueueError());
         const { tasks } = queue;
-        const native = await readNative(tasks.length, { allowActive });
-        if (!allowActive && native.idle === false) throw new Error('OBSERVATION_NATIVE_TASK_STATE_UNSAFE');
+        const native = await readEvidence(() => readNative(tasks.length, { allowActive }), 'history').catch(failedRead);
+        if (!allowActive && native.idle === false) failedRead(new Error('OBSERVATION_NATIVE_TASK_STATE_UNSAFE'));
         return { tasks, native, idle: idle && native.idle !== false, taskIds: tasks.map(task => String(task.id)), summary: {
             api: summarizeTasks(tasks.slice().sort((a, b) => String(a.id).localeCompare(String(b.id))), tasks.length),
             native: summarizeTasks(native.records, native.count),
         } };
     };
+    // Guard the actual action, including cleanup, after any asynchronous
+    // preflight. A lost permission is final for this observation.
+    let denied, restoring = false;
+    async function authorize() {
+        if (denied) throw denied;
+        try { await guardInteraction?.(); }
+        catch (error) {
+            denied = Object.assign(error, { stopObservation: true, preserveWindow: true });
+            report.interactionBlocked = error.message;
+            throw denied;
+        }
+        if (!restoring && (signal?.aborted || run?.signal?.aborted))
+            throw Object.assign(new Error('RUN_STOP_REQUESTED'), { code: 'RUN_STOP_REQUESTED', stopObservation: !build });
+    }
     const schemas = new Map();
-    let baseline, prepared, resolved, lastResolvedIndex = -1;
+    let baseline, prepared, resolved, observedPrimary, lastResolvedIndex = -1;
     const completed = [];
+    const observedIds = new Set();
     const newTasks = records => Object.keys(records).filter(id => !Object.prototype.hasOwnProperty.call(baseline.native.taskRecords, id));
     function assertBuildScope(current) {
         const added = newTasks(current.native.taskRecords);
@@ -112,23 +183,31 @@ async function observeBuilder({ host, builder, view, platformIds, selections, ru
             throw new Error('BUILD_TASK_SET_CHANGED');
         }
         const records = added.map(id => current.native.taskRecords[id]);
+        for (const id of added) observedIds.add(id);
+        if ([...observedIds].some(id => !added.includes(id))) throw new Error('BUILD_TASK_SET_CHANGED');
         return { records, evicted };
     }
     function readReceipts() {
         return readBuildReceipts({
             readNative: () => readNative(baseline.taskIds.length, { allowActive: true }),
-            readRecentTasks: async () => (await readQueue()).tasks,
+            readRecentTasks: async () => (await queryQueue()).tasks,
             baselineTaskIds: baseline.taskIds,
-            assertScope: current => orderBuildRecords(assertBuildScope(current).records, prepared, build).map(record => record.id),
+            assertScope: current => {
+                const records = orderBuildRecords(assertBuildScope(current).records, prepared, build);
+                if (records.length) {
+                    if (observedPrimary && observedPrimary !== records[0].id) throw new Error('BUILD_TASK_SCOPE_MISMATCH');
+                    observedPrimary = records[0].id;
+                }
+                return records.map(record => record.id);
+            },
             isNativeSettled: build.isNativeSettled,
             receipt: (record, task, index) => build.receipt(record, task, prepared, index > 0),
         });
     }
-    async function followBuild(taskId) {
-        const current = await readTasks({ allowActive: true });
+    function checkBuild(current, taskId) {
         const scope = assertBuildScope(current);
         const records = orderBuildRecords(scope.records, prepared, build);
-        if (records[0]?.id !== taskId) throw new Error('BUILD_TASK_SCOPE_MISMATCH');
+        if (!taskId || records[0]?.id !== taskId) throw new Error('BUILD_TASK_SCOPE_MISMATCH');
         const tasksById = new Map(current.tasks.map(row => [String(row.id), row]));
         if (tasksById.size !== current.tasks.length) throw new Error('BUILD_TASK_QUERY_INVALID');
         const terminal = build.isNativeSettled || terminalBuild;
@@ -147,12 +226,19 @@ async function observeBuilder({ host, builder, view, platformIds, selections, ru
             if (current.taskIds.length !== expectedIds.length || expectedIds.some(id => !tasksById.has(id)))
                 throw new Error('BUILD_TASK_SET_CHANGED');
             if (build.expectsLinked?.(records[0]) && records.length !== 2) throw new Error('BUILD_TASK_LINK_UNVERIFIED');
-            completed.push(...ids);
+        }
+        const [task, ...linkedTasks] = receipts;
+        return { task, linkedTasks, settled, reconciling };
+    }
+    async function followBuild(taskId) {
+        const current = await readTasks({ allowActive: true });
+        const { task, linkedTasks, settled, reconciling } = await readEvidence(() => checkBuild(current, taskId), 'task');
+        if (settled) {
+            completed.push(task.id, ...linkedTasks.map(row => row.id));
             baseline = current;
             prepared = undefined;
         }
-        const [task, ...linkedTasks] = receipts;
-        const activeTask = receipts.find(row => row.state === 'running') || task;
+        const activeTask = [task, ...linkedTasks].find(row => row.state === 'running') || task;
         run.onProgress?.({ platformId: activeTask.builderPlatform, taskId: activeTask.id, stage: activeTask.stage,
             fraction: activeTask.progress, state: settled ? activeTask.state : reconciling ? 'settling' : 'running' });
         return { task, linkedTasks, settled, reconciling };
@@ -165,32 +251,74 @@ async function observeBuilder({ host, builder, view, platformIds, selections, ru
         }
         baseline = initial;
         report.tasks.before = baseline.summary;
+        // Only these reads precede every configuration and submission operation.
+        // An idle editor queue cannot establish ownership of a lost Builder.
+        readingCatalog = true;
         const registered = await builder.getSupportedPlatforms();
+        if (panelClosed()) throw new Error('Builder 页面已关闭');
         if (!Array.isArray(registered) || new Set(registered).size !== registered.length
             || registered.some(id => typeof id !== 'string' || !id)) throw new Error('OBSERVATION_REGISTRY_INVALID');
         report.registeredPlatformIds = registered;
-        const live = await readCatalog();
+        const live = await readCatalog([...registered]);
+        if (panelClosed()) throw new Error('Builder 页面已关闭');
+        readingCatalog = false;
         report.catalog = normalizeCatalog(live.catalog);
         const categories = new Set(report.catalog.categories.map(row => row.id));
-        const plan = selections && prepareBuildIntent(identity, selections, buildPlatformScope(report.catalog, registered, item => item.id));
+        const plan = selections && prepareBuildIntent(identity, selections, buildPlatformScope(report.catalog, registered, item => item.id, live));
         const approval = plan && { identity, digest: plan.digest };
         if (plan) report.intent = plan;
         if (signal?.aborted) throw new Error('RUN_STOP_REQUESTED');
-        const requestedPlatforms = platformIds?.length ? platformIds
+        const requestedPlatforms = platformIds?.length
+            ? [...new Set(platformIds.map(id => live.aliases?.get(id) ?? id))]
             : [...new Set([...report.catalog.platforms.map(platform => platform.id), ...registered])];
         const input = {
             catalog: report.catalog, registered, identity, platformIds: requestedPlatforms, hiddenOnHost: live.hiddenOnHost,
             unresolved: live.unresolved,
-            refreshAndroidForm, androidToolsPending, signal, formChecks,
+            refreshAndroidForm, androidToolsPending, signal, formChecks, authorize, phase: capture.phase,
             configuration: plan && { plan, approval, runId: run.id },
+            // Stopping cancels new work, not the caller's bounded cleanup.
+            // The normal ownership and queue guards still apply throughout.
+            async withRestore(action) {
+                const previous = restoring;
+                restoring = true;
+                try { return await action(); }
+                finally { restoring = previous; }
+            },
+            beginWrite(write) {
+                const prior = report.pendingWrite;
+                onStage?.('configuration', write);
+                report.configurationPending = true;
+                report.pendingWrite = write;
+                // Only a definite pre-input refusal can cancel this exact
+                // checkpoint. Never clear a previous unresolved write.
+                return () => {
+                    if (report.pendingWrite !== write) return;
+                    if (prior) input.beginWrite(prior);
+                    else input.finishWrite();
+                };
+            },
+            finishWrite() {
+                onStage?.('observation');
+                delete report.configurationPending;
+                delete report.pendingWrite;
+            },
         };
         const callBuilder = async (method, args = []) => {
-            if (!plan && method === 'disable-sud-linkage' && registered.includes('openpaas'))
-                return builder.preferences.disableAutomaticSudLinkage();
+            if (method === 'category' || method === 'open-platform' || method === 'disable-sud-linkage' || method === 'resolve-build') {
+                if (method === 'disable-sud-linkage' && args[0]?.audit)
+                    Object.assign(args[0].audit, { stage: 'check', write: 'not-started' });
+                await authorize();
+            }
+            if (!plan && method === 'disable-sud-linkage' && registered.includes('openpaas')) {
+                onStage?.('configuration');
+                const result = await builder.preferences.disableAutomaticSudLinkage({ ...args[0], authorize });
+                onStage?.('observation');
+                return result;
+            }
             if (method === 'guard' || plan && method === 'task-state') {
                 const current = await readTasks({ allowActive: !!prepared && method === 'task-state' });
                 if (prepared && method === 'task-state') assertBuildScope(current);
-                else if (!isDeepStrictEqual(baseline.summary, current.summary)) throw new Error('OBSERVATION_TASKS_CHANGED');
+                else assertUnchanged(current);
                 return method === 'guard' ? true
                     : { taskIds: current.taskIds, idle: current.idle, stopRequested: run.signal?.aborted === true };
             }
@@ -204,7 +332,7 @@ async function observeBuilder({ host, builder, view, platformIds, selections, ru
                 if (!schema) throw new Error('BUILD_SCHEMA_UNVERIFIED');
                 const candidate = resolveBuildTargets(identity, testCase, targets, schema);
                 await build.preflight(candidate, registered);
-                if (!isDeepStrictEqual(baseline.summary, (await readTasks()).summary)) throw new Error('OBSERVATION_TASKS_CHANGED');
+                assertUnchanged(await readTasks());
                 if (run.signal?.aborted) throw new Error('RUN_STOP_REQUESTED');
                 resolved = candidate;
                 lastResolvedIndex = index;
@@ -216,19 +344,59 @@ async function observeBuilder({ host, builder, view, platformIds, selections, ru
                 return builder.readAgcConfig(resolved.platform.platformId);
             }
             if (build && method === 'prepare-build') {
-                const [caseId] = args;
+                const [caseId, verifyControls] = args;
                 if (prepared || resolved?.id !== caseId) throw new Error('BUILD_CASE_OUT_OF_ORDER');
                 const output = await build.prepare(resolved, registered);
-                if (!isDeepStrictEqual(baseline.summary, (await readTasks()).summary)) throw new Error('OBSERVATION_TASKS_CHANGED');
-                if (run.signal?.aborted) throw new Error('RUN_STOP_REQUESTED');
-                prepared = output;
-                resolved = undefined;
                 const { platformId, outputPath } = output;
-                (report.preparedBuilds ||= []).push({ caseId, platformId, outputPath, baselineTaskIds: baseline.taskIds });
-                return { baselineTaskIds: baseline.taskIds, outputPath };
+                const intent = { caseId, platformId, outputPath, baselineTaskIds: [...baseline.taskIds],
+                    parametersDigest: contentDigest(output.expected) };
+                const checkStop = () => {
+                    if (run.signal?.aborted || signal?.aborted) throw new Error('RUN_STOP_REQUESTED');
+                };
+                await callBuilder('guard');
+                checkStop();
+                if (run.beforeSubmit) {
+                    const permission = await run.beforeSubmit(structuredClone(intent));
+                    if (permission === false) throw new Error('BUILD_SUBMISSION_REFUSED');
+                    // An intent is not proof of sending. Revalidate after waiting
+                    // for storage, without reapplying the original configuration.
+                    checkStop();
+                    await authorize();
+                    await verifyControls();
+                    await callBuilder('guard');
+                    checkStop();
+                    const current = await build.prepare(resolved, registered);
+                    if (!isDeepStrictEqual(current, output)) throw new Error('BUILD_CONFIGURATION_CHANGED');
+                    await callBuilder('guard');
+                }
+                await verifyControls(true);
+                const webEntries = captureWebEntries(identity.projectPath, output);
+                await authorize();
+                checkStop();
+                onStage?.('submission');
+                observedPrimary = undefined;
+                observedIds.clear();
+                prepared = { ...output, caseId };
+                resolved = undefined;
+                (report.preparedBuilds ||= []).push(intent);
+                return { baselineTaskIds: baseline.taskIds, outputPath, webEntries };
             }
-            if (prepared && method === 'build-receipts') return (await readReceipts()).slice(0, 1);
+            if (prepared && method === 'build-receipts') return readEvidence(readReceipts, 'receipt');
+            if (prepared && method === 'record-receipt') {
+                const [primary, linked] = args;
+                if (primary.id !== observedPrimary) throw new Error('BUILD_TASK_SCOPE_MISMATCH');
+                const receipt = { caseId: prepared.caseId, platformId: prepared.platformId, id: primary.id,
+                    linkedTaskIds: linked.map(task => task.id), parametersMatch: primary.parametersMatch };
+                if (await run.onReceipt?.(receipt) === false) throw new Error('BUILD_RECEIPT_UNCONFIRMED');
+                return;
+            }
             if (prepared && method === 'follow-build') return followBuild(args[0]);
+            if (resolved && method === 'game-state' && builder.gameState) {
+                const id = resolved.platform.platformId;
+                if (args[0] !== id || !resolved.operations.some(op => op.binding.key === 'packages.' + id + '.appid'))
+                    throw new Error('OBSERVATION_REQUEST_OUTSIDE_SCOPE');
+                return builder.gameState(id);
+            }
             if (resolved && method === 'saved-fields') {
                 const [platform, fields] = args;
                 const permitted = resolved.operations.map(operation => operation.binding.key)
@@ -237,7 +405,14 @@ async function observeBuilder({ host, builder, view, platformIds, selections, ru
                     throw new Error('OBSERVATION_REQUEST_OUTSIDE_SCOPE');
                 }
                 const preferences = await builder.preferences.get(platform);
-                return Object.fromEntries(fields.map(key => [key, readFieldValue(preferences, key)])
+                if (fields.includes('packages.' + platform + '.appid')) {
+                    const pkg = preferences?.packages?.[platform];
+                    if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)
+                        || Object.hasOwn(pkg, 'appid') && typeof pkg.appid !== 'string')
+                        throw new Error('CASE_GAME_PACKAGE_UNVERIFIED');
+                }
+                const owners = new Map(resolved.operations.map(({ binding }) => [binding.key, binding.pluginId]));
+                return Object.fromEntries(fields.map(key => [key, readFieldValue(preferences, key, owners.get(key))])
                     .filter(([, fieldValue]) => fieldValue !== undefined));
             }
             if (method === 'read-category') return readCategory();
@@ -246,8 +421,8 @@ async function observeBuilder({ host, builder, view, platformIds, selections, ru
             if ((method === 'schema' || method === 'form-observation' && !plan) && registered.includes(args[0])) {
                 const forPreparation = method === 'form-observation';
                 const form = forPreparation && builder.getPlatformFormObservation
-                    ? await builder.getPlatformFormObservation(args[0])
-                    : { schema: await builder.getPlatformBuildSchema(args[0]) };
+                    ? await builder.getPlatformFormObservation(args[0], capture.formFailure)
+                    : { schema: await builder.getPlatformBuildSchema(args[0], capture.formFailure) };
                 const { schema, runtimeChoices, hasModel, modelOnly } = form;
                 if (!schema?.common?.properties || !schema.platformOptions) throw new Error('OBSERVATION_SCHEMA_INVALID');
                 const sanitized = publicSchema(schema);
@@ -264,15 +439,27 @@ async function observeBuilder({ host, builder, view, platformIds, selections, ru
             ? await buildPlan(view.page, input, callBuilder, adapter)
             : await collectObservation(input, callBuilder, adapter);
         Object.assign(report, result);
+        if (!plan && platformIds?.length && live.aliases?.size) {
+            for (const row of report.platforms) {
+                const alias = platformIds.find(id => live.aliases.get(id) === row.id);
+                if (alias && !platformIds.includes(row.id)) row.catalogId = alias;
+            }
+        }
     } catch (error) {
         report.error = error.message;
+        if (readingCatalog && !error.stopObservation && !panelClosed()) catalogReadFailed = true;
         if (error.message === 'RUN_STOP_REQUESTED') report.status = 'stopped';
+        if (error.code === 'BUILDER_PAGE_CLOSED' || panelClosed()) report.pageClosed = true;
+        if (report.pageClosed || (error.stopObservation && report.status !== 'stopped')) {
+            report.holdReason = error.message;
+            if (readingCatalog) report.catalogInterrupted = true;
+        }
         if (!baseline && error.message !== 'RUN_STOP_REQUESTED') {
             report.tasks.error = error.message;
-            if (error.code === activeQueueCode) report.tasks.idle = false;
         }
     }
     finally {
+        capture.phase('audit');
         if (report.tasks.before) {
             try {
                 const current = await readTasks({ allowActive: !!prepared });
@@ -286,13 +473,58 @@ async function observeBuilder({ host, builder, view, platformIds, selections, ru
                         || !isDeepStrictEqual(completed, report.execution?.cases.filter(row => row.submission?.status === 'submitted')
                             .flatMap(row => caseTasks(row).map(task => task.id)) || []))) throw new Error('BUILD_TASK_FINAL_AUDIT_FAILED');
                 } else if (!report.tasks.unchanged) report.status = 'failed';
-            } catch (error) { report.tasks.error = error.message; report.status = 'failed'; }
+            } catch (error) {
+                report.tasks.error = error.message;
+                report.status = 'failed';
+            }
         }
     }
+    report.consoleEvidence = capture.finish();
+    if (panelClosed()) report.pageClosed = true;
+    if (report.pageClosed) report.holdReason ||= 'Builder 页面已关闭';
     if (build) report.buildSubmitted = completed.length !== 0 || report.execution?.cases.some(row => row.submission?.status === 'submitted')
         ? true : prepared ? null : false;
+    if (build && baseline && (prepared || completed.length)) {
+        // Retain the original task scope in memory only. A later idle queue or
+        // an unrelated new task cannot stand in for the missing receipt.
+        const rows = report.execution?.cases || [];
+        const issued = rows.find(row => row.caseId === prepared?.caseId);
+        // If CDP failed between reading the native receipt and checking the API,
+        // keep only the ID observed during the original click's receipt lookup.
+        const receiptId = issued?.submission?.receipt?.id ?? observedPrimary;
+        Object.defineProperty(report, 'recheckBuild', { value: async queue => {
+            const current = await readTasks({ allowActive: true, queue });
+            if (!prepared) {
+                const ids = rows.filter(row => row.submission?.status === 'submitted').flatMap(row => caseTasks(row).map(task => task.id));
+                return current.idle && isDeepStrictEqual(ids, completed) && isDeepStrictEqual(current.summary, baseline.summary)
+                    && rows.every(row => row.submission?.status !== 'unknown' &&
+                        (row.outcome !== 'unknown' || (row.submission?.receipt?.id === row.task?.id &&
+                            completed.includes(row.task?.id) && caseTasks(row).every(task => ['success', 'failed'].includes(task.state)))));
+            }
+            if (!receiptId || !issued || (issued.task && issued.task.id !== receiptId)) return false;
+            const result = await readEvidence(() => checkBuild(current, receiptId), 'recovery');
+            return result.settled && result.task.parametersMatch === true &&
+                (issued.linkedTasks || []).every(task => result.linkedTasks.some(link => link.id === task.id));
+        } });
+    }
+    const refusal = report.execution?.cases?.find(row => row.inputRefused);
+    if (denied || refusal) {
+        report.status = 'failed';
+        report.preserveWindow = true;
+        report.error ||= report.interactionBlocked || refusal?.reason;
+    }
+    const readProblem = catalogReadFailed || report.tasks.readInterrupted || report.tasks.busy;
+    if ((denied || refusal || (readProblem && !report.holdReason && !report.pageClosed)) && canDetach(report)) {
+        report.detachOnly = true;
+        const rows = report.execution?.cases || [];
+        // A failed initial read blocks the current item only. Subsequent
+        // cases in a frozen plan retain their original not-run status.
+        if (readProblem && rows.length && rows.every(row => row.outcome === 'not-run')) rows[0].outcome = 'blocked';
+        for (const row of rows) if (row.outcome === 'unknown') row.outcome = 'blocked';
+    }
+    report.diagnostics = builderDiagnostics(report);
     report.finishedAt = new Date().toISOString();
     return report;
 }
 
-module.exports = { observeBuilder };
+module.exports = { observeBuilder, summarizeTasks };

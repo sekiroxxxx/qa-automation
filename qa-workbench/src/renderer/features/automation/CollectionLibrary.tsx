@@ -32,8 +32,14 @@ export function CollectionLibrary({
     { base?: SavedCollection; draft?: EditorDraft }
   >();
   const key = (c: CollectionRef) => [c.pluginId, c.chainId, c.id].join(":");
-  for (const base of saved) entries.set(key(base.collection), { base });
+  for (const base of saved)
+    if (!base.stable) entries.set(key(base.collection), { base });
   for (const draft of collectionDrafts()) {
+    if (
+      draft.stableEditing ||
+      saved.some((s) => s.stable && key(s.collection) === key(draft.collection))
+    )
+      continue;
     const id = key(draft.collection);
     entries.set(id, { ...entries.get(id), draft });
   }

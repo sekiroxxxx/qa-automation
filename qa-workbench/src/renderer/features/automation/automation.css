@@ -760,7 +760,6 @@
 }
 
 .automation-nav,
-.creator-launch-options,
 .automation-chains,
 .creator-target-fields {
   display: flex;
@@ -781,8 +780,7 @@
   border-bottom-color: var(--focus);
   font-weight: 650;
 }
-.automation-chains .automation-chain,
-.creator-launch-options button {
+.automation-chains .automation-chain {
   display: grid;
   align-content: start;
   gap: 6px;
@@ -794,14 +792,9 @@
   font-size: 17px;
 }
 .automation-chain span,
-.creator-launch-options small,
 .automation-target-summary small,
 .automation-collection small {
   color: var(--muted);
-}
-.creator-launch-options button[aria-pressed="true"] {
-  background: var(--selection);
-  border-color: var(--focus);
 }
 .creator-target-fields > * {
   flex: 1 1 240px;

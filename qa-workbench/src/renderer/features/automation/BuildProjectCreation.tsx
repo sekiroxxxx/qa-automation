@@ -49,6 +49,7 @@ export function BuildProjectCreation({
   recovery,
   record,
   useProject,
+  waitForDraft,
   close,
 }: {
   installation?: ProjectInstallation;
@@ -63,6 +64,7 @@ export function BuildProjectCreation({
     attempt: ProjectCreationAttempt,
     result: CreatedProject,
   ) => boolean;
+  waitForDraft: () => Promise<void>;
   close: () => void;
 }) {
   const templateGroup = useId();
@@ -157,7 +159,10 @@ export function BuildProjectCreation({
     setBusy(action);
     setError("");
     try {
-      if (action === "createProject") setAttempt(record(original));
+      if (action === "createProject") {
+        await waitForDraft();
+        setAttempt(record(original));
+      }
       const { requestId, targetItemId } = original.input;
       let result: ProjectCreationResult;
       try {
@@ -179,7 +184,11 @@ export function BuildProjectCreation({
       }
       const updated = record({ ...original, result });
       setAttempt(updated);
-      if (result.status === "created" && useProject(updated, result)) {
+      if (
+        updated.result.status === "created" &&
+        useProject(updated, updated.result)
+      ) {
+        await waitForDraft();
         setAttempt(record({ ...updated, applied: true }));
       }
     } catch (error) {

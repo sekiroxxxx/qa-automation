@@ -6,8 +6,8 @@ import type {
 } from "@qa/automation-contracts";
 import { Dialog } from "../../components/Dialog";
 import type { BuildTarget } from "./buildStudioModel";
-import { statusLabels } from "./presentation";
-import "./buildProgress.css";
+import { isPreparationStopped, statusLabels } from "./presentation";
+import { platformSummary } from "./preparationDiagnostics";
 
 const stages = {
   connect: "启动与接入",
@@ -124,7 +124,7 @@ export function buildDraftProgress({
           : "执行器未返回可用目录",
         builderVersions(targetResult),
         preparation.status === "partial"
-          ? preparation.diagnostics[0]?.reason
+          ? platformSummary(preparation) || preparation.diagnostics[0]?.reason
           : undefined,
       ]
         .filter(Boolean)
@@ -187,16 +187,26 @@ export function buildDraftProgress({
       milestones,
     };
   }
+  if (!failure && isPreparationStopped(preparation))
+    return {
+      stage: "connect",
+      tone: "stopped",
+      current: "已停止获取用例",
+      confirmed: selectedTarget,
+      next: "需要继续时，重新获取此版本的用例",
+      milestones,
+    };
   if (failure?.operation === "prepare" || preparation?.status === "failed")
     return {
       stage: "connect",
       tone: "blocked",
       current: "获取用例失败",
-      confirmed:
-        failure?.reason ??
-        preparation?.diagnostics[0]?.reason ??
-        selectedTarget,
-      next: "核对执行器诊断，调整本轮目标后重试",
+      confirmed: selectedTarget,
+      next: /CREATOR_PROJECT_NOT_READY|BUILDER_EXTENSION_NOT_READY/.test(
+        failure?.reason ?? preparation?.diagnostics[0]?.reason ?? "",
+      )
+        ? "检查 Creator 是否有未处理的提示或登录已过期，待工程加载完成后再取例"
+        : "核对执行器诊断，调整本轮目标后重试",
       milestones: {
         ...milestones,
         readiness: {
@@ -204,7 +214,7 @@ export function buildDraftProgress({
           detail: [
             "本次未获得 Builder 就绪确认",
             builderVersions(targetResult),
-            failure?.reason ?? preparation?.diagnostics[0]?.reason,
+            !preparation?.diagnostics.length && failure?.reason,
           ]
             .filter(Boolean)
             .join(" · "),

@@ -15,18 +15,31 @@ import { copyFile, mkdir, readFile, stat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { recordSchema, taskRefSchema } from "@qa/automation-contracts";
-import { StateStore, serializeState } from "./store.js";
+import {
+  StateStore,
+  serializeState,
+  personalBackup,
+  backupSchema,
+  checkedState,
+} from "./store.js";
 import { SettingsStore } from "./settings.js";
 import { settingsInputSchema } from "../shared/settings.js";
 import { atomicWrite, json, readJson, Serial } from "./files.js";
 import { recognizeProject } from "../shared/projectSelection.js";
 import { launchTarget } from "./desktop/launch.js";
+import { automationHandlers } from "./plugin-host/bridge.js";
 import { PluginHost } from "./plugin-host/index.js";
 import { startWebHost } from "../development/hostService.js";
-import { routeFileSchema, validateState } from "../shared/model.js";
+import { routeFileSchema } from "../shared/model.js";
 const directory = dirname(fileURLToPath(import.meta.url));
 const webDevelopment =
   !app.isPackaged && process.env.QA_WEB_DEV_SERVICE === "1";
+const hiddenTest =
+  !app.isPackaged &&
+  !!process.env.QA_DATA_DIR &&
+  !!process.env.QA_PLUGINS_DIR &&
+  process.env.QA_HIDDEN_TEST === "1";
+if (hiddenTest) app.dock?.hide();
 if (process.env.QA_DATA_DIR)
   app.setPath("userData", resolve(process.env.QA_DATA_DIR));
 app.setName("QA Workbench");
@@ -168,21 +181,11 @@ async function boot() {
       errors: [...catalog.errors, ...(settingsError ? [settingsError] : [])],
     };
   });
-  invoke("prepareCases", (plugin, input) =>
-    host.prepareCases(id.parse(plugin), input),
-  );
-  invoke("setupAction", (plugin, input) =>
-    host.setupAction(id.parse(plugin), input),
-  );
-  invoke("taskAction", (ref, input) =>
-    host.taskAction(taskRefSchema.parse(ref), input),
-  );
-  invoke("previewTask", (plugin, input) =>
-    host.preview(id.parse(plugin), input as never),
-  );
-  invoke("startTask", (plugin, preview) =>
-    host.start(id.parse(plugin), id.parse(preview)),
-  );
+  for (const [method, handler] of Object.entries(
+    automationHandlers(() => host),
+  )) {
+    invoke(method, handler as (...args: unknown[]) => Promise<unknown>);
+  }
   invoke("listTasks", async (source) => {
     const result = await host.list(
       z.literal("archive").optional().parse(source),
@@ -192,8 +195,6 @@ async function boot() {
       errors: [...result.errors, ...(settingsError ? [settingsError] : [])],
     };
   });
-  invoke("taskDetail", (value) => host.detail(taskRefSchema.parse(value)));
-  invoke("stopTask", (value) => host.stop(taskRefSchema.parse(value)));
   invoke("readArtifact", (ref, artifact) =>
     host.artifact(taskRefSchema.parse(ref), id.parse(artifact)),
   );
@@ -214,11 +215,9 @@ async function boot() {
   });
   invoke("saveSettings", (value) =>
     mutations.run(async () => {
-      await host.assertCanChangeSettings();
       const input = settingsInputSchema.parse(value);
-      preferences = await settings.save(input);
+      preferences = await host.changeSettings(() => settings.save(input));
       settingsError = "";
-      await host.shutdown();
       host = createHost();
       await host.load();
       return preferences;
@@ -359,12 +358,7 @@ async function boot() {
             files[a.id] = (await readFile(a.path)).toString("base64");
           a.path = "";
         }
-    const content = json({
-      kind: "qa-personal-backup",
-      schemaVersion: 1,
-      state: portable,
-      files,
-    });
+    const content = json(personalBackup(portable, files));
     if (Buffer.byteLength(content) > 32 * 1024 * 1024)
       throw new Error("备份超过第一版 32 MB 限制，请减少附件后再试");
     const path = await saveDialog("qa-personal-backup.json");
@@ -377,18 +371,8 @@ async function boot() {
       const rev = revision.parse(expected),
         path = await pickJson();
       if (!path) return null;
-      const input = z
-        .object({
-          kind: z.literal("qa-personal-backup"),
-          schemaVersion: z.literal(1),
-          state: z.unknown(),
-          files: z.record(
-            z.string(),
-            z.string().regex(/^[A-Za-z0-9+/]*={0,2}$/),
-          ),
-        })
-        .parse(await readJson(path));
-      const candidate = validateState(input.state);
+      const input = backupSchema.parse(await readJson(path));
+      const candidate = checkedState(input.state);
       const current = await store.read();
       if (current.revision !== rev) throw new Error("记录已更新，请重新恢复");
       const confirmation = await dialog.showMessageBox(window, {
@@ -432,8 +416,9 @@ async function boot() {
   window = new BrowserWindow({
     width: 1320,
     height: 900,
-    show: !webDevelopment,
+    show: !webDevelopment && !hiddenTest,
     webPreferences: {
+      backgroundThrottling: !hiddenTest,
       preload: join(directory, "../preload/index.cjs"),
       contextIsolation: true,
       sandbox: true,
@@ -513,6 +498,7 @@ async function boot() {
     await window.loadURL(process.env.QA_DEV_URL);
   else await window.loadFile(join(directory, "../../dist/index.html"));
   app.on("second-instance", () => {
+    if (hiddenTest) return;
     window.show();
     window.focus();
   });

@@ -1,0 +1,155 @@
+import assert from "node:assert/strict";
+import { cp, mkdir, mkdtemp, realpath, writeFile } from "node:fs/promises";
+import { join, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { _electron } from "playwright-core";
+import {
+  workbenchAction,
+  workbenchEnvironment,
+} from "./automation-navigation.mjs";
+
+async function assertSamePath(actual, expected) {
+  assert.equal(await realpath(actual), await realpath(expected));
+}
+
+async function checkCreatorSource(app, catalog, directory, creator) {
+  assert.deepEqual(
+    catalog.plugins.map((p) => [p.id, p.version]),
+    [[creator.id, creator.version]],
+  );
+  const build = catalog.plugins[0].chains.find((c) => c.id === "build");
+  assert.ok(
+    build?.supportsPrepareCases &&
+      build.supportsAutomaticBuild &&
+      build.supportsResolveStart,
+  );
+  assert.ok(
+    build.setupActions.some((action) => action.id === "queryLifecycle"),
+  );
+
+  // The previous directory has the same ID and version. Check the modules
+  // actually loaded by this process before changing any settings.
+  const loaded = await app.evaluate(() =>
+    Object.keys(
+      process.getBuiltinModule("node:module").createRequire(process.execPath)
+        .cache,
+    ),
+  );
+  const root = await realpath(join(directory, creator.id));
+  function loadedModule(...parts) {
+    const path = join(...parts);
+    const matches = loaded.filter((file) => file.endsWith(sep + path));
+    assert.deepEqual(matches, [join(root, path)]);
+    return matches[0];
+  }
+  return {
+    executor: loadedModule(
+      "executor",
+      "core",
+      "evidence",
+      "builder-diagnostics.js",
+    ),
+    playwright: loadedModule("node_modules", "playwright-core", "index.js"),
+    version: creator.version,
+  };
+}
+
+export async function checkPackagedLaunch({
+  root,
+  executablePath,
+  resources,
+  creator,
+}) {
+  const bundled = join(resources, "plugins");
+  const launches = [];
+  async function check(profile, directory, scenario) {
+    const env = workbenchEnvironment(profile);
+    // A packaged host must load its own page even with development flags set.
+    env.QA_DEV_URL = "http://127.0.0.1:5187";
+    env.QA_WEB_DEV_SERVICE = "1";
+    const app = await _electron.launch({
+      executablePath,
+      args: [],
+      cwd: profile,
+      env,
+    });
+    try {
+      const page = await app.firstWindow();
+      const errors = [];
+      page.on("pageerror", (error) => errors.push(String(error)));
+      if (creator)
+        await page
+          .getByRole("button", { name: "通过 Dashboard", exact: true })
+          .waitFor();
+      else await page.getByRole("navigation", { name: "工作台导航" }).waitFor();
+      const runtime = await app.evaluate(({ app }) => ({
+        packaged: app.isPackaged,
+        executable: process.execPath,
+        appPath: app.getAppPath(),
+        resources: process.resourcesPath,
+      }));
+      assert.equal(runtime.packaged, true);
+      await assertSamePath(runtime.executable, executablePath);
+      await assertSamePath(runtime.resources, resources);
+      await assertSamePath(runtime.appPath, join(resources, "app"));
+      assert.equal(
+        fileURLToPath(page.url()),
+        join(runtime.appPath, "dist/index.html"),
+      );
+      const { settings, catalog } = await page.evaluate(async () => ({
+        settings: await window.qa.getSettings(),
+        catalog: await window.qa.plugins(),
+      }));
+      await assertSamePath(settings.dataPath, env.QA_DATA_DIR);
+      await assertSamePath(settings.pluginsDirectory, directory);
+      assert.equal(settings.nodePath, "");
+      assert.deepEqual(catalog.errors, []);
+      const evidence = {
+        scenario,
+        ...runtime,
+        pluginsDirectory: settings.pluginsDirectory,
+      };
+      if (creator) {
+        const source = await checkCreatorSource(
+          app,
+          catalog,
+          directory,
+          creator,
+        );
+        launches.push({ ...evidence, ...source });
+      } else {
+        assert.deepEqual(catalog.plugins, []);
+        launches.push(evidence);
+      }
+
+      if (directory !== bundled) {
+        await workbenchAction(page, "设置");
+        const dialog = page.getByRole("dialog");
+        await dialog.getByLabel("插件目录", { exact: true }).fill(bundled);
+        await dialog
+          .getByRole("button", { name: "保存设置", exact: true })
+          .click();
+        await dialog.waitFor({ state: "hidden" });
+      }
+      assert.deepEqual(errors, []);
+    } finally {
+      await app.close();
+    }
+  }
+
+  const clean = await mkdtemp(join(root, "clean-"));
+  await check(clean, bundled, creator ? "clean-bundle" : "clean-empty");
+  if (creator) {
+    const profile = await mkdtemp(join(root, "upgrade-"));
+    const previous = join(profile, "previous", "plugins");
+    await cp(bundled, previous, { recursive: true });
+    await mkdir(join(profile, "data"));
+    await writeFile(
+      join(profile, "data/settings-v2.json"),
+      JSON.stringify({ pluginsDirectory: previous }),
+    );
+    await check(profile, previous, "saved-external");
+    await check(profile, bundled, "restored-bundle");
+  }
+  return launches;
+}

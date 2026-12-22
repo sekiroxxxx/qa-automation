@@ -1,0 +1,250 @@
+.v4-versions {
+  flex: none;
+  padding: 11px 10px 12px;
+}
+.v4-versions header,
+.v4-version,
+.v4-version > button,
+.v4-category,
+.v4-platform,
+.v4-project,
+.v4-sources {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.v4-versions header {
+  padding: 0 4px 8px 9px;
+}
+.v4-versions header button {
+  min-width: 26px;
+  min-height: 27px;
+}
+.v4-versions header small {
+  margin-right: auto;
+}
+.v4-pop {
+  inset: auto;
+  top: 99px;
+  left: 100px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 5px;
+  background: #fff;
+  box-shadow: 0 8px 28px #3332;
+}
+.v4-pop button {
+  width: 100%;
+  padding: 7px 12px;
+}
+[data-v4] .creator-directory .v4-list {
+  display: block;
+  max-height: 31vh;
+  overflow: auto;
+  padding: 0;
+}
+.v4-version {
+  padding: 2px 8px;
+  border-radius: 5px;
+  border-left: 3px solid transparent;
+}
+.v4-version[data-current="true"] {
+  background: var(--selection);
+  border-color: #e4cd00;
+}
+.v4-version button {
+  flex: 1;
+  text-align: left;
+  min-height: 46px;
+  line-height: 1.35;
+}
+.v4-version button span {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+.v4-version button strong,
+.v4-version button span small {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.v4-version button strong {
+  font-size: 14px;
+}
+.v4-version button > small {
+  text-align: right;
+  font-size: 11px;
+}
+.v4-category {
+  font-weight: 600;
+  min-height: 37px;
+  width: 100%;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+}
+.v4-category small {
+  margin-left: auto;
+  font-weight: 400;
+}
+.creator-directory {
+  grid-area: directory;
+  display: flex;
+  min-height: 0;
+  min-width: 0;
+  background: var(--control);
+  border-right: 1px solid var(--line);
+}
+.directory-body {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-height: 0;
+  overflow: auto;
+}
+.directory-brand {
+  display: none;
+}
+.v4-versions header button {
+  padding: 0;
+}
+.v4-version {
+  min-height: 51px;
+  margin-bottom: 1px;
+}
+.v4-version button {
+  justify-content: flex-start;
+  font-weight: 400;
+}
+.v4-version button small {
+  font-size: 12px;
+}
+.creator-case-tree {
+  display: flex;
+  flex-direction: column;
+  min-height: 170px;
+  padding: 15px var(--dir-pad) 0;
+  border-top: 1px solid var(--line);
+}
+.creator-tree-title,
+.studio-tree-search,
+.branch-open,
+.case-tree-leaf,
+.missing-platforms summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.creator-tree-title {
+  margin-bottom: 8px;
+}
+.creator-tree-title button {
+  font-size: 12px;
+  margin-left: auto;
+  padding: 0;
+}
+.creator-branches {
+  overflow: auto;
+  min-height: 0;
+  margin: 4px -7px 0;
+  padding: 0 7px 16px;
+}
+.v4-category {
+  justify-content: flex-start;
+  gap: 10px;
+  padding-inline: 8px;
+}
+.creator-branches > section:first-child > .v4-category {
+  border-top: 0;
+}
+.v4-platform {
+  position: relative;
+  padding-left: 30px;
+  gap: 5px;
+}
+.v4-platform[data-groups="true"] .branch-open .studio-icon {
+  position: absolute;
+  left: 7px;
+}
+.branch-open {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  justify-content: flex-start;
+  gap: 7px;
+}
+.branch-open small {
+  margin-left: auto;
+  white-space: nowrap;
+}
+.branch-open:disabled,
+.v4-category:disabled {
+  opacity: 1;
+}
+.branch-open span,
+.case-tree-leaf button,
+.missing-platforms span {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.branch-open small[data-issue],
+.missing-platforms small {
+  color: var(--pending);
+}
+.branch-leaves {
+  border-left: 1px solid #c6c8bf;
+  margin-left: 32px;
+  padding-left: 9px;
+}
+.case-tree-leaf {
+  padding-left: 12px;
+  position: relative;
+  border-left: 3px solid transparent;
+  border-radius: 4px;
+}
+.case-tree-leaf:before {
+  content: "";
+  position: absolute;
+  left: -12px;
+  top: 50%;
+  width: 9px;
+  border-top: 1px solid #c6c8bf;
+}
+.case-tree-leaf label {
+  display: flex;
+}
+.case-tree-leaf button {
+  flex: 1;
+  display: block;
+  text-align: left;
+  min-height: 34px;
+}
+.case-tree-leaf[data-current="true"] {
+  background: #fffef3;
+  border-color: #dec800;
+}
+.case-tree-leaf[data-current="true"]:after {
+  content: "◆";
+  color: #736827;
+  font-size: 10px;
+  margin-right: 10px;
+}
+.missing-platforms h4 {
+  margin: 12px 0;
+}
+.missing-platforms summary {
+  justify-content: space-between;
+  font-size: 13px;
+  min-height: 36px;
+}
+.missing-platforms p {
+  font-size: 12px;
+}
+.creator-directory-bottom {
+  padding: 12px;
+  display: grid;
+  gap: 5px;
+  margin-top: auto;
+}

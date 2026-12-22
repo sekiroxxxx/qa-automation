@@ -4,13 +4,29 @@ import type {
   PluginDescriptor,
   PrepareCasesRequest,
   PrepareCasesResult,
-  TaskDetail,
   TaskPreview,
   TaskRef,
   TaskRequest,
   SetupActionRequest,
   SetupActionResult,
   TaskActionRequest,
+  DraftScope,
+  StartRef,
+  StartResolution,
+} from "@qa/automation-contracts";
+import type {
+  PreviewContext,
+  PreparationContext,
+  StartConfirmation,
+  ControlContext,
+  ConfirmedStart,
+  HostTaskDetail,
+} from "./automationHost.js";
+export type * from "./automationHost.js";
+export type {
+  DraftScope,
+  StartRef,
+  StartResolution,
 } from "@qa/automation-contracts";
 import type { Bootstrap, Attachment, Route, Run, State } from "./model.js";
 import type { ProjectSelection } from "./projectSelection.js";
@@ -20,7 +36,11 @@ import type {
   WorkbenchSettings,
   SettingsDirectory,
 } from "./settings.js";
-export type PluginCatalog = { plugins: PluginDescriptor[]; errors: string[] };
+export type PluginCatalog = {
+  plugins: PluginDescriptor[];
+  errors: string[];
+  hostId?: string;
+};
 export interface DesktopBridge {
   bootstrap(): Promise<Bootstrap>;
   saveState(state: State, expectedRevision: number): Promise<State>;
@@ -32,19 +52,37 @@ export interface DesktopBridge {
   setupAction(
     pluginId: string,
     request: SetupActionRequest,
+    control?: ControlContext,
   ): Promise<SetupActionResult>;
-  taskAction(ref: TaskRef, request: TaskActionRequest): Promise<void>;
+  taskAction(
+    ref: TaskRef,
+    request: TaskActionRequest,
+    control?: ControlContext,
+  ): Promise<void>;
   prepareCases(
     pluginId: string,
     request: PrepareCasesRequest,
-  ): Promise<PrepareCasesResult>;
-  previewTask(pluginId: string, request: TaskRequest): Promise<TaskPreview>;
-  startTask(pluginId: string, previewId: string): Promise<AutomationTask>;
+    context?: PreparationContext,
+  ): Promise<PrepareCasesResult & { hostId?: string }>;
+  previewTask(
+    pluginId: string,
+    request: TaskRequest,
+    context?: PreviewContext,
+  ): Promise<TaskPreview & { hostId?: string }>;
+  invalidateDraft?(pluginId: string, scope: DraftScope): Promise<void>;
+  startTask(
+    pluginId: string,
+    previewId: string,
+    confirmation?: StartConfirmation,
+  ): Promise<AutomationTask>;
+  resolveStart?(ref: StartRef): Promise<StartResolution>;
+  listPendingStarts?(): Promise<StartRef[]>;
+  confirmedStart?(ref: StartRef): Promise<ConfirmedStart | null>;
   listTasks(
     source?: "archive",
   ): Promise<{ tasks: AutomationTask[]; errors: string[] }>;
-  taskDetail(ref: TaskRef): Promise<TaskDetail>;
-  stopTask(ref: TaskRef): Promise<void>;
+  taskDetail(ref: TaskRef): Promise<HostTaskDetail>;
+  stopTask(ref: TaskRef, control?: ControlContext): Promise<void>;
   importRecord(record: AutomationRecord): Promise<void>;
   readArtifact(ref: TaskRef, artifactId: string): Promise<string>;
   openTaskDirectory(ref: TaskRef): Promise<void>;

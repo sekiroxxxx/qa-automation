@@ -16,6 +16,8 @@ import { CreatorBuildTarget } from "./CreatorBuildTarget";
 import { ExecutionPreview } from "./ExecutionPreview";
 import { CollectionSnapshot, memberValues } from "./CollectionSnapshot";
 import { message } from "./presentation";
+import { startTask } from "./taskRuntime";
+import { usePreviewScope } from "./useTasks";
 import { requestCollectionPreview } from "./previewCollection";
 
 type Chain = PluginDescriptor["chains"][number];
@@ -86,6 +88,16 @@ export function SavedRunPreparation({
           .filter((m) => !excluded.has(m.instanceId))
           .map(updated),
       };
+  const fingerprint = JSON.stringify([collection, target]);
+  const previewScope = usePreviewScope(
+    plugin.id,
+    chain.id,
+    "saved:" + base.id,
+    fingerprint,
+  );
+  useEffect(() => {
+    setPreview(undefined);
+  }, [fingerprint]);
   const units =
     base.groups?.map((g) => ({
       id: g.groupId,
@@ -171,16 +183,18 @@ export function SavedRunPreparation({
         scope,
         target,
         definitions,
+        undefined,
+        previewScope(),
       );
       if (mounted.current) setPreview({ plan, collection: scope });
     });
   }
   function start() {
     if (!preview?.plan.canStart) return;
-    const id = preview.plan.id;
+    const plan = preview.plan;
     void perform(async () => {
       setPreview(undefined);
-      const task = await window.qa.startTask(plugin.id, id);
+      const task = await startTask(plugin.id, plan);
       if (mounted.current)
         openTask({ pluginId: task.pluginId, taskId: task.id });
     });

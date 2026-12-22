@@ -4,15 +4,15 @@ const path = require('path');
 const { isDeepStrictEqual } = require('util');
 const { outputDirectory, persistedTasks, readPackageSnapshot, failureMessage } = require('./task-evidence');
 const { readFieldValue } = require('../../core/configuration/case-fields');
-const { readLegacyOpenPaasTimeout } = require('../../core/configuration/openpaas-form');
+const { readLegacyOpenPaasTimeout, isSharedProvider } = require('../../core/configuration/openpaas-form');
 const { isTerminalState } = require('../../core/evidence/history-checks');
 const { assertProjectOutput, assertTaskOutput } = require('../../core/evidence/build-output-path');
 const { runtimePlatformId, matchesBuildPlatform, taskProgress, taskFailureDetail } = require('../../core/execution/build-receipts');
 
 const agcEntry = { file: 'proj/settings.gradle', title: 'AGC Gradle 工程配置' };
 
-function actualParameter(options, key) {
-    const value = readFieldValue(options, key);
+function actualParameter(options, key, provider) {
+    const value = readFieldValue(options, key, provider);
     return key === 'sourceMaps' && typeof value === 'boolean' ? String(value) : value;
 }
 
@@ -42,25 +42,44 @@ function createBuildSession(projectPath, builder) {
             if (!registered.includes(platformId)) throw new Error('BUILD_PLATFORM_NOT_REGISTERED');
             const settings = await builder.preferences.get(platformId);
             const expected = Object.fromEntries(testCase.operations.map(({ binding, target }) => [binding.key, target]));
-            const changed = Object.entries(expected).find(([key, value]) => !isDeepStrictEqual(actualParameter(settings, key), value));
+            // Builder's taskOptionsMap is persisted in the provider's profile
+            // while the in-memory build options use the target package key.
+            // Only a binding already verified against the owned form can
+            // redirect the task snapshot lookup.
+            const packageOwners = Object.fromEntries(testCase.operations.flatMap(({ binding }) => {
+                if (!binding.targetPlatform) return [];
+                const prefix = 'packages.' + platformId;
+                if (binding.targetPlatform !== platformId || binding.optionsKey !== prefix
+                    || !binding.key.startsWith(prefix + '.') || !isSharedProvider(binding.pluginId))
+                    throw new Error('BUILD_PACKAGE_BINDING_UNVERIFIED');
+                return [[binding.key, binding.pluginId]];
+            }));
+            const saved = key => actualParameter(settings, key, packageOwners[key]);
+            const changed = Object.entries(expected).find(([key, value]) => !isDeepStrictEqual(saved(key), value));
             if (changed) {
                 const [field, value] = changed;
                 throw Object.assign(new Error('BUILD_CONFIGURATION_CHANGED: ' + field), { fieldIssue: {
-                    field, stage: 'before-submit', expected: value, actual: actualParameter(settings, field),
+                    field, stage: 'before-submit', expected: value, actual: saved(field),
                     reason: '提交前读到的 Builder 保存值与本轮目标不一致',
                 } });
             }
-            if (typeof settings.buildMode !== 'string' || !settings.buildMode) throw new Error('BUILD_MODE_UNCONFIRMED');
-            if (settings.buildMode !== 'normal') throw new Error('BUILD_MODE_UNSUPPORTED: ' + settings.buildMode);
+            // The persisted preference can omit the mode of a new project.
+            // Only the owned, current form can supply that missing value.
+            const mode = settings.buildMode === undefined && settings.platform === platformId
+                ? await builder.activeBuildMode?.(platformId) : settings.buildMode;
+            if (typeof mode !== 'string' || !mode) throw new Error('BUILD_MODE_UNCONFIRMED');
+            if (mode !== 'normal') throw new Error('BUILD_MODE_UNSUPPORTED: ' + mode);
             const outputPath = outputDirectory(projectPath, settings);
             assertProjectOutput(projectPath, outputPath);
-            return { outputPath, platformId, runtimePlatformId: await runtimePlatformId(builder, platformId), expected };
+            return { outputPath, platformId, runtimePlatformId: await runtimePlatformId(builder, platformId), expected,
+                ...(Object.keys(packageOwners).length && { packageOwners }) };
         },
         receipt(native, apiTask, prepared, linked = false) {
             if (linked) prepared = { platformId: 'openpaas', expected: {} };
             const options = native.options;
             if (native.type !== 'build' || native.stage !== 'build'
                 || !linked && isLinkedCandidate(native)
+                || apiTask?.builderPlatform !== undefined && apiTask.builderPlatform !== prepared.platformId
                 || !matchesBuildPlatform(prepared, options?.platform, options?.builderPlatform ?? apiTask?.builderPlatform)) {
                 throw new Error('BUILD_TASK_SCOPE_MISMATCH');
             }
@@ -73,15 +92,20 @@ function createBuildSession(projectPath, builder) {
             const packages = new Map();
             let pending = false, mismatch = false;
             const parameters = Object.fromEntries(Object.entries(prepared.expected).map(([key, expected]) => {
-                let value = actualParameter(options, key);
+                let value = actualParameter(options, key, prepared.packageOwners?.[key]);
                 if (key.startsWith('packages.')) {
                     const [, plugin, ...fields] = key.split('.');
-                    if (!packages.has(plugin)) packages.set(plugin, readPackageSnapshot(projectPath, native.id, plugin)?.value);
-                    const snapshot = packages.get(plugin);
+                    const owner = prepared.packageOwners?.[key] ?? plugin;
+                    if (!packages.has(owner)) packages.set(owner, readPackageSnapshot(projectPath, native.id, owner)?.value);
+                    const snapshot = packages.get(owner);
                     if (snapshot !== undefined) {
                         const field = fields.join('.');
-                        value = readFieldValue(snapshot, field);
-                        if (value === undefined && plugin === 'openpaas') value = readLegacyOpenPaasTimeout(snapshot, field);
+                        let stored = readFieldValue(snapshot, field);
+                        if (stored === undefined && isSharedProvider(owner)) stored = readLegacyOpenPaasTimeout(snapshot, field);
+                        if (value !== undefined && stored !== undefined && !isDeepStrictEqual(value, stored)) {
+                            mismatch = true;
+                            if (isDeepStrictEqual(value, expected)) value = stored;
+                        } else if (stored !== undefined) value = stored;
                     }
                     if (!terminal && value === undefined) { pending = true; return [key, value]; }
                 }

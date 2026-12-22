@@ -11,6 +11,7 @@ export function newConnectTask(plan, version) {
         targetQueue: structuredClone(targetQueue), requestedTarget: plan.request.target, counts: { total: plan.queue.length, completed: 0 },
         actualTarget: { versionItems: plan.queue.map(item => ({
             versionItemId: item.versionItemId, requestedVersion: item.version, projectPath: item.projectPath, launchMode: item.launchMode,
+            ...(item.creationReceiptId && { creationReceiptId: item.creationReceiptId }),
             state: 'pending', verified: false, cleanupState: 'pending', history: [],
         })) }, errors: [], items: [] };
 }
@@ -20,6 +21,7 @@ export class ConnectionRun {
     constructor(task, queue, sessions, checkpoint) {
         Object.assign(this, { task, queue, sessions, checkpoint });
         this.requests = new Map();
+        this.abort = new AbortController();
         this.phase = 'queued';
     }
 
@@ -55,6 +57,7 @@ export class ConnectionRun {
         }
         if (!this.actions().some(a => a.id === actionId && a.targetId === targetId))
             throw new Error('当前版本项已变化或动作不可用');
+        this.sessions.lifecycle?.action({ requestId, actionId, targetId });
         this.requests.set(requestId, key);
         this.event('action-request', 'QA 请求 · ' + titles[actionId], { requestId, actionId, targetId });
         this.pending = actionId;
@@ -69,6 +72,7 @@ export class ConnectionRun {
     stop() {
         if (this.phase === 'finished' || this.stopped) return;
         this.stopped = true;
+        this.abort.abort();
         this.task.lifecycle = 'stopping';
         this.event('stop-request', 'QA 请求停止后续派发');
         this.publish('stopping', '停止后续派发，等待当前窗口处置');
@@ -86,7 +90,8 @@ export class ConnectionRun {
     observe(row, snapshot) {
         if (row !== this.row || ['paused','settled','finished'].includes(this.phase)
             || snapshot.taskId !== this.task.id || snapshot.versionItemId !== row.versionItemId) return;
-        for (const key of ['actualVersion','projectPath','pid','processState','state','stage','reason','template'])
+        for (const key of ['actualVersion','projectPath','pid','processState','state','stage','reason','template',
+            'creationRequestId', 'creationReceiptId'])
             if (snapshot[key] !== undefined) row[key] = snapshot[key];
         const { at, ...previous } = row.history.at(-1) || {};
         if (isDeepStrictEqual(previous, snapshot)) return;
@@ -99,7 +104,7 @@ export class ConnectionRun {
         this.phase = 'opening';
         this.event('dispatch', '开始接入此版本项');
         this.publish('opening', '正在接入 ' + item.version);
-        const session = await this.sessions.openVersionItem(item, this.task.id, snapshot => this.observe(row, snapshot));
+        const session = await this.sessions.openVersionItem(item, this.task.id, snapshot => this.observe(row, snapshot), this.abort.signal);
         const status = session.status();
         if (status.taskId !== this.task.id || status.versionItemId !== item.versionItemId || status.actualVersion !== item.version
             || status.projectPath !== item.projectPath || status.state !== 'connected')
@@ -153,9 +158,19 @@ export class ConnectionRun {
     async run() {
         const task = this.task;
         task.lifecycle = 'running';
-        let unknown = false, blocked = false;
+        let unknown = false, blocked = false, unresolved = false;
         for (const [index, item] of this.queue.entries()) {
-            if (this.stopped || unknown) break;
+            if (this.stopped) break;
+            if (unknown) {
+                const decision = this.sessions.afterFailure?.(item) ?? 'stop';
+                if (decision === 'stop' || this.row?.handoffRequested) break;
+                if (decision === 'skip') {
+                    Object.assign(task.actualTarget.versionItems[index], { state: 'skipped', reason: '原现场仍待核对' });
+                    continue;
+                }
+                unresolved = true;
+                unknown = false;
+            }
             this.row = task.actualTarget.versionItems[index];
             try { await this.processItem(item); }
             catch (error) {
@@ -171,11 +186,14 @@ export class ConnectionRun {
                 this.row.state = unknown ? 'unknown' : 'blocked';
                 this.row.cleanupState = unknown ? 'unconfirmed' : 'not-needed';
                 this.event('item-error', unknown ? '此版本项现场待确认' : '此版本项受阻', { phase: task.phase.label, reason: error.message });
-                if (unknown) this.sessions.uncertain = error.message;
+                if (unknown && error.activeQueue) this.sessions.hold(error.message, { stage: 'idle' }, error.owned);
+                else if (unknown && !this.sessions.pendingFor?.([item])) this.sessions.uncertain = error.message;
                 blocked = true;
             }
             this.session = undefined;
             this.pending = undefined;
+            if (task.targetUses && !unknown)
+                this.sessions.finishTaskTarget({ requestId: task.requestId, taskId: task.id, targetItemId: item.versionItemId });
             task.counts.completed++;
             this.checkpoint();
             // Only an explicit QA request requires confirmation before the next item.
@@ -187,6 +205,7 @@ export class ConnectionRun {
         }
         this.phase = 'finished';
         this.row = undefined;
+        unknown ||= unresolved;
         this.skipPending(unknown ? '前一项现场待确认' : '本轮已停止');
         try {
             const dashboard = await this.sessions.finishDashboard(unknown);

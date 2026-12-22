@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { z } from "zod";
 import type { SetupActionResult } from "@qa/automation-contracts";
 import type { BuildTarget } from "./buildStudioModel";
+import { targetFingerprint } from "../../../domain/automation/targetDrafts";
 import { message } from "./presentation";
 
 const field = z.string().min(1);
@@ -88,6 +89,22 @@ export function matchesCreationTarget(
   );
 }
 
+export function matchesCreatedReceipt(
+  attempt: ProjectCreationAttempt,
+  target: BuildTarget,
+) {
+  const result = attempt.result;
+  return (
+    result.status === "created" &&
+    result.creationReceiptId === target.creationReceiptId &&
+    result.projectPath === target.projectPath &&
+    matchesCreationTarget(attempt, {
+      ...target,
+      projectPath: attempt.originalProjectPath,
+    })
+  );
+}
+
 export function projectCreationResult(
   response: SetupActionResult,
   attempt: ProjectCreationAttempt,
@@ -118,13 +135,33 @@ export function creationNeedsReview(attempt: ProjectCreationAttempt) {
 }
 
 function readJournal(key: string) {
-  return journalSchema.parse(JSON.parse(localStorage.getItem(key) ?? "[]"));
+  const saved = localStorage.getItem(key);
+  if (saved != null) return journalSchema.parse(JSON.parse(saved));
+  // The first v2 write copies the validated journal together with the change.
+  // A failed write leaves the old source untouched and readable on retry.
+  const legacy = localStorage.getItem(
+    key.replace("project-creation.v2:", "project-creation.v1:"),
+  );
+  if (legacy == null) return [];
+  const requests = new Map<string, ProjectCreationAttempt>();
+  for (const attempt of journalSchema.parse(JSON.parse(legacy))) {
+    const id = attempt.input.requestId;
+    const previous = requests.get(id);
+    if (
+      id !== attempt.result.requestId ||
+      (previous && targetFingerprint(previous) !== targetFingerprint(attempt))
+    ) {
+      throw new Error("建项记录中的原请求与回执不一致，保留原件待核对。");
+    }
+    requests.set(id, attempt);
+  }
+  return [...requests.values()];
 }
 
 // A request is recorded synchronously before native work starts. The native
 // receipt is still authoritative, including after a renderer reload.
-export function useProjectCreationJournal(storage: string) {
-  const key = "qa.creator.project-creation.v1:" + storage;
+export function useProjectCreationJournal(storage: string, ownerId: string) {
+  const key = "qa.creator.project-creation.v2:" + storage;
   const supersededRequests = useRef(new Set<string>());
   const [state, setState] = useState(() => {
     try {
@@ -156,8 +193,26 @@ export function useProjectCreationJournal(storage: string) {
     const id = attempt.input.requestId;
     if (supersededRequests.current.has(id))
       attempt = { ...attempt, superseded: true };
+    if (attempt.roundId !== ownerId)
+      throw new Error("建项请求不属于当前草稿。");
     return update((previous) => {
       const stored = previous.find((entry) => entry.input.requestId === id);
+      if (stored) {
+        if (
+          stored.roundId !== ownerId ||
+          targetFingerprint(stored.input) !== targetFingerprint(attempt.input)
+        )
+          throw new Error("建项请求号已用于其他目标，保留原记录。");
+        if (stored.result.status === "created") {
+          if (attempt.result.status !== "created") return previous;
+          if (
+            stored.result.creationReceiptId !==
+              attempt.result.creationReceiptId ||
+            stored.result.projectPath !== attempt.result.projectPath
+          )
+            throw new Error("建项回执与原结果不一致，保留原记录。");
+        }
+      }
       return stored
         ? previous.map((entry) =>
             entry.input.requestId === id
@@ -174,7 +229,8 @@ export function useProjectCreationJournal(storage: string) {
 
   function supersede(isStale: (attempt: ProjectCreationAttempt) => boolean) {
     const stale = state.attempts.filter(
-      (attempt) => !attempt.superseded && isStale(attempt),
+      (attempt) =>
+        attempt.roundId === ownerId && !attempt.superseded && isStale(attempt),
     );
     if (!stale.length) return;
     for (const attempt of stale)
@@ -182,7 +238,7 @@ export function useProjectCreationJournal(storage: string) {
     try {
       update((previous) =>
         previous.map((attempt) =>
-          !attempt.superseded && isStale(attempt)
+          attempt.roundId === ownerId && !attempt.superseded && isStale(attempt)
             ? { ...attempt, superseded: true }
             : attempt,
         ),
@@ -193,11 +249,18 @@ export function useProjectCreationJournal(storage: string) {
       setState((previous) => ({
         ...previous,
         attempts: previous.attempts.map((attempt) =>
-          isStale(attempt) ? { ...attempt, superseded: true } : attempt,
+          attempt.roundId === ownerId && isStale(attempt)
+            ? { ...attempt, superseded: true }
+            : attempt,
         ),
       }));
     }
   }
 
-  return { ...state, record, supersede };
+  return {
+    ...state,
+    attempts: state.attempts.filter((attempt) => attempt.roundId === ownerId),
+    record,
+    supersede,
+  };
 }

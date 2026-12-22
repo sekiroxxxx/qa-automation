@@ -2,7 +2,7 @@
 
 const { caseTemplate } = require('./case-templates');
 const { gameKey } = require('./openpaas-game');
-const { readLegacyOpenPaasTimeout, uploadTimeoutKey } = require('./openpaas-form');
+const { readLegacyOpenPaasTimeout, uploadTimeoutKey, isSharedProvider } = require('./openpaas-form');
 const { agcConfigField } = require('./agc-material');
 const { androidApiLevelControlId } = require('./android-api-level');
 
@@ -22,11 +22,12 @@ function readOptionPath(values, key) {
     return key.split('.').reduce((current, part) => own(current, part) ? current[part] : undefined, values);
 }
 
-function readFieldValue(values, key) {
+function readFieldValue(values, key, provider) {
     const value = readOptionPath(values, key);
     const openPaasPrefix = 'packages.openpaas.';
-    if (value !== undefined || !key.startsWith(openPaasPrefix)) return value;
-    return readLegacyOpenPaasTimeout(readOptionPath(values, 'packages.openpaas'), key.slice(openPaasPrefix.length));
+    if (value !== undefined || !key.startsWith(openPaasPrefix) && !isSharedProvider(provider)) return value;
+    const [, platform, ...parts] = key.split('.');
+    return readLegacyOpenPaasTimeout(readOptionPath(values, 'packages.' + platform), parts.join('.'));
 }
 
 function schemaFields(identity, schema) {
@@ -37,16 +38,28 @@ function schemaFields(identity, schema) {
     function visit(node, key, binding, ancestor, builtinView = false) {
         const presentation = node?.editPresentationOptions;
         if (!node) return;
-        const game = builtinView && key === gameKey && node.type === 'string';
-        const uploadTimeout = builtinView && key === uploadTimeoutKey && node.type === 'string';
-        const reason = ancestor || (node.sensitive === true || key && privateField.test(key) && !game && !uploadTimeout ? 'FIELD_PROTECTED'
-            : builtinView && key === agcConfigField ? 'FIELD_ENVIRONMENT_MATERIAL'
-            : key && (!validFieldKey(key) || restricted.test(key.split('.').pop())) ? 'FIELD_PROTECTED'
-                : node.hidden === true && !game ? 'FIELD_HIDDEN'
-                    : presentation?.readonly || presentation?.disabled ? 'FIELD_READONLY' : undefined);
+        const shared = binding.targetPlatform;
+        const sharedField = shared && (key === 'packages.' + shared + '.appid' || key === 'packages.' + shared + '.versionName');
+        const game = (builtinView && key === gameKey || shared && node.builderGame === true
+            && key === binding.optionsKey + '.appid') && node.type === 'string';
+        const uploadTimeout = (builtinView && key === uploadTimeoutKey
+            || shared && key === binding.optionsKey + '.networkTimeout.uploadFile') && node.type === 'string';
+        let reason = ancestor || node.builderBindingError;
+        if (node.sensitive === true || node.builderBindingError === 'FIELD_PROTECTED') reason = 'FIELD_PROTECTED';
+        if (!reason) {
+            if (key && privateField.test(key) && !game && !uploadTimeout) reason = 'FIELD_PROTECTED';
+            else if (builtinView && key === agcConfigField) reason = 'FIELD_ENVIRONMENT_MATERIAL';
+            else if (key && (!validFieldKey(key) || restricted.test(key.split('.').pop()))) reason = 'FIELD_PROTECTED';
+            else if (shared && !node.properties && !node.builderControlId) reason = 'FIELD_BINDING_UNVERIFIED';
+            else if (node.hidden === true && (!game || shared)) reason = 'FIELD_HIDDEN';
+            else if (presentation?.readonly || presentation?.disabled) reason = 'FIELD_READONLY';
+        }
         if (node.properties && typeof node.properties === 'object') {
-            for (const [name, child] of Object.entries(node.properties))
-                visit(child, key ? key + '.' + name : name, binding, reason, builtinView);
+            for (const [name, child] of Object.entries(node.properties)) {
+                const declared = Array.isArray(node.required) && node.required.includes(name);
+                visit(child && declared ? { ...child, builderRequired: true } : child,
+                    key ? key + '.' + name : name, binding, reason, builtinView);
+            }
             return;
         }
         if (!key) return;
@@ -58,6 +71,7 @@ function schemaFields(identity, schema) {
         const purpose = aliases.get(key) || key;
         fields.push({ purpose, key, type, control, property: node, binding: { key, ...binding },
             ...(androidApiLevel && { androidApiLevel }),
+            ...(sharedField && { sharedField: true }),
             unavailable: reason || (!control ? 'FIELD_CONTROL_UNSUPPORTED' : undefined) });
     }
     visit(schema.common, '', { schemaOwner: 'common' });
@@ -65,10 +79,14 @@ function schemaFields(identity, schema) {
         visit(schema.platformOptions, '', { schemaOwner: 'platform' });
     } else {
         for (const plugin of schema.platformOptions?.plugins || []) {
-            const prefix = 'packages.' + plugin.pluginId;
-            const reason = /^[a-z\d_-]+$/i.test(plugin.pluginId) && plugin.optionsKey === prefix ? undefined : 'FIELD_BINDING_UNVERIFIED';
+            const targetPlatform = isSharedProvider(plugin.pluginId)
+                && validFieldKey(plugin.builderTarget) && !plugin.builderTarget.includes('.') ? plugin.builderTarget : undefined;
+            const prefix = 'packages.' + (targetPlatform || plugin.pluginId);
+            const reason = plugin.builderBindingError || (/^[a-z\d_-]+$/i.test(plugin.pluginId)
+                && (!targetPlatform || plugin.builtin === true) && plugin.optionsKey === prefix ? undefined : 'FIELD_BINDING_UNVERIFIED');
             const builtinView = plugin.builtin === true && Boolean(plugin.views?.length);
-            visit(plugin, prefix, { schemaOwner: 'platform', pluginId: plugin.pluginId, optionsKey: plugin.optionsKey }, reason, builtinView);
+            visit(plugin, prefix, { schemaOwner: 'platform', pluginId: plugin.pluginId, optionsKey: plugin.optionsKey,
+                ...(targetPlatform && { targetPlatform }) }, reason, builtinView);
         }
     }
     const counts = new Map();

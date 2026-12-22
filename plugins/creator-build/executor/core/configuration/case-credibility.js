@@ -17,7 +17,7 @@ const controlsByKind = {
 function sameBinding(left, right) {
     return left?.key === right.key && left.schemaOwner === right.schemaOwner
         && left.pluginId === right.pluginId && left.optionsKey === right.optionsKey
-        && left.viewSource === right.viewSource;
+        && left.targetPlatform === right.targetPlatform && left.viewSource === right.viewSource;
 }
 
 function validText(value, schema) {
@@ -27,16 +27,23 @@ function validText(value, schema) {
         && (schema.pattern === undefined || new RegExp(schema.pattern, 'u').test(value));
 }
 
+function isBuilderRequired(field) {
+    const rules = field.verifyRules ?? field.external?.verifyRules;
+    return field.builderRequired === true || field.required === true || Array.isArray(rules) && rules.includes('required');
+}
+
 function fieldConstraints(field, purpose, control) {
-    if (control === 'number') return { minimum: field.minimum, maximum: field.maximum, exclusiveMinimum: field.exclusiveMinimum,
+    // A product requirement concerns the final form. It does not require
+    // every QA member to override a value the project already supplies.
+    const required = isBuilderRequired(field) ? { builderRequired: true } : undefined;
+    if (control === 'number') return { ...required, minimum: field.minimum, maximum: field.maximum, exclusiveMinimum: field.exclusiveMinimum,
         exclusiveMaximum: field.exclusiveMaximum, multipleOf: field.multipleOf,
         integer: field.integer ?? field.type === 'integer' };
     if (control === 'text') {
-        const rules = field.verifyRules ?? field.external?.verifyRules;
-        return { minLength: field.minLength, maxLength: field.maxLength, pattern: field.pattern,
-            ...(purpose !== 'name' && !field.builderRequired && !(Array.isArray(rules) && rules.includes('required'))
-                && { allowEmpty: true }) };
+        return { ...required, minLength: field.minLength, maxLength: field.maxLength, pattern: field.pattern,
+            ...(purpose !== 'name' && !required && { allowEmpty: true }) };
     }
+    return required;
 }
 
 function fieldResult(observation, template, purpose, { explicit, target, requiredChoices }) {
@@ -66,7 +73,8 @@ function fieldResult(observation, template, purpose, { explicit, target, require
     if (typeof before !== template.type || template.type === 'number' && !Number.isFinite(before)) return blocked('FIELD_VALUE_UNVERIFIED');
     const binding = { ...field.binding, controlId: control.id, controlType: control.type,
         ...(control.group ? { group: control.group } : {}) };
-    const verified = { ...result, status: 'verified', binding, before };
+    const verified = { ...result, status: 'verified', binding, before,
+        ...(isBuilderRequired(field) && { constraints: { builderRequired: true } }) };
     if (template.control === 'game') {
         try {
             const allowedValues = availableObservedChoices(control.choices).map(choice => choice.value);
@@ -194,4 +202,4 @@ function verifyCaseInputs(observation, request, { requiredChoices = {}, template
         identity, platform, source: observation.source, explicit, targets, fields, derived, diagnostics }));
 }
 
-module.exports = { validText, validNumber, verifyCaseInputs, fieldResult, fieldConstraints };
+module.exports = { validText, validNumber, verifyCaseInputs, fieldResult, fieldConstraints, isBuilderRequired };

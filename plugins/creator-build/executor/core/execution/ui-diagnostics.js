@@ -1,6 +1,6 @@
 'use strict';
 
-const { UiError } = require('./case-errors');
+const { UiError, redactEvidence } = require('./case-errors');
 
 // Observe semantic validation messages only. Never dump the full page or input values.
 async function readUiDiagnostics(page, privateLabels = []) {
@@ -40,7 +40,7 @@ async function readUiDiagnostics(page, privateLabels = []) {
             const statuses = select('[role="status"]').filter(visible).map(text).filter(Boolean).slice(0, 20);
             return { alerts, invalid, notifications, statuses };
         }, privateLabels);
-        frames.push(observed);
+        frames.push(redactEvidence(observed));
     }
     return { observedAt: Date.now(), captureScope: 'visible-semantic-messages', textLimit: 1600, perKindLimit: 20, frames };
 }

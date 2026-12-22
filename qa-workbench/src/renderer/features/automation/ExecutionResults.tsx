@@ -1,3 +1,5 @@
+import type { ConfirmedStart } from "../../../shared/bridge";
+import { ResultTable, ResultRow } from "./CreatorResults";
 import type {
   AutomationRecord,
   AutomationTask,
@@ -132,6 +134,8 @@ export function ResultFacts({
 
 export function ExecutionResults({
   focusKey,
+  confirmed,
+  compact = false,
   targetItemId,
   detail,
   follow,
@@ -139,14 +143,18 @@ export function ExecutionResults({
   busy,
 }: {
   focusKey?: string;
+  confirmed?: ConfirmedStart;
+  compact?: boolean;
   targetItemId?: string;
   detail: TaskDetail;
-  follow: (record: AutomationRecord, item: Item) => void;
+  follow?: (record: AutomationRecord, item: Item) => void;
   openArtifact: (a: Artifact) => void;
   busy: boolean;
 }) {
   const { task, record } = detail;
-  const allFrozen = record?.request.collection.groups;
+  const submitted = record?.request ?? confirmed?.request;
+  const preview = record?.preview ?? confirmed?.preview;
+  const allFrozen = submitted?.collection.groups;
   const frozen = allFrozen?.filter(
     (group) => !targetItemId || group.targetItemId === targetItemId,
   );
@@ -162,14 +170,14 @@ export function ExecutionResults({
     return !originalGroup || originalGroup.targetItemId === targetItemId;
   });
   const definitions = targetItemId
-    ? record?.request.targetDefinitions?.find(
+    ? submitted?.targetDefinitions?.find(
         (bucket) => bucket.targetItemId === targetItemId,
       )?.definitions
-    : record?.cases;
-  const members = record
+    : (submitted?.definitions ?? record?.cases);
+  const members = submitted
     ? frozen
       ? frozen.flatMap((g) => g.members)
-      : collectionMembers(record.request.collection)
+      : collectionMembers(submitted.collection)
     : [];
   const keys = comparisonKeys(members);
   const evidenceAccess = {
@@ -247,7 +255,7 @@ export function ExecutionResults({
           evidence={item.evidence}
           {...evidenceAccess}
         />
-        {detail.record && (
+        {detail.record && follow && (
           <button onClick={() => follow(detail.record!, item)}>
             转人工补查
           </button>
@@ -265,6 +273,24 @@ export function ExecutionResults({
         ),
       ]
     : reportedGroups;
+  if (!groups?.length && compact)
+    return items.length ? (
+      <ResultTable>
+        {items.map((item) => (
+          <ResultRow
+            key={item.id}
+            platform={item.target}
+            title={item.title}
+            status={item.status}
+            diagnostic={item.reason}
+          >
+            {memberRow(item)}
+          </ResultRow>
+        ))}
+      </ResultTable>
+    ) : (
+      <p className="hint">尚未收到执行项。</p>
+    );
   if (!groups)
     return (
       <>
@@ -274,95 +300,123 @@ export function ExecutionResults({
       </>
     );
   const groupIds = new Set(groups.map((g) => g.groupId));
+  const rendered = groups.map((g, i) => {
+    if (focusKey && focusKey !== "group:" + g.groupId) return null;
+    const result = reportedGroups?.find((x) => x.groupId === g.groupId);
+    const original = frozen?.find((x) => x.groupId === g.groupId);
+    const plan = preview?.groups?.find(
+      (x) =>
+        x.groupId === g.groupId &&
+        (!targetItemId || x.targetItemId === targetItemId),
+    );
+    const missing =
+      task.lifecycle === "finished" || detail.reportState === "final"
+        ? preview?.expectedItems?.filter(
+            (e) =>
+              e.groupId === g.groupId &&
+              (!targetItemId || e.targetItemId === targetItemId) &&
+              !items.some(
+                (item) =>
+                  item.id === e.id &&
+                  item.groupId === e.groupId &&
+                  item.instanceId === e.instanceId,
+              ),
+          )
+        : undefined;
+    const details = (
+      <section
+        key={g.groupId}
+        className="execution-group-result review-group"
+        aria-label={g.title + " · 组合结果"}
+      >
+        <header className="review-group-head">
+          <h3>
+            <span className="group-position">{i + 1}.</span> {g.title}
+          </h3>
+          <span className={"review-state " + (result?.status ?? "unknown")}>
+            {result ? statusLabels[result.status] : "未上报组合结果"}
+          </span>
+          {plan && (
+            <span className="group-submissions">
+              计划提交 {plan.plannedSubmissions ?? "待确认"}
+              {plan.plannedSubmissions != null && <small> 次</small>}
+            </span>
+          )}
+        </header>
+        {frozen && !original && (
+          <p className="operation-problem">此上报组合未列入当轮计划。</p>
+        )}
+        {result?.reason && <p className="operation-problem">{result.reason}</p>}
+        {missing?.map((e) => (
+          <p key={e.id} className="operation-problem">
+            归档缺少计划执行项：{e.title || e.id}
+          </p>
+        ))}
+        {original?.members.map((m) => {
+          const def = definitions?.find(
+            (c) =>
+              c.id === m.caseId &&
+              (!m.caseRevision || c.revision === m.caseRevision),
+          );
+          return (
+            <div className="review-member-values" key={m.instanceId}>
+              <strong>{def?.title || m.caseId}</strong>
+              <SelectedValues member={m} definition={def} keys={keys(m)} />
+            </div>
+          );
+        })}
+        {result && (
+          <ResultFacts
+            checks={result.checks}
+            nativeTasks={result.nativeTasks}
+            evidence={result.evidence}
+            shared
+            {...evidenceAccess}
+          />
+        )}
+        {items.filter((item) => item.groupId === g.groupId).map(memberRow)}
+      </section>
+    );
+    if (!compact) return details;
+    const instance = items.find((x) => x.groupId === g.groupId);
+    const platform =
+      definitions?.find((d) => d.id === original?.members[0]?.caseId)?.title ??
+      instance?.target ??
+      result?.platformId ??
+      "待回报";
+    const issue =
+      result?.reason ||
+      items.find((item) => item.groupId === g.groupId && item.reason)?.reason ||
+      result?.checks?.find((c) => needsAttention(c.status))?.reason;
+    return (
+      <ResultRow
+        key={g.groupId}
+        platform={platform}
+        title={g.title}
+        status={result?.status ?? "unknown"}
+        diagnostic={
+          missing?.length
+            ? "归档缺少计划执行项"
+            : !result
+              ? "未上报组合结果"
+              : frozen && !original
+                ? "未列入当轮计划"
+                : issue
+        }
+      >
+        {details}
+      </ResultRow>
+    );
+  });
+  const extra = items.filter(
+    (item) =>
+      (!item.groupId || !groupIds.has(item.groupId)) &&
+      (!focusKey || focusKey === "item:" + item.id),
+  );
   return (
     <>
-      {groups.map((g, i) => {
-        if (focusKey && focusKey !== "group:" + g.groupId) return null;
-        const result = reportedGroups?.find((x) => x.groupId === g.groupId);
-        const original = frozen?.find((x) => x.groupId === g.groupId);
-        const plan = record?.preview.groups?.find(
-          (x) =>
-            x.groupId === g.groupId &&
-            (!targetItemId || x.targetItemId === targetItemId),
-        );
-        const missing =
-          task.lifecycle === "finished"
-            ? record?.preview.expectedItems?.filter(
-                (e) =>
-                  e.groupId === g.groupId &&
-                  (!targetItemId || e.targetItemId === targetItemId) &&
-                  !items.some(
-                    (item) =>
-                      item.id === e.id &&
-                      item.groupId === e.groupId &&
-                      item.instanceId === e.instanceId,
-                  ),
-              )
-            : undefined;
-        return (
-          <section
-            key={g.groupId}
-            className="execution-group-result review-group"
-            aria-label={g.title + " · 组合结果"}
-          >
-            <header className="review-group-head">
-              <h3>
-                <span className="group-position">{i + 1}.</span> {g.title}
-              </h3>
-              <span className={"review-state " + (result?.status ?? "unknown")}>
-                {result ? statusLabels[result.status] : "未上报组合结果"}
-              </span>
-              {plan && (
-                <span className="group-submissions">
-                  计划提交 {plan.plannedSubmissions ?? "待确认"}
-                  {plan.plannedSubmissions != null && <small> 次</small>}
-                </span>
-              )}
-            </header>
-            {frozen && !original && (
-              <p className="operation-problem">此上报组合未列入当轮计划。</p>
-            )}
-            {result?.reason && (
-              <p className="operation-problem">{result.reason}</p>
-            )}
-            {missing?.map((e) => (
-              <p key={e.id} className="operation-problem">
-                归档缺少计划执行项：{e.title || e.id}
-              </p>
-            ))}
-            {original?.members.map((m) => {
-              const def = definitions?.find(
-                (c) =>
-                  c.id === m.caseId &&
-                  (!m.caseRevision || c.revision === m.caseRevision),
-              );
-              return (
-                <div className="review-member-values" key={m.instanceId}>
-                  <strong>{def?.title || m.caseId}</strong>
-                  <SelectedValues member={m} definition={def} keys={keys(m)} />
-                </div>
-              );
-            })}
-            {result && (
-              <ResultFacts
-                checks={result.checks}
-                nativeTasks={result.nativeTasks}
-                evidence={result.evidence}
-                shared
-                {...evidenceAccess}
-              />
-            )}
-            {items.filter((item) => item.groupId === g.groupId).map(memberRow)}
-          </section>
-        );
-      })}
-      {items
-        .filter(
-          (item) =>
-            (!item.groupId || !groupIds.has(item.groupId)) &&
-            (!focusKey || focusKey === "item:" + item.id),
-        )
-        .map(memberRow)}
+      {compact ? <ResultTable>{rendered}</ResultTable> : rendered}
+      {extra.map(memberRow)}
     </>
   );
 }

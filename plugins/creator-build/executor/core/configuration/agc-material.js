@@ -1,5 +1,6 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
 const { lstat, readFile, realpath } = require('node:fs/promises');
 const { accessSync, constants, statSync } = require('node:fs');
 const { dirname, extname, isAbsolute, join, resolve } = require('node:path');
@@ -57,7 +58,7 @@ async function entry(path) {
     catch (error) { if (error.code !== 'ENOENT') throw error; }
 }
 
-async function prepareAgcMaterial({ projectPath, material, state: readState, importConfig, waitFor }) {
+async function prepareAgcMaterial({ projectPath, platformId, material, state: readState, importConfig, waitFor, beginWrite, finishWrite }) {
     if (!material) return { status: 'skipped', reason: 'AGC 配置交由 Builder 原生检查' };
     const unavailable = reason => {
         if (material.required) throw problem('AGC_MATERIAL_UNAVAILABLE', reason);
@@ -92,20 +93,39 @@ async function prepareAgcMaterial({ projectPath, material, state: readState, imp
         throw problem('AGC_REPLACEMENT_REQUIRED', '工程内已有 AGC 配置，替换需要 QA 明确确认');
     }
 
-    let started = false;
+    let started = false, cancelWrite;
+    const write = { kind: 'agc', platformId, sha256: createHash('sha256').update(contents).digest('hex') };
+    const confirmPath = async () => {
+        const saved = await readState();
+        if (!saved.valid || saved.path !== destination) return false;
+        write.pathVerified = true;
+        return true;
+    };
     try {
-        await importConfig(source, () => { started = true; });
+        await importConfig(source, () => {
+            if (started) return;
+            cancelWrite = beginWrite?.(write);
+            started = true;
+        });
         await waitFor(async () => {
-            const saved = await readState();
-            if (!saved.valid || saved.path !== destination) return false;
+            if (!await confirmPath()) return false;
             const imported = await readFile(destination).catch(() => undefined);
             return imported?.equals(contents);
         });
+        finishWrite?.();
         return { status: 'imported' };
     } catch (error) {
-        if (error.code === 'RUN_STOP_REQUESTED') throw error;
-        if (started) throw problem('AGC_IMPORT_UNCONFIRMED', 'AGC 导入已发起，无法确认 Builder 保存路径和文件内容', 'unknown');
-        if (error.agcMaterial) throw error;
+        if (error.inputRefused) {
+            cancelWrite?.();
+            throw error;
+        }
+        if (started) {
+            // A late read may corroborate the original destination. It
+            // neither resends the import nor changes this failed run.
+            if (!write.pathVerified) await confirmPath().catch(() => {});
+            throw problem('AGC_IMPORT_UNCONFIRMED', 'AGC 导入已发起，无法确认 Builder 保存路径和文件内容', 'unknown');
+        }
+        if (error.agcMaterial || error.stopObservation || error.code === 'RUN_STOP_REQUESTED') throw error;
         throw problem('AGC_IMPORT_UNAVAILABLE', error.message.split('\n')[0]);
     }
 }

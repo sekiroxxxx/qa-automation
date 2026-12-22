@@ -1,0 +1,234 @@
+.v4-project {
+  margin: -16px calc(-1 * var(--studio-pad)) 16px;
+  min-height: 54px;
+  padding: 9px var(--studio-pad);
+  border-bottom: 1px solid var(--divider);
+  flex-wrap: wrap;
+}
+.v4-project h2,
+.v4-empty h2 {
+  font-size: 18px;
+}
+.v4-project > span,
+.creator-group-header h2 span {
+  color: #9c9e94;
+  font-weight: 400;
+}
+.v4-project > button {
+  font-weight: 450;
+  min-height: 32px;
+}
+.v4-project > button[title] {
+  min-width: 0;
+  max-width: 40%;
+}
+.v4-project > button[title] span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.connection {
+  margin-left: auto;
+  font-size: 13px;
+  font-weight: 550;
+}
+.connection summary:before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.connection[data-tone="connected"] summary {
+  color: var(--pass);
+}
+.connection > div {
+  right: -24px;
+}
+.v4-sources {
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 13px;
+}
+.v4-sources > .text-button {
+  margin-left: auto;
+  color: var(--muted);
+}
+.v4-sources .stable-picker {
+  margin: 0;
+  flex: 1;
+}
+.creator-group-header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.creator-group-header h2 {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  min-height: 36px;
+  letter-spacing: -0.4px;
+}
+.creator-group-header h2 b {
+  font-size: 17px;
+  max-width: 17vw;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.creator-group-header .toolbar {
+  grid-area: 1/2;
+  justify-self: end;
+  gap: 5px;
+}
+.creator-group-header .creator-tabs {
+  display: flex;
+  gap: 22px;
+}
+.creator-group-header .creator-tabs button {
+  min-height: 39px;
+}
+.creator-group-header > .studio-check {
+  justify-self: end;
+  grid-area: 2/2;
+  font-size: 13px;
+}
+.creator-field-tools,
+.creator-field-tools > label {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.creator-field-tools > label {
+  flex: 1;
+  gap: 6px;
+}
+.creator-field-tools select {
+  max-width: 126px;
+}
+.creator-field-tools button[aria-pressed="true"] {
+  background: var(--selection);
+}
+.studio-fields {
+  margin-top: 11px;
+}
+.studio-fields summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 33px;
+  padding: 5px 12px;
+  font-size: 13px;
+  background: var(--subtle);
+  font-weight: 600;
+}
+.studio-fields summary:before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border: solid currentColor;
+  border-width: 0 1px 1px 0;
+  transform: rotate(-45deg);
+  margin: 0 4px;
+}
+.studio-fields[open] summary:before {
+  transform: rotate(45deg) translateY(-2px);
+}
+.studio-fields summary small {
+  margin-left: auto;
+  font-weight: 400;
+}
+.studio-field-row {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 37%);
+  min-height: 46px;
+  padding: 5px 13px 4px;
+  gap: 0 10px;
+  border-bottom: 1px solid var(--divider);
+}
+.studio-field-row:hover {
+  background: #fbfbf8;
+}
+.studio-field-row > .field {
+  font-size: 0;
+  line-height: 0;
+  gap: 0;
+}
+.studio-field-row > .field :is(input, select) {
+  line-height: 1.5;
+}
+.studio-field-row .studio-check {
+  flex-wrap: nowrap;
+  cursor: pointer;
+}
+.studio-field-label small {
+  display: none;
+}
+.studio-field-label strong {
+  margin-left: 9px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--muted);
+  padding: 1px 5px;
+  white-space: nowrap;
+}
+.studio-field-row > small,
+.studio-field-row > .studio-bool {
+  justify-self: end;
+}
+.studio-field-row > small {
+  font-size: 13px;
+}
+.studio-field-row > .error-text {
+  grid-column: 1/-1;
+}
+.studio-compare-scroll {
+  overflow: auto;
+}
+.studio-compare-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-block: 8px;
+}
+.studio-compare-matrix td,
+.studio-compare-matrix th {
+  min-width: 120px;
+}
+.studio-compare-matrix th:first-child {
+  position: sticky;
+  left: 0;
+  background: var(--control);
+}
+.studio-compare-section {
+  background: var(--subtle);
+}
+.studio-compare-choices {
+  display: grid;
+  gap: 8px;
+}
+
+.studio-compare-controls > label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.studio-comparison > .studio-compare-controls > input {
+  flex: 1;
+}
+.studio-comparison .more-menu > div {
+  left: auto;
+  right: 0;
+  top: 100%;
+  margin: 0;
+}
+.studio-comparison .hint {
+  margin-block: 14px;
+}

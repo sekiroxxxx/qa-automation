@@ -15,14 +15,12 @@
     "dev:web": "vite",
     "dev:web:live": "node scripts/build.mjs --host-only && node scripts/dev-web-live.mjs",
     "package:trial": "node scripts/package-trial.mjs",
-    "test": "node --test dist-electron/main/plugin-host/*.test.js dist-electron/domain/*/*.test.js",
+    "test": "node --test dist-electron/main/plugin-host/*.test.js dist-electron/domain/*/*.test.js tests/creator-draft-lifecycle.mjs tests/creator-feedback.mjs tests/creator-plan-ui.mjs tests/renderer-browser-backup.mjs tests/renderer-task-runtime.mjs",
+    "test:desktop": "npm run build && npm run test:smoke && npm run test:queue && npm run test:studio",
     "test:smoke": "node tests/smoke.mjs",
     "test:packaged": "node tests/packaged-smoke.mjs",
-    "test:regressions": "node tests/regressions.mjs",
-    "test:prepared": "node tests/prepared-cases.mjs",
     "test:queue": "node tests/target-queue.mjs",
-    "test:groups": "node tests/execution-groups.mjs",
-    "test:studio": "node tests/build-studio.mjs"
+    "test:studio": "node tests/creator-version-studio.mjs && node tests/creator-automatic-build.mjs"
   },
   "dependencies": {
     "@qa/automation-contracts": "file:../contracts/automation",

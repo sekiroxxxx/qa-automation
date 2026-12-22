@@ -1,4 +1,6 @@
 import { executeGroups } from './group-execution.mjs';
+import { collectEvidence } from './diagnostics.mjs';
+import { connectionEvidence, executionEvidence } from '../executor/recovery.mjs';
 import { registerAutomaticDiscovery, resolveAutomaticTarget } from './automatic-build.mjs';
 
 function placeResult(row, status) {
@@ -18,15 +20,28 @@ function markPending(rows, reason) {
 export async function executeVersions(state, plan, sessions, artifacts, checkpoint, automatic) {
     const { task, abort } = state;
     const finishedVersions = new Map();
-    let unsafe = automatic && sessions.uncertain;
+    let unsafe, unresolved;
     for (const item of plan.targets) {
-        if (abort.signal.aborted || unsafe) break;
+        if (abort.signal.aborted) break;
+        if (unsafe) {
+            const decision = sessions.afterFailure?.(item.target) ?? 'stop';
+            if (decision === 'stop') break;
+            if (decision === 'skip') {
+                const skipped = task.actualTarget.versionItems.find(row => row.versionItemId === item.targetItemId);
+                Object.assign(skipped, { state: 'skipped', outcome: 'skipped', reason: unsafe, ...(automatic && { status: 'skipped' }) });
+                markPending([...task.groups, ...task.items].filter(row => row.targetItemId === item.targetItemId), unsafe);
+                if (automatic) task.discoveries.find(row => row.targetItemId === item.targetItemId).reason = unsafe;
+                continue;
+            }
+            unresolved ??= unsafe;
+            unsafe = undefined;
+        }
         const { targetItemId } = item;
         const row = task.actualTarget.versionItems.find(row => row.versionItemId === targetItemId);
         let groups = task.groups.filter(group => group.targetItemId === targetItemId);
         let items = task.items.filter(member => member.targetItemId === targetItemId);
         const before = task.counts.completed;
-        let session;
+        let session, audit, detachOnly;
         row.state = 'opening';
         if (automatic) row.status = 'running';
         task.phase = { id: 'connecting', label: '接入 Creator ' + item.target.version };
@@ -35,13 +50,17 @@ export async function executeVersions(state, plan, sessions, artifacts, checkpoi
             let target = item.target, execution = item;
             if (automatic && item.project.source === 'template') {
                 task.phase = { id: 'creating-project', label: '创建 Creator ' + target.version + ' 工程' };
-                await sessions.closeCurrent({ keepRetained: true });
-                if (!abort.signal.aborted) target = await resolveAutomaticTarget(item, row, automatic.projectCreation, checkpoint, abort.signal);
+                if (sessions.session && sessions.protected?.(sessions.session)) await sessions.detachCurrent();
+                else await sessions.closeCurrent({ keepRetained: true });
+                if (!abort.signal.aborted) {
+                    if (task.targetUses) sessions.beginTaskTarget({ requestId: task.requestId, taskId: task.id, targetItemId });
+                    target = await resolveAutomaticTarget(item, row, automatic.projectCreation, checkpoint, abort.signal);
+                }
             }
             if (automatic && abort.signal.aborted)
                 throw Object.assign(new Error('已停止后续派发'), { outcome: 'stopped' });
             task.phase = { id: 'connecting', label: '接入 Creator ' + target.version };
-            session = await sessions.acquire(target, task.id, { targetItemId, retainWindow: !automatic });
+            session = await sessions.acquire(target, task.id, { targetItemId, retainWindow: !automatic, signal: abort.signal });
             const status = session.status();
             if (status.state !== 'connected' || status.actualVersion !== target.version || status.projectPath !== target.projectPath) {
                 if (automatic) {
@@ -60,23 +79,31 @@ export async function executeVersions(state, plan, sessions, artifacts, checkpoi
             checkpoint();
             if (automatic) {
                 const prepared = await automatic.prepareVersion(session, { targetItemId, expectedTarget: target, signal: abort.signal });
-                if (prepared.holdReason) sessions.uncertain = prepared.holdReason;
+                collectEvidence(state, prepared, { targetItemId });
+                if (prepared.consoleEvidence) row.consoleEvidence = prepared.consoleEvidence;
+                detachOnly = prepared.detachOnly;
+                if (prepared.holdReason) audit = prepared.audit;
                 if (prepared.preserveWindow) row.preserveWindow = true;
                 const registered = await registerAutomaticDiscovery(state, item, prepared, checkpoint);
                 ({ groupResults: groups, itemResults: items } = registered);
+                if (detachOnly && !prepared.holdReason) throw Object.assign(new Error(prepared.discovery.reason || '本版读取未完成'), {
+                    outcome: 'blocked', preserve: true, stage: 'builder-startup',
+                });
                 if (prepared.holdReason) throw Object.assign(new Error(prepared.holdReason), { outcome: 'unknown' });
                 execution = { ...item, target, groups: registered.groups };
             }
             const scopedTask = { ...task, items, groups, counts: { total: items.length, completed: 0 },
                 actualTarget: row, outcome: 'pending' };
-            function updateRow() {
+            function updateRow(required = false) {
                 Object.assign(row, scopedTask.actualTarget);
                 if (confirmedPath) row.projectPath = confirmedPath;
                 task.counts.completed = before + scopedTask.counts.completed;
                 if (!abort.signal.aborted && scopedTask.lifecycle === 'running') task.phase = scopedTask.phase;
-                checkpoint();
+                return checkpoint(required);
             }
-            unsafe = await executeGroups({ ...state, task: scopedTask }, execution, session, artifacts, updateRow);
+            unsafe = await executeGroups({ ...state, task: scopedTask, onReadFailure() { detachOnly = true; }, onExecutionHold(report) {
+                audit = executionEvidence(report);
+            } }, execution, session, artifacts, updateRow);
             updateRow();
             row.outcome = scopedTask.outcome;
             if (automatic && row.outcome === 'passed') {
@@ -89,14 +116,19 @@ export async function executeVersions(state, plan, sessions, artifacts, checkpoi
             }
             row.state = unsafe ? 'unknown' : 'finished';
             if (unsafe) row.reason = unsafe;
+            else if (detachOnly) row.reason = groups.find(group => group.status === 'blocked')?.reason;
         } catch (error) {
             session ||= error.session;
+            detachOnly = error.preserve === true;
+            if (session && error.startupAudit) audit = error.startupAudit;
+            else if (error.beforeObservation && session) audit = connectionEvidence(session);
+            if (error.activeQueue) sessions.hold(error.message, { stage: 'idle' }, error.owned);
             const sessionStatus = session?.status();
             const knownClosed = error.outcome === 'blocked' && sessionStatus?.state === 'closed'
                 && sessionStatus.processState === 'closed';
-            const beforeDispatch = error.stage === 'builder-startup' && ['blocked', 'stopped'].includes(error.outcome);
-            unsafe = sessions.uncertain || (error.outcome === 'unknown' || (session && !knownClosed && !beforeDispatch)
-                ? error.message : undefined);
+            const beforeDispatch = detachOnly || error.stage === 'builder-startup' && ['blocked', 'stopped'].includes(error.outcome);
+            const unknown = (!detachOnly && error.outcome === 'unknown') || (session && !knownClosed && !beforeDispatch);
+            unsafe = sessions.pendingFor?.([item.target])?.reason || (unknown ? error.message : undefined);
             row.state = unsafe ? 'unknown' : error.outcome === 'stopped' ? 'stopped' : 'blocked';
             row.outcome = row.state;
             row.reason = error.message;
@@ -111,24 +143,35 @@ export async function executeVersions(state, plan, sessions, artifacts, checkpoi
         }
         if (session) {
             const preserving = Boolean(unsafe);
-            if (automatic && !preserving && !row.preserveWindow && !abort.signal.aborted) {
+            if (automatic && !detachOnly && !preserving && !row.preserveWindow && !abort.signal.aborted) {
                 row.cleanupState = 'closing';
                 task.phase = { id: 'closing-creator', label: '回收 Creator ' + item.target.version + ' 窗口' };
                 checkpoint();
             }
             try {
-                const status = unsafe || !automatic ? await sessions.release(unsafe)
-                    : row.preserveWindow ? await sessions.handoff() : await sessions.closeCurrent();
+                const settlement = !unsafe && !detachOnly && task.targetUses && sessions.settleTaskTarget
+                    ? await sessions.settleTaskTarget({ requestId: task.requestId, taskId: task.id, targetItemId })
+                    : undefined;
+                if (settlement) {
+                    row.retention = settlement;
+                    if (settlement.sessionRef) row.sessionRef = settlement.sessionRef;
+                }
+                const status = detachOnly && !unsafe ? await sessions.detachCurrent()
+                    : settlement?.retained ? session.status()
+                    : unsafe || !automatic ? await sessions.release(unsafe, audit)
+                        : row.preserveWindow ? await sessions.handoff() : await sessions.closeCurrent();
                 if (!automatic) placeResult(row, status);
                 else if (status) {
                     row.sessionState = status.state;
                     row.processState = status.processState;
                     row.pid ??= status.pid;
                 }
-                row.cleanupState = status?.state || 'not-needed';
-                if (!automatic && !unsafe && row.verified && !row.preserveWindow) finishedVersions.set(targetItemId, session);
+                row.cleanupState = settlement?.retained ? 'retained' : status?.state || 'not-needed';
+                if (!automatic && !unsafe && !detachOnly && row.verified && !row.preserveWindow && !settlement?.retained)
+                    finishedVersions.set(targetItemId, session);
             } catch (error) {
                 unsafe = error.message;
+                if (error.activeQueue) sessions.hold(unsafe, { stage: 'idle' }, error.owned);
                 Object.assign(row, { state: 'unknown', outcome: 'unknown', cleanupState: 'unconfirmed', reason: error.message });
                 task.errors.push(targetItemId + '：' + error.message);
                 if (automatic && !preserving) {
@@ -145,8 +188,12 @@ export async function executeVersions(state, plan, sessions, artifacts, checkpoi
             row.status = row.outcome;
             const discovery = task.discoveries.find(row => row.targetItemId === targetItemId);
             if (discovery.status === 'pending') discovery.reason = row.reason || '未进入 Builder 平台发现';
-            if (unsafe) sessions.uncertain = unsafe;
+            // The interrupted round remains unknown even if the read-only
+            // recheck in release has already made a future round safe.
+            if (unsafe && !sessions.pendingFor?.([item.target]) && !session) sessions.uncertain = unsafe;
         }
+        if (task.targetUses && !unsafe && !sessions.pendingFor?.([item.target]))
+            sessions.finishTaskTarget({ requestId: task.requestId, taskId: task.id, targetItemId });
         checkpoint();
     }
     if (!automatic && !unsafe && finishedVersions.size) {
@@ -159,7 +206,8 @@ export async function executeVersions(state, plan, sessions, artifacts, checkpoi
             });
         } catch (error) {
             unsafe = error.message;
-            sessions.uncertain = unsafe;
+            if (error.activeQueue) sessions.hold(unsafe, { stage: 'idle' }, error.owned);
+            else sessions.uncertain = unsafe;
             const row = task.actualTarget.versionItems.find(row => row.versionItemId === error.targetItemId);
             if (row) Object.assign(row, { state: 'unknown', outcome: 'unknown', cleanupState: 'unconfirmed', reason: unsafe });
             task.errors.push(unsafe);
@@ -182,6 +230,7 @@ export async function executeVersions(state, plan, sessions, artifacts, checkpoi
         sessions.uncertain = unsafe;
         task.errors.push(error.message);
     }
+    unsafe ||= unresolved;
     const states = automatic ? task.actualTarget.versionItems.map(row => row.outcome) : task.groups.map(group => group.status);
     task.outcome = unsafe || states.includes('unknown') ? 'unknown' : abort.signal.aborted ? 'stopped'
         : states.includes('failed') ? 'failed' : states.every(state => state === 'passed') ? 'passed' : 'blocked';

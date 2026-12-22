@@ -23,7 +23,9 @@ function orderBuildRecords(records, prepared, host) {
     if (!records.length) return records;
     if (records.length === 1) {
         // A linked task may become visible ahead of the selected platform.
-        return prepared.platformId !== 'openpaas' && host.isLinkedCandidate(records[0]) ? [] : records;
+        if (prepared.platformId !== 'openpaas' && host.isLinkedCandidate(records[0])) return [];
+        if (!host.isPrimary(records[0], prepared)) throw new Error('BUILD_TASK_SCOPE_MISMATCH');
+        return records;
     }
     const primaries = records.filter(record => host.isPrimary(record, prepared));
     const primary = primaries[0];

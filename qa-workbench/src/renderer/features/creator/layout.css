@@ -1,0 +1,315 @@
+.application,
+.main,
+.automation-workspace,
+.automation-workbody {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+.application {
+  height: 100dvh;
+  --directory-width: clamp(265px, 22vw, 318px);
+  --studio-pad: clamp(20px, 2.7vw, 42px);
+  --heading-height: 60px;
+  --bottom-height: 64px;
+  --dir-pad: 16px;
+}
+.main {
+  overflow: auto;
+}
+.automation-workbody > .notice,
+.automation-workbody > .error-text {
+  max-height: 18vh;
+  overflow: auto;
+  flex: none;
+  margin: 0;
+}
+.creator-studio[data-v4],
+.creator-task[data-v4] {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: var(--heading-height) minmax(0, 1fr) auto;
+  grid-template-areas: "stages" "editor" "actions";
+}
+:is(.creator-task, .creator-studio)[data-v4]:has(.creator-directory) {
+  grid-template-columns: var(--directory-width) minmax(0, 1fr);
+  grid-template-areas: "stages stages" "directory editor" "directory actions";
+}
+.studio-layout {
+  display: contents;
+}
+.studio-editor,
+.studio-inspector {
+  grid-area: editor;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  padding: 16px var(--studio-pad);
+  overflow-wrap: anywhere;
+}
+.studio-inspector-scroll,
+.history-page > *,
+.stable-library,
+.creator-plan,
+.v4-report {
+  max-width: 1100px;
+  margin: 14px auto;
+}
+.studio-inspector-scroll {
+  max-width: 760px;
+}
+.creator-session-panel {
+  display: grid;
+  gap: 12px;
+  margin-block: 20px;
+}
+.v4-head {
+  grid-area: stages;
+  display: flex;
+  align-items: stretch;
+  gap: var(--studio-pad);
+  padding-right: 18px;
+  background: white;
+  border-bottom: 1px solid var(--line);
+}
+.workspace-brand,
+.v4-head nav {
+  display: flex;
+  gap: 10px;
+}
+.workspace-brand {
+  width: var(--directory-width);
+  padding-left: 18px;
+  align-items: center;
+  flex: none;
+  font-size: 17px;
+  letter-spacing: -0.5px;
+}
+.workspace-brand svg {
+  width: 33px;
+  height: 33px;
+}
+.v4-head nav {
+  gap: clamp(12px, 2vw, 32px);
+  margin-right: auto;
+}
+.v4-head nav button,
+.v4-versions button,
+.v4-category,
+.branch-open,
+.case-tree-leaf button,
+.v4-project > button,
+.creator-tabs button {
+  border: 0;
+  background: transparent;
+  padding: 0 3px;
+  gap: 7px;
+}
+.v4-head nav button,
+.creator-tabs button {
+  color: var(--muted);
+  border-radius: 0;
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.v4-head nav button[aria-current],
+.creator-tabs button[aria-pressed="true"] {
+  color: var(--ink);
+  box-shadow: inset 0 -3px 0 #e3c900;
+}
+.v4-head > button,
+.v4-head > strong {
+  align-self: center;
+}
+.v4-head > strong {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.studio-foot,
+.creator-run-actions {
+  grid-area: actions;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  min-height: var(--bottom-height);
+  padding: 10px var(--studio-pad);
+  border-top: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+.studio-action-scope {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: auto;
+  flex-wrap: wrap;
+}
+.studio-action-scope span {
+  color: var(--ink);
+  font-size: 13px;
+  padding-left: 16px;
+  border-left: 1px solid var(--line);
+  margin-left: 8px;
+}
+.studio-foot .primary {
+  min-width: 120px;
+}
+.v4-empty {
+  max-width: 560px;
+  margin: clamp(40px, 15vh, 160px) auto;
+  display: grid;
+  gap: 12px;
+  text-align: center;
+  justify-items: center;
+}
+
+.v4-empty p {
+  color: var(--muted);
+}
+.v4-empty .toolbar {
+  justify-content: center;
+}
+.studio-form,
+.dashboard-installations,
+.dashboard-installation {
+  display: grid;
+  gap: 10px;
+}
+.dashboard-installation {
+  grid-template-columns: auto 1fr;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  align-items: center;
+}
+.dashboard-installation small {
+  grid-column: 2;
+}
+.history-table {
+  overflow: auto;
+}
+.history-table .run-row,
+.history-labels {
+  display: grid;
+  grid-template-columns: minmax(130px, 2fr) minmax(150px, 1fr) 1fr 1fr 60px;
+  width: 100%;
+  gap: 10px;
+  min-width: 650px;
+  text-align: left;
+  border: 0;
+  border-radius: 0;
+  border-bottom: 1px solid var(--divider);
+  padding: 13px;
+}
+.history-labels {
+  background: var(--subtle);
+  font-weight: 600;
+}
+[data-outcome="passed"] {
+  color: var(--pass);
+}
+[data-outcome="failed"] {
+  color: var(--failure);
+}
+.v4-report code {
+  display: block;
+}
+
+.creator-setup {
+  max-width: 680px;
+  margin: clamp(24px, 9vh, 85px) auto;
+}
+.setup-welcome {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  margin-bottom: 24px;
+}
+.setup-welcome svg {
+  width: 42px;
+  height: 42px;
+  padding: 9px;
+  background: var(--accent);
+  border-radius: 6px;
+}
+.setup-welcome p {
+  margin: 2px 0;
+  color: var(--muted);
+}
+.setup-panel {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 24px;
+  display: grid;
+  gap: 18px;
+  box-shadow: 0 2px 6px #24262006;
+}
+.setup-panel .studio-form {
+  gap: 16px;
+}
+.studio-form .segmented,
+.setup-panel > button {
+  justify-self: start;
+}
+.setup-panel .field {
+  font-weight: 550;
+  gap: 7px;
+}
+.setup-panel input {
+  font-weight: 400;
+}
+.dashboard-inline-picker {
+  display: grid;
+  gap: 10px;
+}
+.dashboard-inline-picker > .primary {
+  justify-self: end;
+}
+.dashboard-installation span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.dashboard-installation code {
+  display: block;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.dashboard-installation:has(input:checked) {
+  background: var(--selection);
+}
+
+.executor-info {
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+  padding: 6px;
+}
+.executor-info code {
+  display: block;
+  font-size: 12px;
+  max-width: 275px;
+  overflow-wrap: anywhere;
+}
+.creator-session-panel .studio-scene-app {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.creator-session-panel ol {
+  padding-left: 25px;
+}
+.creator-session-panel li {
+  padding: 10px 0;
+}
+.studio-inspector-scroll > p {
+  color: var(--muted);
+}

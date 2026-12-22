@@ -1,4 +1,17 @@
 const paths = {
+  download: "M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4",
+  sliders:
+    "M3 6h4m4 0h10M3 12h10m4 0h4M3 18h5m4 0h9M7 4h4v4H7zM13 10h4v4h-4zM8 16h4v4H8z",
+  refresh: "M3 11a9 9 0 1 1 3 8M3 5v6h6",
+  list: "M9 6h12M9 12h12M9 18h12M3 6h1m-1 6h1m-1 6h1",
+  pencil: "M4 20l4-1L21 6l-3-3L5 16z M15 6l3 3",
+  down: "m6 9 6 6 6-6",
+  next: "m9 6 6 6-6 6",
+  back: "M20 12H4 M10 6l-6 6 6 6",
+  arrow: "M4 12h16 M14 6l6 6-6 6",
+  save: "M4 4h13l3 3v13H4z M8 4v6h8V4 M8 20v-6h8v6",
+  play: "M7 4l12 8-12 8Z",
+  cloud: "M20 12a4 4 0 0 0-3-6 6 6 0 0 0-11 3 5 5 0 0 0 0 10h2 M12 17l3 3 6-7",
   search: "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0z M15 15l6 6",
   plus: "M12 5v14 M5 12h14",
   copy: "M8 7h12v14H8z M5 17H3V3h12v2",

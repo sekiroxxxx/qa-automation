@@ -1,5 +1,7 @@
 'use strict';
 
+const { isSharedProvider } = require('../../core/configuration/openpaas-form');
+
 const segment = /^[a-z\d_][a-z\d_-]*$/i;
 const safePath = path => typeof path === 'string'
     && path.split('.').every(key => segment.test(key) && !['__proto__', 'constructor', 'prototype'].includes(key));
@@ -17,6 +19,11 @@ function projectField(properties, path, field, id, modelBinding = false) {
     if (field.hidden !== undefined) property.hidden = field.hidden;
     if (field.readonly || field.unsupported) property.builderReadonly = true;
     if (field.required) property.builderRequired = true;
+    if (field.kind === 'text') {
+        if (Number.isSafeInteger(field.minLength) && field.minLength >= 0) property.minLength = field.minLength;
+        if (Number.isSafeInteger(field.maxLength) && field.maxLength >= 0) property.maxLength = field.maxLength;
+        if (typeof field.pattern === 'string' && field.pattern) property.pattern = field.pattern;
+    }
     if (field.label) property.title = field.label;
     if (field.kind === 'object' && field.properties) {
         property.type = 'object';
@@ -57,8 +64,63 @@ function projectField(properties, path, field, id, modelBinding = false) {
     }
 }
 
-function projectBuilderForm(schema, fields) {
+// A template's plugin owns the view. Its target owns the saved options.
+// Only project declared, visible controls of the current built-in view.
+function projectSharedPlugin(plugin, fields, platform, context, plugins) {
+    const provider = plugin.pluginId;
+    const prefix = 'packages.' + platform;
+    const valid = !context?.failed && safePath(platform) && !platform.includes('.') && plugin.builtin === true
+        && plugin.optionsKey === prefix && context?.id === platform && context.owner === provider
+        && context.template === provider && context.resourcePlatform === provider
+        && plugins.every(item => item === plugin || item.pluginId !== provider && item.optionsKey !== prefix);
+    // Retain the requested target even on failure, for field identity and
+    // diagnostics. Only a validated binding may produce selectable fields.
+    if (safePath(platform) && !platform.includes('.')) plugin.builderTarget = platform;
+    if (!valid) plugin.builderBindingError = context?.failed ? 'FIELD_OWNER_QUERY_FAILED' : 'FIELD_BINDING_UNVERIFIED';
+    for (const [key, property] of Object.entries(plugin.properties || {})) {
+        if (!['appid', 'versionName', 'deviceOrientation', 'networkTimeout'].includes(key)) {
+            property.builderBindingError = 'FIELD_PROTECTED';
+            continue;
+        }
+        const matches = fields.filter(field => field.binding?.pluginId === provider && field.binding.key === key);
+        const [field] = matches;
+        // The live model owns presentation and required metadata even when
+        // the save path cannot be verified. It must not grant write access.
+        if (matches.length === 1 && field.binding.builtin === true && field.required)
+            property.builderRequired = true;
+        if (!valid || matches.length !== 1 || field.binding.builtin !== true
+            || field.binding.optionsKey !== undefined && field.binding.optionsKey !== prefix
+            || field.id !== 'package:' + provider + ':' + key
+            || fields.some(item => item !== field && item.id === field.id)) {
+            property.builderBindingError = matches.length > 1 ? 'FIELD_BINDING_AMBIGUOUS' : 'FIELD_BINDING_UNVERIFIED';
+            continue;
+        }
+        if (field.hidden || field.unsupported) {
+            property.builderBindingError = field.hidden ? 'FIELD_HIDDEN' : 'FIELD_NOT_EDITABLE';
+            continue;
+        }
+        if (key === 'appid') {
+            if (field.kind !== 'select' || property.type !== 'string') {
+                property.builderBindingError = 'FIELD_GAME_CONTROL_UNVERIFIED';
+                continue;
+            }
+            property.builderGame = true;
+        } else if (key === 'networkTimeout' ? field.kind !== 'object'
+            : property.type !== 'string' || !['text', 'select'].includes(field.kind)) {
+            property.builderBindingError = 'FIELD_CONTROL_UNSUPPORTED';
+            continue;
+        }
+        projectField(plugin.properties, [key], field, field.id);
+    }
+}
+
+function projectBuilderForm(schema, fields, platform, context) {
     const plugins = schema.platformOptions?.plugins || [];
+    for (const plugin of plugins) {
+        delete plugin.builderTarget;
+        if (platform && platform !== plugin.pluginId && isSharedProvider(plugin.pluginId))
+            projectSharedPlugin(plugin, fields, platform, context, plugins);
+    }
     // A custom renderer can hide or replace controls independently of field.hidden.
     const customViews = new Set(fields.flatMap(field => field.view?.pluginId ? [field.view.pluginId] : []));
     for (const field of fields) {

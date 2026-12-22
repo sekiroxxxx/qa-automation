@@ -1,0 +1,357 @@
+.studio-config-card:has(.studio-field-row) .empty-fields {
+  display: none;
+}
+.stable-picker {
+  margin-block: 14px;
+  flex-wrap: wrap;
+}
+.stable-picker select,
+.stable-item select {
+  max-width: 260px;
+}
+.stable-library {
+  margin-bottom: 26px;
+}
+.stable-save {
+  display: grid;
+  gap: 12px;
+}
+.stable-save .field {
+  margin-bottom: 0;
+}
+.stable-picklist {
+  max-height: 42vh;
+  overflow: auto;
+  border-block: 1px solid var(--line);
+}
+.stable-picklist h4 {
+  margin: 10px 0;
+}
+.stable-picklist label {
+  padding: 7px 6px;
+}
+.stable-picklist label:hover {
+  background: var(--control);
+}
+.creator-studio[data-creator-view] .studio-comparison .studio-compare-scroll {
+  border: none;
+  max-height: calc(100dvh - 303px);
+}
+.creator-studio[data-creator-view] .studio-compare-matrix :is(td, th) {
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  min-width: 114px;
+}
+.creator-studio[data-creator-view]
+  .studio-compare-matrix
+  :is(td, th):not(:first-child) {
+  text-align: center;
+}
+.creator-studio[data-creator-view]
+  .studio-compare-matrix
+  td[data-difference="true"] {
+  background: var(--selection);
+}
+.creator-studio[data-creator-view] .matrix-edit {
+  width: 100%;
+  border: none;
+  background: transparent;
+  font-size: 13px;
+  padding: 5px;
+  white-space: normal;
+}
+.creator-studio[data-creator-view] .matrix-edit:hover {
+  text-decoration: underline;
+}
+.studio-compare-controls .more-menu > div {
+  min-width: 250px;
+  align-items: stretch;
+}
+.studio-compare-controls .more-menu > summary {
+  padding: 7px;
+  cursor: pointer;
+}
+.creator-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: auto;
+  font-size: 13.5px;
+  text-align: left;
+}
+.creator-table :is(th, td) {
+  padding: 12px 13px;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.creator-table th {
+  font-size: 12.5px;
+  color: var(--muted);
+  font-weight: 530;
+  background: var(--control);
+  white-space: nowrap;
+}
+.creator-table tbody tr:hover {
+  background: var(--control);
+}
+.creator-table td small {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 3px;
+}
+.creator-table td:last-child,
+.creator-table th:last-child {
+  text-align: right;
+}
+.creator-table td:last-child > .toolbar {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.creator-table .text-button {
+  padding: 5px;
+}
+.creator-table .toolbar button {
+  font-size: 13px;
+  padding: 5px 9px;
+}
+.creator-table .more-menu {
+  position: relative;
+}
+.creator-table .more-menu > summary {
+  cursor: pointer;
+  padding: 6px;
+  list-style: none;
+}
+.creator-table .more-menu > div {
+  min-width: 160px;
+}
+.library-filter {
+  display: flex;
+  gap: 12px;
+  margin: 20px 0;
+  align-items: center;
+}
+.library-filter label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  padding-inline: 9px;
+  border-radius: 5px;
+  flex: 1;
+}
+.library-filter input {
+  background: none;
+  border: none;
+  flex: 1;
+}
+.library-items select {
+  padding: 5px;
+  font-size: 13px;
+}
+.creator-table .stable-item {
+  display: table-row;
+}
+.creator-table .stable-item td:first-child {
+  width: 26%;
+}
+.creator-table .stable-item td:last-child {
+  width: 225px;
+}
+.creator-table .stable-item small {
+  display: inline-block;
+  margin-left: 8px;
+}
+/* Preview and report share a compact table. Diagnostics remain attached to the
+   exact version and group even when different targets reuse native task IDs. */
+.creator-plan .plan-heading,
+.creator-studio .plan-heading {
+  margin-bottom: 15px;
+}
+.plan-heading h2,
+.stable-library > .section-heading h2,
+.creator-resources + .studio-editor > .section-heading h2 {
+  font-size: 24px;
+  font-weight: 660;
+  color: var(--ink);
+  letter-spacing: -0.4px;
+}
+.plan-heading {
+  position: relative;
+}
+.plan-heading p {
+  color: var(--muted);
+}
+.plan-heading small {
+  position: absolute;
+  right: 0;
+  top: 38px;
+  background: var(--control);
+  padding: 3px 7px;
+}
+.creator-plan .plan-table {
+  table-layout: fixed;
+}
+.creator-plan .plan-table th:nth-child(1) {
+  width: 23%;
+}
+.creator-plan .plan-table th:nth-child(3) {
+  width: 27%;
+}
+.creator-plan .plan-table th:nth-child(4) {
+  width: 115px;
+}
+.plan-table .review-state {
+  color: var(--pass);
+}
+.plan-table .review-state:before {
+  content: "●";
+  font-size: 10px;
+  margin-right: 7px;
+}
+.creator-plan .plan-toggle > span:nth-child(2) {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.ordinal {
+  display: grid;
+  place-items: center;
+  min-width: 25px;
+  height: 25px;
+  border-radius: 5px;
+  background: var(--control);
+  border: 1px solid var(--line);
+}
+.v4-recheck {
+  background: #fff8e6;
+  color: #864500;
+  padding: 12px;
+  border-radius: 5px;
+}
+.v4-locate {
+  text-decoration: underline;
+  margin-left: 12px;
+}
+.plan-number {
+  background: var(--control);
+  font-size: 12px;
+  color: var(--muted);
+  padding: 3px 8px;
+  border-radius: 3px;
+}
+.plan-list-heading {
+  margin: 18px 0 3px;
+}
+.plan-list-heading h3 {
+  margin: 0;
+  font-size: 14px;
+}
+.creator-studio .automatic-plan-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  gap: 0;
+}
+.creator-studio .plan-version {
+  border-bottom: 1px solid var(--line);
+  padding: 10px 0;
+}
+.creator-studio .plan-version > h4,
+.creator-studio .plan-version > h3 {
+  margin: 0;
+}
+.creator-studio .plan-toggle {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 9px;
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font-weight: 450;
+}
+.creator-studio .plan-toggle:hover {
+  background: var(--control);
+}
+.plan-toggle > span:nth-child(2) {
+  flex: 1;
+  min-width: 0;
+}
+.plan-toggle strong {
+  font-size: 15px;
+  font-weight: 650;
+}
+.plan-toggle small {
+  display: block;
+  margin-top: 3px;
+  overflow-wrap: anywhere;
+}
+.plan-table th:first-child,
+.plan-table td:first-child {
+  width: 20%;
+  min-width: 99px;
+}
+.plan-table th:last-child,
+.plan-table td:last-child {
+  width: 95px;
+  white-space: nowrap;
+}
+.creator-table.plan-table td {
+  font-size: 13px;
+  padding-block: 9px;
+}
+.plan-table td:nth-child(2) {
+  color: var(--muted);
+  max-width: 560px;
+}
+.plan-version .plan-source {
+  display: block;
+  margin: 2px 0 8px 37px;
+}
+.plan-checks {
+  margin: 3px 0 0;
+  font-size: 12px;
+}
+.plan-checks summary {
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0;
+}
+.plan-checks:not([open]) summary {
+  width: fit-content;
+}
+.creator-studio .creator-plan tr[data-updated="true"] td,
+.creator-studio .creator-plan tr:focus td {
+  background: var(--selection);
+}
+.creator-studio .creator-plan tr[data-updated="true"] td:first-child {
+  box-shadow: inset 3px 0 var(--signal);
+}
+.creator-studio .creator-plan td small[role="status"] {
+  color: var(--ink);
+  font-weight: 600;
+}
+.creator-studio .plan-version h4 {
+  margin: 0;
+}
+.creator-studio .plan-version {
+  padding: 6px 0;
+}
+.creator-studio .plan-table td {
+  padding-block: 8px;
+}
+.creator-studio .plan-toggle {
+  padding-block: 9px;
+}
+.creator-studio .stable-picker > small {
+  margin-left: auto;
+}
+.creator-studio .stable-picker label:first-child select {
+  min-width: 174px;
+}

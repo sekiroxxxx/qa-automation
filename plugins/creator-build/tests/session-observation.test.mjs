@@ -1,0 +1,462 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import path from 'node:path';
+import { runInNewContext } from 'node:vm';
+import { errors } from 'playwright-core';
+import { openBuilder } from '../executor/adapters/creator3/session.mjs';
+import { executeCases, prepareVersionBuild } from '../executor/index.mjs';
+import { checkRecovery, executionEvidence } from '../executor/recovery.mjs';
+import { createPlugin } from '../plugin/index.mjs';
+import { CreatorSessions } from '../executor/session.mjs';
+import { summarizeTasks } from '../executor/core/execution/builder-observation.js';
+import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+
+// Simulate the interval between the first renderer scan and asset-db readiness.
+// The display query below executes the adapter's actual renderer function.
+function fixture() {
+    const events = [];
+    const state = { visible: false, connected: true, closed: false };
+    const locator = (visible, selector = '') => ({
+        filter() { return this; }, first() { return this; },
+        async count() { return selector.includes(state.history ? 'history-list-scroll' : 'home-scroll') ? 1 : 0; },
+        async waitFor() {
+            if (!visible) throw new errors.TimeoutError();
+            if (state.closeWhileLocating) {
+                state.closed = true;
+                throw new Error('renderer gone');
+            }
+        },
+    });
+    const editor = {
+        url: () => 'file:///fixture/main.html', isClosed: () => false,
+        mainFrame: () => ({ locator: () => locator(false) }),
+        async evaluate(fn) {
+            if (String(fn).includes('query-builder-web')) return { url: 'https://fixture.invalid/', version: 'fixture' };
+            if (String(fn).includes('query-ready')) {
+                events.push('ready');
+                if (state.closeWhileLocating) throw new Error('unexpected second scan');
+                if (state.assetReady) await state.assetReady;
+                state.visible = !state.openOnDemand;
+                return true;
+            }
+            if (String(fn).includes('query-tasks-info')) return { free: true, queue: {} };
+            events.push('open');
+            state.visible = true;
+            state.closeWhileLocating = state.openOnDemand === 'locator';
+        },
+    };
+    const root = {
+        locator: selector => locator(true, selector), isDetached: () => state.closed, childFrames: () => [],
+        async evaluate(fn, args) {
+            if (!state.connected || state.closed) { events.push('stale'); throw new Error('stale evaluate'); }
+            if (!args && String(fn).includes('getPackages')) {
+                if (state.openOnDemand === 'renderer') state.closed = true;
+                if (state.openOnDemand === 'disconnect') state.connected = false;
+                return { modulePath: '/fixture/builder-api/creator.js', creatorVersion: '3.8.8', builderUiVersion: 'fixture' };
+            }
+            if (typeof args === 'string') return { platforms: [{ id: 'web', title: 'Web', categoryId: 'native' },
+                { id: 'windows', title: 'Windows', categoryId: 'native' }] };
+            const req = () => path;
+            req.cache = {
+                [args.modulePath]: { exports: { acquireCreatorBuilderApi: async () => ({
+                    builder: { ...state.api, checkBuildOption: () => ({ valid: true }), preferences: { get: id =>
+                        state.readPreference ? state.readPreference(id) : state.saved, update() {
+                        events.push('write');
+                        if (state.lostReply) throw new Error('reply lost');
+                        if (state.mount) state.history = true;
+                    } } }, dispose() {},
+                }) } },
+                '/fixture/host/plugin.js': { exports: { pluginManager: state.manager } },
+                '/fixture/host/components/platform-home-options.js': { exports: state.home },
+            };
+            return structuredClone(await runInNewContext('(' + fn + ')(args)', { args, require: req, Editor: {} }));
+        },
+    };
+    const panel = { url: () => 'file:///fixture/sub.html', isClosed: () => state.closed,
+        mainFrame: () => root, setDefaultTimeout() {} };
+    const browser = { isConnected: () => state.connected,
+        contexts: () => [{ pages: () => state.visible ? [editor, panel] : [editor] }] };
+    return { state, events, session: { browser, page: editor, version: '3.8.8', project: '/fixture/GI',
+        status: () => ({ state: state.connected ? 'connected' : 'disconnected' }) } };
+}
+
+test('a single slow asset query can finish after 51s and reuse the restored Builder without a second open', async t => {
+    const { session, state, events } = fixture();
+    const ready = Promise.withResolvers();
+    state.assetReady = ready.promise;
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 });
+    const opening = openBuilder(session);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(events, ['ready']);
+    t.mock.timers.tick(51445);
+    ready.resolve();
+    await opening;
+    assert.deepEqual(events, ['ready']);
+});
+
+for (const end of ['stop', 'startup deadline']) {
+    test('a pending asset query ends on ' + end + ' and a late reply never opens Builder', async t => {
+        const { session, state, events } = fixture();
+        const controller = new AbortController();
+        const ready = Promise.withResolvers();
+        state.assetReady = ready.promise;
+        state.openOnDemand = true;
+        t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 });
+        const opening = openBuilder(session, { signal: controller.signal });
+        t.mock.timers.tick(5000); // Time already spent before the asset query.
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(events, ['ready']);
+        const done = assert.rejects(opening, end === 'stop'
+            ? { outcome: 'stopped' }
+            : { code: 'LAUNCH_TIMEOUT', message: 'CREATOR_PROJECT_NOT_READY' });
+        t.mock.timers.tick(end === 'stop' ? 15000 : 115000);
+        if (end === 'stop') controller.abort();
+        await done;
+        ready.resolve();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(events, ['ready']);
+    });
+}
+
+test('the Creator renderer can read the catalog without AbortSignal.timeout', async () => {
+    const { session } = fixture();
+    const builder = await openBuilder(session);
+    const evaluate = builder.view.root.evaluate;
+    builder.view.root.evaluate = (fn, args) => typeof args !== 'string' ? evaluate(fn, args)
+        : runInNewContext('(' + fn + ')(url)', { url: args, AbortController, AbortSignal: {}, setTimeout, clearTimeout,
+            fetch: async (url, { signal }) => {
+                assert.equal(signal.aborted, false);
+                return { ok: true, json: async () => ({ fixture: 'catalog' }) };
+            } });
+    assert.equal((await builder.readCatalog()).catalog.fixture, 'catalog');
+});
+
+test('a disappearing renderer during discovery is not proof that Builder was never open', async () => {
+    const { session, state, events } = fixture();
+    state.visible = state.closeWhileLocating = true;
+    await assert.rejects(openBuilder(session), { code: 'BUILDER_TARGET_CHANGED' });
+    assert.deepEqual(events, []);
+});
+
+test('a dispatched panel open cannot replay or recover from idle before the original process exits', async t => {
+    const project = await mkdtemp(path.join(tmpdir(), 'creator-opening-'));
+    t.after(() => rm(project, { recursive: true, force: true }));
+    for (const phase of ['locator', 'renderer', 'disconnect']) {
+        const { session, state, events } = fixture();
+        state.openOnDemand = phase;
+        session.project = project;
+        session.status = () => ({
+            state: state.exited ? 'closed' : state.connected ? 'connected' : 'disconnected',
+            processState: state.exited || 'running', actualVersion: session.version, projectPath: project, pid: state.pid ?? 42,
+        });
+        session.connect = () => { state.connected = true; };
+        session.disconnect = () => { state.connected = false; return session.status(); };
+        const sessions = new CreatorSessions({ direct: () => session });
+        const target = { version: session.version, projectPath: project, creatorPath: project, launchMode: 'direct' };
+        if (phase === 'locator') {
+            const plugin = createPlugin({ outputDirectory: project }, { sessions });
+            const result = await plugin.prepareCases({ chainId: 'build', target, targetItemId: 'A', requestId: 'first' });
+            assert.ok(result.dispatchHold);
+        } else if (phase === 'renderer') {
+            const prepared = await prepareVersionBuild(session, { expectedTarget: target, targetItemId: 'A' });
+            assert.equal(prepared.discovery.status, 'interrupted');
+            sessions.hold(prepared.holdReason, prepared.audit, session);
+        } else {
+            await assert.rejects(executeCases(session, { cases: [{ platform: { categoryId: 'native', platformId: 'web' },
+                steps: [], useCurrentConfiguration: true }] }), error => {
+                assert.equal(error.outcome, 'unknown');
+                sessions.hold(error.message, error.startupAudit, session);
+                return true;
+            });
+        }
+        assert.equal(sessions.pending?.audit?.stage, 'builder-opening', phase);
+        await assert.rejects(sessions.checkAdmission(), /现场待确认/);
+        state.exited = 'unknown';
+        await assert.rejects(sessions.checkAdmission(), /现场待确认/);
+        state.exited = 'closed';
+        state.pid = 43;
+        await assert.rejects(sessions.checkAdmission(), /现场待确认/);
+        state.pid = 42;
+        await sessions.checkAdmission();
+        assert.deepEqual(events, ['ready', 'open']);
+    }
+});
+
+for (const failure of ['closed', 'disconnected']) {
+    test('stop before reading a stale Builder after ' + failure, async () => {
+        const { session, events, state } = fixture();
+        state.visible = true;
+        const builder = await openBuilder(session);
+        if (failure === 'closed') state.closed = true;
+        else state.connected = false;
+        await assert.rejects(builder.readCatalog(['web']), {
+            code: failure === 'closed' ? 'BUILDER_PAGE_CLOSED' : 'CREATOR_CONNECTION_LOST',
+        });
+        assert.deepEqual(events, []);
+    });
+}
+
+test('a broken platform helper leaves Web available and unknown targets unconfirmed', async () => {
+    const { session, state } = fixture();
+    state.visible = true;
+    const { readCatalog } = await openBuilder(session);
+    state.home = {
+        isHiddenByOS(id) { if (id === 'bad-os') throw Error('OS lookup'); return false; },
+        categorizePlatform(id) { if (id === 'bad-category') throw Error('Category lookup'); return 'native'; },
+    };
+    state.manager = { getSupportPlatformInfoMap: () => ({ web: {}, 'bad-os': {}, 'bad-category': { label: 'Bad' } }) };
+    const result = await readCatalog(['web','bad-os','bad-category']);
+    assert.ok(result.catalog.platforms.some(row => row.id === 'web'));
+    assert.deepEqual(result.unresolved.map(row => row.reason), ['platform-host-check-failed','platform-display-failed']);
+});
+
+test('missing display data only affects registered targets without a proven entry or OS exclusion', async () => {
+    const { session, state } = fixture();
+    state.visible = true;
+    const { readCatalog } = await openBuilder(session);
+    state.home = { isHiddenByOS: id => id === 'hidden' || id === 'windows', categorizePlatform: () => 'native' };
+    const registered = ['web', 'hidden', 'missing', 'untranslated', 'native'];
+    const absent = await readCatalog(registered);
+    assert.deepEqual(absent.hiddenOnHost.sort(), ['hidden', 'windows']);
+    assert.deepEqual(absent.unresolved.map(row => row.id), ['missing', 'untranslated', 'native']);
+    state.manager = { getSupportPlatformInfoMap: () => ({
+        web: { label: '' }, untranslated: { label: 'i18n:platform' }, native: { label: 'Native' },
+    }) };
+    const result = await readCatalog(registered);
+    assert.deepEqual(result.catalog.platforms.map(p => p.id), ['web', 'windows', 'native']);
+    assert.deepEqual(result.catalog.platforms.filter(p => p.nativeEntry).map(p => p.id), ['native']);
+    assert.deepEqual(result.unresolved, [
+        { id: 'missing', title: 'missing', reason: 'platform-not-available' },
+        { id: 'untranslated', title: 'untranslated', reason: 'platform-not-in-catalog' },
+    ]);
+    state.manager.getSupportPlatformInfoMap = () => { throw new Error('map unavailable'); };
+    state.api = { queryPlatformConfig() { throw new Error('query unavailable'); } };
+    const partial = await readCatalog(registered);
+    assert.deepEqual(partial.catalog.platforms.map(p => p.id), ['web', 'windows']);
+    assert.deepEqual(partial.unresolved.map(row => row.id), ['missing', 'untranslated', 'native']);
+});
+
+test('a preference write is guarded by the original route; a later change or missing reply is never replayed', async t => {
+    const { session, state, events } = fixture();
+    session.project = await mkdtemp(path.join(tmpdir(), 'creator-guard-'));
+    t.after(() => rm(session.project, { recursive: true, force: true }));
+    state.visible = true;
+    const { builder } = await openBuilder(session);
+    const run = audit => builder.preferences.disableAutomaticSudLinkage({
+        initial: { route: 'home', category: undefined }, audit,
+    });
+    state.history = true;
+    const before = {};
+    await assert.rejects(run(before), { navigationChanged: true, stopObservation: true });
+    assert.equal(before.write, 'not-started');
+    assert.deepEqual(events, []);
+    state.history = false;
+    state.mount = true;
+    const after = {};
+    await assert.rejects(run(after), { navigationChanged: true, stopObservation: true });
+    assert.equal(after.unexpected.route, 'history');
+    assert.equal(after.after, undefined);
+    assert.deepEqual(events, ['write']);
+    state.history = false;
+    state.lostReply = true;
+    const missing = {};
+    await assert.rejects(run(missing), /reply lost/);
+    assert.equal(missing.write, 'pending');
+    assert.deepEqual(events, ['write', 'write']);
+});
+
+test('matching navigation alone cannot release an editor with manual input or a pending login', async t => {
+    const project = await mkdtemp(path.join(tmpdir(), 'creator-recovery-'));
+    t.after(() => rm(project, { recursive: true, force: true }));
+    const profile = path.join(project, 'profiles/v2/packages');
+    await mkdir(profile, { recursive: true });
+    await writeFile(path.join(profile, 'builder-ui.json'), '{"panelCategory":"native"}');
+    const sessions = new CreatorSessions();
+    const page = {
+        url: () => 'file:///fixture/main.html',
+        evaluate: async () => ({ free: true, queue: {} }),
+        mainFrame: () => ({ childFrames: () => [], locator: selector => ({
+            filter() { return this; }, first() { return this; }, async waitFor() {},
+            count: async () => selector.includes('home-scroll') ? 1 : 0,
+        }) }),
+    };
+    let state = 'disconnected';
+    let evidence = { automationOwned: true, safeToClose: false, reasons: ['input-observed'] };
+    const session = {
+        version: '3.8.8', project, page, browser: { contexts: () => [{ pages: () => [page] }] },
+        status: () => ({ state, processState: 'running', projectPath: project, actualVersion: '3.8.8' }),
+        connect() { state = 'connected'; }, disconnect() { state = 'disconnected'; return this.status(); },
+        async inspectWindow() { return evidence; },
+    };
+    const before = { api: summarizeTasks([], 0), native: summarizeTasks({}, 0) };
+    sessions.hold('next', { stage: 'observation', buildSubmitted: false,
+        identity: { projectPath: project, creatorVersion: session.version }, navigationChanged: true,
+        tasks: { before, after: before, unchanged: true }, initialNavigation: { route: 'home', category: 'native' } }, session);
+    await assert.rejects(sessions.checkAdmission(), /现场待确认/);
+    await sessions.checkAdmission('create', path.join(tmpdir(), 'hello_372'));
+    for (const reasons of [['frame-unreadable'], ['observation-missing'], ['frame-changed'], ['document-loading'],
+        ['input-observed', 'frame-unreadable'], ['modal-visible'], []]) {
+        evidence = { automationOwned: true, safeToClose: false, reasons };
+        await assert.rejects(sessions.checkAdmission('prepare', [{ projectPath: project }]), /现场待确认/);
+    }
+    evidence = { automationOwned: true, safeToClose: false, loginPending: true, reasons: ['input-observed'] };
+    await assert.rejects(sessions.checkAdmission('prepare', [{ projectPath: project }]), /现场待确认/);
+    evidence = undefined;
+    await assert.rejects(sessions.checkAdmission('prepare', [{ projectPath: project }]), /现场待确认/);
+    evidence = { automationOwned: true, safeToClose: true, humanEditing: false, loginPending: false };
+    await sessions.checkAdmission();
+    assert.equal(state, 'disconnected');
+});
+
+test('an interrupted catalog read can recover only with its unchanged baseline and no dispatch', async t => {
+    const project = await mkdtemp(path.join(tmpdir(), 'creator-catalog-'));
+    t.after(() => rm(project, { recursive: true, force: true }));
+    const { session } = fixture();
+    session.project = project;
+    session.inspectWindow = async () => ({ automationOwned: true, safeToClose: false, reasons: ['frame-unreadable'] });
+    const before = { api: summarizeTasks([], 0), native: summarizeTasks({}, 0) };
+    const report = { identity: { projectPath: project, creatorVersion: session.version }, catalogInterrupted: true,
+        buildSubmitted: false, pageClosed: true, tasks: { before, after: before, idle: true, unchanged: true },
+        restoration: { status: 'not-needed' } };
+    const check = (change, closed) => checkRecovery(session, executionEvidence({ ...report, ...change }), closed);
+    assert.equal(await check({}, false), 'unknown');
+    assert.equal(await check({ pageClosed: false }, false), 'unknown');
+    assert.equal(await check({}, true), 'safe');
+    assert.equal(await check({ pageClosed: false }, true), 'safe');
+    for (const change of [{ catalogInterrupted: false }, { buildSubmitted: null }, { buildSubmitted: true },
+        { configurationPending: true }, { tasks: {} }, { tasks: { before, unchanged: false } },
+        { tasks: { before, newNativeIds: ['unexpected'] } }, { tasks: { before, idle: false } },
+        { execution: { cases: [{ submission: { status: 'unknown' } }] } }])
+        assert.equal(await check(change, true), 'unknown');
+});
+
+test('an editor exiting during the final preview check revokes that permit exactly once', async () => {
+    const sessions = new CreatorSessions({ assertIdle() {} });
+    let state = 'disconnected';
+    sessions.session = { status: () => ({ state, processState: state === 'closed' ? 'closed' : 'running' }),
+        connect() { state = 'connected'; }, disconnect() { state = 'closed'; return this.status(); } };
+    const revision = sessions.revision;
+    await sessions.checkOwnedTargets([]);
+    assert.notEqual(sessions.revision, revision);
+    assert.equal(sessions.session, undefined);
+    const afterExit = sessions.revision;
+    await sessions.checkOwnedTargets([]);
+    assert.equal(sessions.revision, afterExit);
+});
+
+test('R9: verify only matching saved values on an already open 3.x Builder, never mount or update', async t => {
+    const { contentDigest } = await import('../executor/core/content-digest.js');
+    const { projectIdentity } = await import('../connectors/launcher/project.mjs');
+    const { session, state, events } = fixture();
+    session.project = await realpath(await mkdtemp(path.join(tmpdir(), 'creator-config-')));
+    t.after(() => rm(session.project, { recursive: true, force: true }));
+    session.directoryIdentity = await projectIdentity(session.project);
+    const audit = { stage: 'configuration', buildSubmitted: false, configurationPending: true, projectOnly: true,
+        identity: { projectPath: session.project, creatorVersion: session.version },
+        pendingWrite: { kind: 'restore', platformId: 'web', keys: ['name'], sha256: contentDigest({ name: 'old' }) } };
+    await assert.rejects(checkRecovery(session, audit, false), /原 Builder/);
+    state.visible = true;
+    state.saved = { name: 'other' };
+    assert.equal(await checkRecovery(session, audit, false), 'unknown');
+    state.saved.name = 'old';
+    assert.equal(await checkRecovery(session, audit, false), 'safe');
+    assert.equal(await checkRecovery(session, { ...audit, projectOnly: false }, false), 'unknown');
+    assert.deepEqual(events, []);
+});
+
+test('R14: AGC recheck requires the original registered platform even with identical file contents', async t => {
+    const { createHash } = await import('node:crypto');
+    const { projectIdentity } = await import('../connectors/launcher/project.mjs');
+    const { session, state } = fixture();
+    session.project = await realpath(await mkdtemp(path.join(tmpdir(), 'creator-platform-')));
+    t.after(() => rm(session.project, { recursive: true, force: true }));
+    session.directoryIdentity = await projectIdentity(session.project);
+    state.visible = true;
+    const file = path.join(session.project, 'settings', 'agconnect-services.json');
+    await mkdir(path.dirname(file));
+    await writeFile(file, '{}');
+    const original = 'registered-fixture';
+    const write = { kind: 'agc', platformId: original, sha256: createHash('sha256').update('{}').digest('hex') };
+    const audit = executionEvidence({ identity: { creatorVersion: session.version, projectPath: session.project },
+        buildSubmitted: false, configurationPending: true, pendingWrite: write, tasks: { idle: true, unchanged: true } });
+    for (const valid of [original, 'huawei-agc', undefined]) {
+        const queried = [];
+        state.readPreference = id => {
+            queried.push(id);
+            return id === valid ? { packages: { 'huawei-agc': { serviceConfigPath: file } } } : {};
+        };
+        assert.equal(await checkRecovery(session, audit, false), valid === original ? 'safe' : 'unknown');
+        assert.deepEqual(queried, [original]);
+    }
+    state.readPreference = () => assert.fail('must not guess the platform of an old record');
+    const legacy = { ...audit, pendingWrite: { ...write, platformId: undefined, pathVerified: true } };
+    assert.equal(await checkRecovery(session, legacy, false), 'unknown');
+    assert.equal(await checkRecovery(session, legacy, true), 'unknown');
+});
+
+for (const suffix of ['.js', '.ccc']) {
+    test('enabled Builder package resolves ' + suffix + ' modules, host APIs and internal templates together', async () => {
+        const { session, state } = fixture();
+        state.visible = true;
+        const panel = session.browser.contexts()[0].pages()[1].mainFrame();
+        const base = '/fixture/app.asar/extension/builder-ui';
+        const registered = ['openharmony', 'linux', 'xiaomi-quick-game', 'wechatprogram', 'gi-openpaas', 'gi-yalla', 'windows'];
+        let disposed = 0, configQueries = 0, dynamicQueries = 0;
+        const aliasQueries = [];
+        const builder = {
+            resolveRuntimePlatformId: id => { aliasQueries.push(id); return id === 'harmonyos-next' ? 'openharmony' : null; },
+            getPlatformContext: id => ({ id, owner: 'gi-openpaas', template: 'gi-openpaas', resourcePlatform: 'gi-openpaas' }),
+            getPlatformBuildSchema: id => ({ common: { properties: {} }, platformOptions: { plugins: [
+                { pluginId: 'gi-openpaas', builtin: true, optionsKey: 'packages.' + id, properties: { versionName: { type: 'string' } } },
+            ] } }),
+            queryPlatformConfig: () => { configQueries++; throw new Error('optional query unavailable'); },
+            getDynamicPlatformDefinitions: () => { dynamicQueries++; throw new Error('optional definitions unavailable'); },
+        };
+        const req = id => { assert.equal(id, 'path'); return path; };
+        req.resolve = name => name;
+        req.cache = {
+            [base + '/dist/builder-api/creator' + suffix]: { exports: {
+                acquireCreatorBuilderApi: async () => ({ builder, dispose() { disposed++; } }),
+            } },
+            [base + '/dist/host/plugin' + suffix]: { exports: { pluginManager: {
+                getSupportPlatformInfoMap: () => ({ openharmony: { label: 'Harmony' }, 'gi-yalla': { label: 'GI Yalla' } }),
+            } } },
+            [base + '/dist/host/index' + suffix]: { exports: { methods: { 'change-debug-mode'() {} } } },
+            [base + '/dist/adapters/builtin-view-schemas' + suffix]: { exports: { builtinViewSchemas: {} } },
+            [base + '/dist/host/components/platform-home-options' + suffix]: { exports: {
+                categorizePlatform: id => id === 'linux' ? 'native' : id.startsWith('gi-') ? 'gi' : 'game',
+                isHiddenByOS: id => id === 'windows',
+            } },
+        };
+        const Editor = { App: { version: session.version }, Package: { getPackages: ({ name }) => name === 'builder-ui'
+            ? [{ path: base, version: 'fixture' }]
+            : [{ name: 'gi-openpaas', path: '/fixture/gi-openpaas', info: { name: 'gi-openpaas',
+                creator: { builder: { internal: true, platforms: ['gi-openpaas'] } } } }] } };
+        const window = { pluginManager: {}, __builderVm: { _sharedUi: { controller: { getSnapshot: () => ({
+            platform: 'gi-yalla', fields: [{ id: 'package:gi-openpaas:versionName', kind: 'text',
+                binding: { pluginId: 'gi-openpaas', builtin: true, key: 'versionName' } }],
+        }) } } } };
+        panel.evaluate = async (fn, args) => typeof args === 'string'
+            ? { platforms: [{ id: 'harmonyos-next', categoryId: 'native', title: 'Harmony' }] }
+            // Creator 3.7.2 and 3.8.4 use Electron 13, without Object.hasOwn.
+            : structuredClone(await runInNewContext('Object.hasOwn = undefined; (' + fn + ')(args)', { args, require: req, Editor, window }));
+        const host = await openBuilder(session);
+        const result = await host.readCatalog(registered);
+        assert.deepEqual(result.catalog.platforms.map(row => row.id), ['openharmony', 'gi-yalla']);
+        assert.equal(result.catalog.platforms[1].categoryId, 'gi');
+        assert.deepEqual(result.hiddenOnHost, ['windows']);
+        assert.deepEqual(result.unresolved.map(row => row.reason), [
+            'platform-not-available', 'platform-not-available', 'platform-not-available', 'platform-internal-template',
+        ]);
+        assert.deepEqual(aliasQueries, ['harmonyos-next']);
+        assert.equal(configQueries, 0);
+        assert.equal(dynamicQueries, 1);
+        const observed = await host.builder.getPlatformFormObservation('gi-yalla');
+        assert.equal(observed.hasModel, true);
+        const [plugin] = observed.schema.platformOptions.plugins;
+        assert.equal(plugin.builderTarget, 'gi-yalla');
+        assert.equal(plugin.properties.versionName.builderControlId, 'field-package:gi-openpaas:versionName');
+        assert.equal(disposed, 4);
+    });
+}

@@ -1,3 +1,5 @@
+import { Segmented } from "../../components/Controls";
+import { fieldIssue } from "../../../domain/automation/buildPlan";
 import { useState } from "react";
 import type {
   CaseDefinition,
@@ -38,18 +40,16 @@ export function BuildValue({
         schema.enum.includes(false)))
   ) {
     return (
-      <div role="group" aria-label={label} className="studio-bool">
-        {[false, true].map((v) => (
-          <button
-            type="button"
-            key={String(v)}
-            aria-pressed={value === v}
-            onClick={() => change(v)}
-          >
-            {schema.enumLabels?.[String(v)] || (v ? "开" : "关")}
-          </button>
-        ))}
-      </div>
+      <Segmented
+        className="studio-bool"
+        label={label}
+        value={typeof value === "boolean" ? value : undefined}
+        onChange={change}
+        options={[
+          [true, schema.enumLabels?.true || "开"],
+          [false, schema.enumLabels?.false || "关"],
+        ]}
+      />
     );
   }
   return (
@@ -58,12 +58,16 @@ export function BuildValue({
 }
 export function BuildFieldTable({
   definition: d,
+  hideFollow = false,
+  selectedFirst = false,
   member: m,
   only,
   term,
   updateParam,
 }: {
   definition: CaseDefinition;
+  hideFollow?: boolean;
+  selectedFirst?: boolean;
   member?: CollectionMember;
   only: boolean;
   term: string;
@@ -75,10 +79,18 @@ export function BuildFieldTable({
     enabled: boolean,
   ) => void;
 }) {
+  // Keep order stable while a field is being edited.
+  const [initialKeys] = useState(
+    () => new Set(Object.keys(m?.parameters ?? {})),
+  );
   const props = d.parameters.properties ?? {},
     grouped = new Set(d.fieldGroups?.flatMap((g) => g.fieldIds));
   const sections = [
-    ...(d.fieldGroups ?? []),
+    ...[...(d.fieldGroups ?? [])].sort((a, b) =>
+      selectedFirst
+        ? Number(a.title === "公共配置") - Number(b.title === "公共配置")
+        : 0,
+    ),
     {
       title: d.fieldGroups?.length ? "其他配置" : "配置项",
       fieldIds: Object.keys(props).filter((k) => !grouped.has(k)),
@@ -88,20 +100,36 @@ export function BuildFieldTable({
     const keys = section.fieldIds.filter(
       (k) =>
         props[k] &&
+        (!hideFollow || k !== "useCurrentConfiguration") &&
         (!only || Object.hasOwn(m?.parameters ?? {}, k)) &&
         (!term ||
           [k, props[k].title ?? "", d.title].some((v) =>
             v.toLowerCase().includes(term),
           )),
     );
+    if (selectedFirst)
+      keys.sort(
+        (a, b) => Number(initialKeys.has(b)) - Number(initialKeys.has(a)),
+      );
     return (
       keys.length > 0 && (
-        <section className="studio-fields" key={i}>
-          {d.fieldGroups?.length ? <h4>{section.title}</h4> : null}
+        <details className="studio-fields" key={section.title + i} open>
+          <summary>
+            {section.title}
+            <small>{keys.length} 项</small>
+          </summary>
           {keys.map((k) => {
             const schema = props[k],
               present = Object.hasOwn(m?.parameters ?? {}, k),
               label = schema.title || k;
+            const required = d.parameters.required?.includes(k);
+            const builderRequired =
+              "builderRequired" in schema && schema.builderRequired === true;
+            const issue = present
+              ? fieldIssue(schema, m!.parameters[k])
+              : required
+                ? "请选入必填字段"
+                : undefined;
             return (
               <div className="studio-field-row" key={k} data-field-key={k}>
                 <label className="studio-check">
@@ -121,8 +149,13 @@ export function BuildFieldTable({
                       )
                     }
                   />
-                  <span className="studio-field-label">
+                  <span className="studio-field-label" title={k}>
                     {label}
+                    {required ? (
+                      <strong>必填</strong>
+                    ) : builderRequired ? (
+                      <strong>工程必填</strong>
+                    ) : null}
                     <small>{k}</small>
                   </span>
                 </label>
@@ -134,12 +167,22 @@ export function BuildFieldTable({
                     change={(v) => updateParam(d, m, k, v, true)}
                   />
                 ) : (
-                  <small>未选入</small>
+                  <small>
+                    {builderRequired ? "沿用工程，执行器核验" : "未选入"}
+                    {Object.hasOwn(d.defaults, k)
+                      ? " · 建议 " + parameterValue(schema, d.defaults[k])
+                      : ""}
+                  </small>
+                )}
+                {issue && (
+                  <small role="alert" className="error-text">
+                    {label} · {issue}
+                  </small>
                 )}
               </div>
             );
           })}
-        </section>
+        </details>
       )
     );
   });
@@ -360,18 +403,21 @@ function columnValues(column: ComparisonColumn, key: string) {
   return new Map(values.map((value) => [comparisonValue(value), value]));
 }
 
+type EditCell = (unit: BuildUnit, key: string) => void;
 function ComparisonTable({
   definition,
   available,
+  editCell,
 }: {
   definition: CaseDefinition;
   available: ComparisonColumn[];
+  editCell?: EditCell;
 }) {
   const [included, setIncluded] = useState<string[]>();
   const [baseline, setBaseline] = useState("");
   const [query, setQuery] = useState("");
   const [section, setSection] = useState("");
-  const [differencesOnly, setDifferencesOnly] = useState(true);
+  const [differencesOnly, setDifferencesOnly] = useState(!editCell);
   const [choices, setChoices] = useState<string[]>();
   const chosen = available.filter(
     ({ unit }) => !included || included.includes(unit.id),
@@ -396,7 +442,11 @@ function ComparisonTable({
     definition.fieldGroups?.flatMap((group) => group.fieldIds),
   );
   const sections = [
-    ...(definition.fieldGroups ?? []),
+    ...[...(definition.fieldGroups ?? [])].sort((a, b) =>
+      editCell
+        ? Number(a.title === "公共配置") - Number(b.title === "公共配置")
+        : 0,
+    ),
     {
       title: definition.fieldGroups?.length ? "其他配置" : "配置项",
       fieldIds: keys.filter((key) => !assigned.has(key)),
@@ -423,6 +473,7 @@ function ComparisonTable({
   const differences = rows.filter((row) => row.different.some(Boolean)).length;
   const visible = rows.filter(
     (row) =>
+      (!editCell || row.cells.some((cell) => cell.size)) &&
       (!section || row.group === section) &&
       (!differencesOnly || row.different.some(Boolean)) &&
       (!term ||
@@ -431,33 +482,12 @@ function ComparisonTable({
         )),
   );
   const columnLabel = ({ unit, position }: ComparisonColumn) =>
-    position + ". " + unit.title;
+    (editCell ? "" : position + ". ") + unit.title;
   return (
     <section
       className="studio-comparison"
       aria-label={definition.title + "组合对照"}
     >
-      <div className="studio-compare-controls">
-        <button
-          onClick={() => setChoices(participating.map(({ unit }) => unit.id))}
-        >
-          参与对照 {participating.length} / {available.length} 组
-        </button>
-        <label>
-          基线组合
-          <select
-            aria-label="基线组合"
-            value={reference.unit.id}
-            onChange={(e) => setBaseline(e.target.value)}
-          >
-            {participating.map((column) => (
-              <option key={column.unit.id} value={column.unit.id}>
-                {columnLabel(column)}
-              </option>
-            ))}
-          </select>
-        </label>
-      </div>
       <div className="studio-compare-controls">
         <input
           type="search"
@@ -466,22 +496,6 @@ function ComparisonTable({
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
-        {sections.filter((group) => group.fieldIds.length).length > 1 && (
-          <select
-            aria-label="字段分组"
-            value={section}
-            onChange={(e) => setSection(e.target.value)}
-          >
-            <option value="">所有字段组</option>
-            {sections
-              .filter((group) => group.fieldIds.length)
-              .map((group) => (
-                <option key={group.id} value={group.id}>
-                  {group.title}
-                </option>
-              ))}
-          </select>
-        )}
         <label>
           <input
             type="checkbox"
@@ -490,14 +504,105 @@ function ComparisonTable({
           />
           只看差异
         </label>
+        {editCell && (
+          <details className="more-menu">
+            <summary>对照设置 · {participating.length} 组</summary>{" "}
+            <div className="studio-compare-controls">
+              <button
+                onClick={() =>
+                  setChoices(participating.map(({ unit }) => unit.id))
+                }
+              >
+                参与对照 {participating.length} / {available.length} 组
+              </button>
+              <label>
+                基线组合
+                <select
+                  aria-label="基线组合"
+                  value={reference.unit.id}
+                  onChange={(e) => setBaseline(e.target.value)}
+                >
+                  {participating.map((column) => (
+                    <option key={column.unit.id} value={column.unit.id}>
+                      {columnLabel(column)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {sections.filter((group) => group.fieldIds.length).length > 1 && (
+                <select
+                  aria-label="字段分组"
+                  value={section}
+                  onChange={(e) => setSection(e.target.value)}
+                >
+                  <option value="">所有字段组</option>
+                  {sections
+                    .filter((group) => group.fieldIds.length)
+                    .map((group) => (
+                      <option key={group.id} value={group.id}>
+                        {group.title}
+                      </option>
+                    ))}
+                </select>
+              )}
+            </div>
+          </details>
+        )}
       </div>
-      <p className="hint" role="status">
-        显示 {visible.length} / {rows.length} 个字段 · {differences}{" "}
-        个字段有差异
-      </p>
+      {!editCell && (
+        <div className="studio-compare-controls">
+          <button
+            onClick={() => setChoices(participating.map(({ unit }) => unit.id))}
+          >
+            参与对照 {participating.length} / {available.length} 组
+          </button>
+          <label>
+            基线组合
+            <select
+              aria-label="基线组合"
+              value={reference.unit.id}
+              onChange={(e) => setBaseline(e.target.value)}
+            >
+              {participating.map((column) => (
+                <option key={column.unit.id} value={column.unit.id}>
+                  {columnLabel(column)}
+                </option>
+              ))}
+            </select>
+          </label>
+          {sections.filter((group) => group.fieldIds.length).length > 1 && (
+            <select
+              aria-label="字段分组"
+              value={section}
+              onChange={(e) => setSection(e.target.value)}
+            >
+              <option value="">所有字段组</option>
+              {sections
+                .filter((group) => group.fieldIds.length)
+                .map((group) => (
+                  <option key={group.id} value={group.id}>
+                    {group.title}
+                  </option>
+                ))}
+            </select>
+          )}
+        </div>
+      )}
+      {!editCell && (
+        <p className="hint" role="status">
+          显示 {visible.length} / {rows.length} 个字段 · {differences}{" "}
+          个字段有差异
+        </p>
+      )}
       {visible.length > 0 ? (
         <>
-          <small>◆ 与基线不同 · 未选表示此组合未指定该字段</small>
+          {editCell ? (
+            <small>
+              点击取值可定位到对应组合的配置。未选表示此组未指定该字段。
+            </small>
+          ) : (
+            <small>◆ 与基线不同 · 未选表示此组合未指定该字段</small>
+          )}
           <div
             className="studio-compare-scroll"
             role="region"
@@ -514,7 +619,7 @@ function ComparisonTable({
                   {columns.map((column, index) => (
                     <th scope="col" key={column.unit.id}>
                       {columnLabel(column)}
-                      {index === 0 && <small>基线</small>}
+                      {index === 0 && !editCell && <small>基线</small>}
                     </th>
                   ))}
                 </tr>
@@ -524,7 +629,7 @@ function ComparisonTable({
                 if (!fields.length) return null;
                 return (
                   <tbody key={group.id}>
-                    {definition.fieldGroups?.length ? (
+                    {!editCell && definition.fieldGroups?.length ? (
                       <tr className="studio-compare-section">
                         <th scope="rowgroup">{group.title}</th>
                         <td colSpan={columns.length} />
@@ -534,26 +639,54 @@ function ComparisonTable({
                       <tr key={key}>
                         <th scope="row">
                           {label}
-                          {label !== key && <small title={key}>{key}</small>}
+                          {!editCell && label !== key && (
+                            <small title={key}>{key}</small>
+                          )}
                         </th>
                         {cells.map((values, index) => (
                           <td
                             key={columns[index].unit.id}
                             data-difference={different[index]}
                           >
-                            {different[index] && (
-                              <span aria-label="与基线不同">◆ </span>
+                            {editCell ? (
+                              <button
+                                className="matrix-edit"
+                                aria-label={
+                                  columns[index].unit.title + " · " + label
+                                }
+                                title={"编辑 " + key}
+                                onClick={() =>
+                                  editCell(columns[index].unit, key)
+                                }
+                              >
+                                {values.size
+                                  ? [...values.values()]
+                                      .map((value) =>
+                                        parameterValue(
+                                          properties[key] ?? {},
+                                          value,
+                                        ),
+                                      )
+                                      .join(" / ")
+                                  : "未选"}
+                              </button>
+                            ) : (
+                              <>
+                                {different[index] && (
+                                  <span aria-label="与基线不同">◆ </span>
+                                )}
+                                {values.size
+                                  ? [...values.values()]
+                                      .map((value) =>
+                                        parameterValue(
+                                          properties[key] ?? {},
+                                          value,
+                                        ),
+                                      )
+                                      .join(" / ")
+                                  : "未选"}
+                              </>
                             )}
-                            {values.size
-                              ? [...values.values()]
-                                  .map((value) =>
-                                    parameterValue(
-                                      properties[key] ?? {},
-                                      value,
-                                    ),
-                                  )
-                                  .join(" / ")
-                              : "未选"}
                           </td>
                         ))}
                       </tr>
@@ -620,7 +753,9 @@ function ComparisonTable({
 export function BuildComparison({
   units,
   definitions,
+  editCell,
 }: {
+  editCell?: EditCell;
   units: BuildUnit[];
   definitions: CaseDefinition[];
 }) {
@@ -632,6 +767,7 @@ export function BuildComparison({
             key={definition.id + ":" + definition.revision}
             definition={definition}
             available={columns}
+            editCell={editCell}
           />,
         ]
       : [];

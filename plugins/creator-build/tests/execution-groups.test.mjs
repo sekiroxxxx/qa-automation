@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { definitionFor, preparePreview } from '../plugin/cases.mjs';
-import { newTask } from '../plugin/results.mjs';
+import { applyReport, newTask } from '../plugin/results.mjs';
 import { executeGroups } from '../plugin/group-execution.mjs';
 import { previewVersions } from '../plugin/version-preview.mjs';
 import { executeVersions } from '../plugin/version-execution.mjs';
@@ -14,7 +14,7 @@ import { createPlugin } from '../plugin/index.mjs';
 import creator2Build from '../executor/adapters/creator2/frozen-build.js';
 import observation from '../executor/core/execution/builder-observation.js';
 import submission from '../executor/core/execution/task-submission.js';
-import { assertBuilderIdle } from '../executor/index.mjs';
+import { assertBuilderIdle, readSessionQueue } from '../executor/index.mjs';
 
 const platform = { categoryId: 'native', platformId: 'web-desktop' };
 const width = 'packages.web-desktop.resolution.designWidth';
@@ -335,6 +335,7 @@ test('a Creator 2 window without a Builder panel still checks the project histor
     const session = { version: '2.4.12', project, status: () => ({ state: 'connected' }), page,
         browser: { contexts: () => [{ pages: () => [page] }] } };
     await assertBuilderIdle(session);
+    await assert.rejects(readSessionQueue(session, {}, { requirePanel: true }), /无法实时核对/);
     await mkdir(join(project, 'local'));
     const profile = join(project, 'local', 'builder.json');
     await writeFile(profile, JSON.stringify({ buildHistory: [{ targets: [{ taskId: 'busy', status: 'building' }] }] }));
@@ -343,7 +344,8 @@ test('a Creator 2 window without a Builder panel still checks the project histor
     await assert.rejects(assertBuilderIdle(session), SyntaxError);
 });
 
-for (const scenario of ['oldest', 'middle', 'changed retained', 'API disagrees', 'API lost task', 'API catches up']) {
+for (const scenario of ['oldest', 'middle', 'changed retained', 'API disagrees', 'API lost task', 'API catches up',
+    'CDP lost', 'CDP lost with linked task', 'CDP lost after terminal']) {
     test('Creator 2 reconciles a full native build history: ' + scenario, async t => {
         const project = await realpath(await mkdtemp(join(tmpdir(), 'creator-history-retention-')));
         t.after(() => rm(project, { recursive: true, force: true }));
@@ -356,6 +358,7 @@ for (const scenario of ['oldest', 'middle', 'changed retained', 'API disagrees',
         const history = Array.from({ length: 50 }, (_, index) => ({ id: 50 - index, targets: [task('old-' + index)] }));
         history.at(-1).targets.push(task('old-linked', 'openpaas'));
         const newest = { id: 51, targets: [task('new-native-task')] };
+        if (scenario === 'CDP lost with linked task') newest.targets.push(task('new-linked', 'openpaas'));
         const retained = structuredClone(history);
         retained.splice(scenario === 'middle' ? 20 : 49, 1);
         if (scenario === 'changed retained') retained[0].targets[0].distPath = 'build/changed';
@@ -391,15 +394,27 @@ for (const scenario of ['oldest', 'middle', 'changed retained', 'API disagrees',
             getPlatformBuildSchema: async () => ({ common: { properties: {} }, platformOptions: { properties: {} } }),
             preferences: { get: async () => ({ 'local.buildScriptsOnly': false, 'local.buildPath': 'build' }) },
         };
+        const queue = async () => ({ free: true, tasks: apiHistory.flatMap(group => group.targets.map(task => ({
+            id: task.taskId, builderPlatform: task.platform, state: task.status,
+        }))) });
+        let reconnects = 0, readsAfterClick = 0;
         const report = await observation.observeBuilder({
             host: { version: '2.4.12', os: 'darwin', projectPath: project,
                 builderUiVersion: 'fixture', builderWebVersion: 'fixture' }, builder,
             view: { root, page: { frames: () => [{ evaluate: async () => ({ invalid: [] }) }] } },
             readCatalog: async () => ({ catalog: { categories: [{ id: platform.categoryId }],
                 platforms: [{ id: platform.platformId, categoryId: platform.categoryId, title: 'Web' }] } }),
-            readQueue: async () => ({ free: true, tasks: apiHistory.flatMap(group => group.targets.map(task => ({
-                id: task.taskId, builderPlatform: task.platform, state: task.status,
-            }))) }),
+            readQueue: async () => {
+                if (submissions) readsAfterClick++;
+                if (submissions && (scenario === 'CDP lost' || scenario === 'CDP lost with linked task' ||
+                    (scenario === 'CDP lost after terminal' && readsAfterClick > 2))) throw new Error('transport closed');
+                return queue();
+            },
+            reconnectQueue: async () => {
+                reconnects++;
+                if (scenario === 'CDP lost with linked task' || scenario === 'CDP lost after terminal') throw new Error('still offline');
+                return queue;
+            },
             readNative: count => creator2Build.readNative(project, count),
             createNavigationAdapter: () => ({
                 root, navigation: async () => ({ route: 'form', category: platform.categoryId, title: 'Web' }),
@@ -411,7 +426,23 @@ for (const scenario of ['oldest', 'middle', 'changed retained', 'API disagrees',
         });
         const result = report.execution?.cases[0];
         assert.equal(submissions, 1, report.error || result?.reason);
-        if (scenario === 'API lost task') {
+        assert.equal(reconnects, scenario.startsWith('CDP lost') ? 1 : 0);
+        if (scenario === 'CDP lost with linked task' || scenario === 'CDP lost after terminal') {
+            assert.equal(result.outcome, 'unknown');
+            const snapshot = await queue();
+            if (scenario === 'CDP lost with linked task') {
+                const pending = structuredClone(snapshot);
+                pending.tasks.find(row => row.id === 'new-linked').state = 'building';
+                assert.equal(await report.recheckBuild(pending), false);
+                const linked = newest.targets.pop();
+                await saveHistory(after, 52);
+                await assert.rejects(report.recheckBuild(await queue()), /BUILD_TASK_SET_CHANGED/);
+                newest.targets.push(linked);
+                await saveHistory(after, 52);
+            }
+            assert.equal(await report.recheckBuild(snapshot), true);
+            assert.equal(submissions, 1);
+        } else if (scenario === 'API lost task') {
             assert.equal(elapsed, 3000);
             assert.equal(result.outcome, 'unknown');
             assert.equal(result.reason, 'BUILD_TASK_TERMINAL_UNCONFIRMED');
@@ -420,7 +451,11 @@ for (const scenario of ['oldest', 'middle', 'changed retained', 'API disagrees',
             assert.equal(result.task.apiState, undefined);
             assert.equal(result.submission.status, 'submitted');
             assert.equal(report.execution.status, 'halted');
-        } else if (scenario === 'oldest' || scenario === 'API catches up') {
+            assert.equal(await report.recheckBuild(await queue()), false);
+            apiHistory = after;
+            assert.equal(await report.recheckBuild(await queue()), true);
+            assert.equal(submissions, 1);
+        } else if (['oldest', 'API catches up', 'CDP lost'].includes(scenario)) {
             assert.equal(report.status, 'passed', result.reason);
             assert.equal(report.tasks.idle, true);
             assert.deepEqual(report.tasks.newNativeIds, ['new-native-task']);
@@ -432,6 +467,63 @@ for (const scenario of ['oldest', 'middle', 'changed retained', 'API disagrees',
         }
     });
 }
+
+test('confirmed partial restoration identifies the remaining field without changing the stop result', async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'creator-restore-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const abort = new AbortController();
+    const reason = 'RUN_STOP_REQUESTED';
+    const row = { platform, outcome: 'blocked', reason, submission: { status: 'not-submitted' }, preserveWindow: true,
+        configurationRestoration: { status: 'failed', inputRefused: true, unrestoredFields: ['md5Cache'] } };
+    const report = { identity, buildSubmitted: false, detachOnly: true, tasks: { before: {}, idle: true, unchanged: true },
+        execution: { status: 'halted', reason, cases: [row] } };
+    const plan = preparePreview(grouped(), { platformIds: [platform.platformId] }, () => async () => {
+        abort.abort();
+        return report;
+    });
+    const task = newTask(plan, '0.1.0');
+    assert.equal(await executeGroups({ task, abort, directory }, plan, {}, [], () => {}), undefined);
+    assert.equal(task.outcome, 'stopped');
+    assert.deepEqual(task.groups.map(group => group.status), ['blocked', 'skipped']);
+    assert.match(task.groups[0].reason, /RUN_STOP_REQUESTED.*未还原.*md5Cache/);
+    assert.equal(task.items[0].reason, task.groups[0].reason);
+
+    const single = { ...plan, groups: undefined, members: plan.members.slice(0, 1) };
+    const singleTask = newTask(single, '0.1.0');
+    assert.equal(applyReport(singleTask, single, report), undefined);
+    assert.equal(singleTask.outcome, 'stopped');
+    assert.equal(singleTask.items[0].reason, task.groups[0].reason);
+    assert.equal(row.reason, reason);
+});
+
+test('panel closure holds the next group without erasing a verified terminal result', async t => {
+    const root = await mkdtemp(join(tmpdir(), 'creator-closed-group-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    for (const scenario of ['passed', 'failed', 'lost-audit', 'wrong-receipt', 'pending-link']) {
+        const parameters = { md5Cache: true, [width]: 960 };
+        const row = { platform, outcome: scenario === 'failed' ? 'failed' : 'passed',
+            task: { id: 'one', builderPlatform: platform.platformId, state: scenario === 'failed' ? 'failed' : 'success', parameters },
+            submission: { status: 'submitted', receipt: { id: scenario === 'wrong-receipt' ? 'other' : 'one', parameters } },
+            configuration: { saved: parameters, controls: parameters } };
+        if (scenario === 'pending-link') row.linkedTasks = [{ id: 'link', state: 'running' }];
+        const ids = scenario === 'pending-link' ? ['one', 'link'] : ['one'];
+        const summary = values => observation.summarizeTasks(values, values.length);
+        const tasks = { before: { api: summary([]), native: summary([]) }, after: { api: summary(ids), native: summary(ids) },
+            idle: true, newNativeIds: ids };
+        if (scenario === 'lost-audit') tasks.error = 'BUILD_TASK_FINAL_AUDIT_FAILED';
+        const report = { identity, pageClosed: true, holdReason: 'Builder 页面已关闭', buildSubmitted: true, tasks,
+            execution: { status: 'finished', cases: [row] } };
+        let calls = 0;
+        const plan = preparePreview(grouped(), { platformIds: [platform.platformId] }, () => async () => { calls++; return report; });
+        const task = newTask(plan, '0.1.0');
+        const hold = await executeGroups({ task, abort: new AbortController(), directory: join(root, scenario) }, plan, {}, [], () => {});
+        assert.ok(hold);
+        assert.equal(calls, 1);
+        assert.deepEqual(task.groups.map(g => g.status),
+            [['passed', 'failed'].includes(scenario) ? scenario : 'unknown', 'skipped'], scenario);
+        assert.equal(task.outcome, 'unknown');
+    }
+});
 
 for (const scenario of ['overwrite','first-failed','stop','unknown','missing-evidence']) {
     test('group execution preserves identities and evidence: '+scenario, async t => {

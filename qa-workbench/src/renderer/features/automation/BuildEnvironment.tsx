@@ -1,3 +1,4 @@
+import { Segmented } from "../../components/Controls";
 import { useId, useState, useSyncExternalStore } from "react";
 import { z } from "zod";
 import type { PluginDescriptor } from "@qa/automation-contracts";
@@ -90,6 +91,8 @@ export function BuildEnvironment({
   apply,
   remember = true,
   initialMode,
+  starter,
+  directOnly = false,
   confirmLabel = remember ? "保存环境" : "用于此版本项",
 }: {
   target: BuildTarget;
@@ -97,6 +100,11 @@ export function BuildEnvironment({
   apply: (values: BuildTarget) => void;
   remember?: boolean;
   initialMode?: Memory["mode"];
+  starter?: {
+    plugin: PluginDescriptor;
+    add: (versions: BuildTarget[]) => void;
+  };
+  directOnly?: boolean;
   confirmLabel?: string;
 }) {
   const [draft, setDraft] = useState(() => {
@@ -157,7 +165,7 @@ export function BuildEnvironment({
       setBusy(false);
     }
   }
-  function confirm() {
+  function confirm(versions?: BuildTarget[]) {
     try {
       if (remember) {
         const items = dashboardReports.get(draft.dashboard.path)?.items;
@@ -166,11 +174,114 @@ export function BuildEnvironment({
           : draft;
         localStorage.setItem(key, JSON.stringify(preferences));
       }
-      apply(environmentValues(draft));
+      if (versions && starter) starter.add(versions);
+      else apply(environmentValues(draft));
       close();
     } catch (e) {
       setError(message(e));
     }
+  }
+  const form = (
+    <fieldset className="plain-fieldset studio-form" disabled={busy}>
+      {!directOnly && (
+        <Segmented
+          label="启动方式"
+          value={draft.mode}
+          options={[
+            ["dashboard", "通过 Dashboard"],
+            ["direct", "直接启动 Creator"],
+          ]}
+          onChange={(mode) => {
+            setDraft({ ...draft, mode });
+            setError("");
+          }}
+        />
+      )}
+      <label className="field">
+        {dashboard ? "Dashboard 应用" : "Creator 应用"}
+        <span className="path-input">
+          <input
+            aria-label={dashboard ? "Dashboard 安装路径" : "Creator 安装路径"}
+            value={bucket.path}
+            onChange={(e) => changePath(e.target.value)}
+          />
+          <button onClick={() => void choose()}>选择应用…</button>
+        </span>
+      </label>
+      {!dashboard && (
+        <label className="field">
+          Creator 版本
+          <input
+            value={draft.direct.version}
+            onChange={(e) =>
+              setDraft({
+                ...draft,
+                direct: { ...draft.direct, version: e.target.value },
+              })
+            }
+          />
+        </label>
+      )}
+      {!starter && (
+        <small>
+          {remember
+            ? "保存后作为新一轮的默认启动环境。"
+            : "此选择用于当前接入配置。"}
+          {dashboard
+            ? "保存后点「开启 Dashboard」读取可用版本。"
+            : "接入时由执行器核验实际版本和工程。"}
+        </small>
+      )}
+      {error && (
+        <p role="alert" className="error-text">
+          {error}
+        </p>
+      )}
+    </fieldset>
+  );
+  if (starter) {
+    const path = draft.dashboard.path;
+    return (
+      <section className="setup-panel">
+        {form}
+        {dashboard ? (
+          path.trim() ? (
+            <>
+              <div className="toolbar">
+                <DashboardReadButton
+                  plugin={starter.plugin}
+                  path={path}
+                  className="primary"
+                />
+                <DashboardReadStatus path={path} />
+              </div>
+              <DashboardVersionPicker
+                key={path}
+                path={path}
+                plugin={starter.plugin}
+                inline
+                mode="versionItems"
+                apply={confirm}
+              />
+            </>
+          ) : (
+            <button className="primary" disabled>
+              开启 Dashboard
+            </button>
+          )
+        ) : (
+          <button
+            className="primary"
+            disabled={
+              busy || !draft.direct.path.trim() || !draft.direct.version.trim()
+            }
+            onClick={() => confirm()}
+          >
+            添加 Creator 版本
+          </button>
+        )}
+      </section>
+    );
   }
   return (
     <Dialog
@@ -185,68 +296,19 @@ export function BuildEnvironment({
           </button>
           <button
             className="primary"
-            disabled={busy || !bucket.path.trim()}
-            onClick={confirm}
+            disabled={
+              busy ||
+              !bucket.path.trim() ||
+              (directOnly && !draft.direct.version.trim())
+            }
+            onClick={() => confirm()}
           >
             {confirmLabel}
           </button>
         </>
       }
     >
-      <fieldset className="plain-fieldset studio-form" disabled={busy}>
-        <div className="creator-launch-options">
-          {(["direct", "dashboard"] as const).map((m) => (
-            <button
-              aria-pressed={draft.mode === m}
-              key={m}
-              onClick={() => {
-                setDraft({ ...draft, mode: m });
-                setError("");
-              }}
-            >
-              {m === "direct" ? "直接启动 Creator" : "通过 Dashboard"}
-            </button>
-          ))}
-        </div>
-        <label className="field">
-          {dashboard ? "Dashboard 应用" : "Creator 应用"}
-          <span className="path-input">
-            <input
-              aria-label={dashboard ? "Dashboard 安装路径" : "Creator 安装路径"}
-              value={bucket.path}
-              onChange={(e) => changePath(e.target.value)}
-            />
-            <button onClick={() => void choose()}>选择应用…</button>
-          </span>
-        </label>
-        {!dashboard && (
-          <label className="field">
-            Creator 版本
-            <input
-              value={draft.direct.version}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  direct: { ...draft.direct, version: e.target.value },
-                })
-              }
-            />
-          </label>
-        )}
-        <small>
-          {remember
-            ? "保存后作为新一轮的默认启动环境。"
-            : "此选择用于当前接入配置。"}
-          {dashboard
-            ? "保存后点「开启 Dashboard」读取可用版本。"
-            : "接入时由执行器核验实际版本和工程。"}
-        </small>
-        {error && (
-          <p role="alert" className="error-text">
-            {error}
-          </p>
-        )}
-      </fieldset>
+      {form}
     </Dialog>
   );
 }
@@ -443,9 +505,7 @@ export function DashboardVersionPicker({
   );
   const choices = (
     <>
-      {multi && items.length > 0 && (
-        <small>按勾选顺序加入，可在队列里调整。</small>
-      )}
+      {multi && items.length > 0 && <small>按勾选顺序加入。</small>}
       {items.length ? (
         <fieldset
           className="plain-fieldset dashboard-installations"
@@ -489,7 +549,9 @@ export function DashboardVersionPicker({
   if (purpose.inline)
     return items.length || read?.items ? (
       <section className="dashboard-inline-picker" aria-label="选择接入版本">
-        <h4>选择接入版本</h4>
+        <h4>
+          {purpose.mode === "versionItems" ? "已安装版本" : "选择接入版本"}
+        </h4>
         {choices}
         {items.length > 0 && confirmButton}
       </section>

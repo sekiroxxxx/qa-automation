@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { TaskPreview } from "@qa/automation-contracts";
+import { PlanHeading, type PlanPosition } from "./CreatorPlan";
 import { Dialog, PathInput } from "../../components/Dialog";
 import {
   automaticTemplateLabel,
@@ -8,9 +9,9 @@ import {
   type AutomaticBuildVersion,
 } from "./automaticBuildDraft";
 import type { CreatorSettings } from "./buildStudioModel";
+import { StudioIcon } from "./StudioIcon";
 import { versionTitle } from "./BuildVersionTargets";
 import { agcSummary } from "./BuildMaterials";
-import "./automaticBuild.css";
 
 export function AutomaticBuildSettings({
   settings,
@@ -18,17 +19,21 @@ export function AutomaticBuildSettings({
   hasNewProjects,
   change,
   editProject,
-  projectActions,
+  scope,
+  adjustment,
   editAgc,
   prepareCases,
   preparing,
+  hidePreparation,
 }: {
+  hidePreparation?: boolean;
   settings: CreatorSettings;
   current: AutomaticBuildVersion;
   hasNewProjects: boolean;
   change: (update: (settings: CreatorSettings) => CreatorSettings) => void;
   editProject: () => void;
-  projectActions?: ReactNode;
+  scope: ReactNode;
+  adjustment?: ReactNode;
   editAgc?: (scope: "roundAgc" | "versionAgc") => void;
   prepareCases: () => void;
   preparing: boolean;
@@ -66,32 +71,36 @@ export function AutomaticBuildSettings({
           </div>
         </div>
       )}
-      {editAgc && (
-        <div className="automatic-agc-default">
-          <button className="text-button" onClick={() => editAgc("roundAgc")}>
-            整轮 AGC 材料
-          </button>
-          <small className="agc-summary">
-            {settings.agcServiceConfigPath
-              ? settings.agcServiceConfigPath +
-                (settings.replaceAgcServiceConfig
-                  ? " · 允许替换无效配置"
-                  : " · 不允许替换")
-              : "未指定补充文件，由 Builder 检查工程配置"}
-          </small>
-        </div>
+      {scope}
+      {editAgc && settings.agcServiceConfigPath && (
+        <p className="agc-summary" title={settings.agcServiceConfigPath}>
+          整轮 AGC · {settings.agcServiceConfigPath} ·{" "}
+          {settings.replaceAgcServiceConfig ? "允许替换无效配置" : "不允许替换"}
+        </p>
       )}
       <section className="review-group automatic-current-version">
         <div>
           <h3>{versionTitle(current)}</h3>
-          <p className="fullpath">
-            {current.projectPath
-              ? current.projectPath
-              : "构建时新建 · " +
-                automaticTemplateLabel(
-                  current.template ?? settings.defaultTemplate,
-                )}
-          </p>
+          <button
+            type="button"
+            className="text-button current-project"
+            data-version-project
+            onClick={editProject}
+            aria-label="工程设置"
+            title={current.projectPath || "工程设置"}
+          >
+            <StudioIcon name="materials" />
+            <span dir="rtl">
+              <bdi dir="ltr">
+                {current.projectPath ||
+                  "构建时新建 · " +
+                    automaticTemplateLabel(
+                      current.template ?? settings.defaultTemplate,
+                    )}
+              </bdi>
+            </span>
+            <StudioIcon name="pencil" />
+          </button>
           {current.creationReceiptId && <small>已关联建项回执</small>}
           {agc?.path && (
             <small className="agc-summary">
@@ -103,27 +112,19 @@ export function AutomaticBuildSettings({
             </small>
           )}
         </div>
-        <div className="toolbar automatic-project-actions">
-          {projectActions}
-          <button type="button" data-version-project onClick={editProject}>
-            工程设置
+        {adjustment}
+      </section>
+      {!hidePreparation && (
+        <section className="creator-case-preparation">
+          <div>
+            <strong>此版本用例</strong>
+            <p>需要调整组合时，先读取此工程的 Builder 用例。</p>
+          </div>
+          <button type="button" onClick={prepareCases} disabled={preparing}>
+            {preparing ? "正在获取用例…" : "接入并获取用例"}
           </button>
-          {editAgc && (
-            <button type="button" onClick={() => editAgc("versionAgc")}>
-              此版本 AGC 材料
-            </button>
-          )}
-        </div>
-      </section>
-      <section className="creator-case-preparation">
-        <div>
-          <strong>此版本用例</strong>
-          <p>需要调整组合时，先读取此工程的 Builder 用例。</p>
-        </div>
-        <button type="button" onClick={prepareCases} disabled={preparing}>
-          {preparing ? "正在获取用例…" : "接入并获取用例"}
-        </button>
-      </section>
+        </section>
+      )}
     </section>
   );
 }
@@ -206,7 +207,11 @@ export function AutomaticBuildPreview({
   selected,
   canStart,
   adjust,
+  position,
+  back,
 }: {
+  position: PlanPosition;
+  back: () => void;
   preview: TaskPreview;
   versionItems: AutomaticBuildVersion[];
   settings: CreatorSettings;
@@ -236,14 +241,39 @@ export function AutomaticBuildPreview({
   );
   return (
     <section ref={region} tabIndex={-1} aria-label="执行器确认的自动构建计划">
-      <p className="build-plan-overview">
-        {preview.selectedCount} 个版本 · 每版全部平台 · 平台清单和提交数待发现
+      <PlanHeading
+        title="全部平台"
+        summary={
+          preview.selectedCount +
+          " 个版本 · 每版全部平台 · 平台清单和提交数待发现"
+        }
+        back={back}
+      />
+      <p className="hint">
+        按目标工程配置构建，不带入自定义与稳定用例的选值。
+        {preview.automaticPlan &&
+          "确认后按序新建 " +
+            preview.automaticPlan.targets.filter(
+              (t) => t.project.source === "template",
+            ).length +
+            " 个工程。"}
+        {settings.retry && "整轮重跑将重新发现平台。"}
       </p>
-      {canStart && (
-        <p>
-          开始后按顺序准备工程并启动各版本。明确的失败会记录后继续，现场待核对时会暂停后续派发。
+      {preview.diagnostics?.map((d, index) => (
+        <p
+          key={index}
+          className={d.status === "blocked" ? "operation-problem" : "hint"}
+        >
+          {[
+            byId.get(d.targetItemId ?? "")?.version,
+            d.platformId,
+            d.fieldId,
+            d.reason,
+          ]
+            .filter(Boolean)
+            .join(" · ")}
         </p>
-      )}
+      ))}
       {preview.reason && (
         <p
           className={canStart ? "hint" : "operation-problem"}
@@ -257,6 +287,24 @@ export function AutomaticBuildPreview({
           执行器未确认整轮计划。
         </p>
       )}
+      <div className="section-heading plan-list-heading">
+        <h3>版本与工程</h3>
+        <button
+          className="text-button"
+          onClick={() =>
+            position.select(
+              selected ?? ordered[0].versionItemId,
+              position.expanded.length === ordered.length
+                ? []
+                : ordered.map((row) => row.versionItemId),
+            )
+          }
+        >
+          {position.expanded.length === ordered.length
+            ? "全部收起"
+            : "全部展开"}
+        </button>
+      </div>
       <ol className="automatic-plan-list">
         {ordered.map((row) => {
           const project = planned.get(row.versionItemId);
@@ -268,6 +316,8 @@ export function AutomaticBuildPreview({
           const rowMessages = messages.filter(
             (item) => item.targetItemId === row.versionItemId,
           );
+          const open = position.expanded.includes(row.versionItemId);
+          const blocked = rowMessages.some((m) => m.status === "blocked");
           const showMaterial =
             material.path &&
             !rowMessages.some(
@@ -276,49 +326,77 @@ export function AutomaticBuildPreview({
             );
           return (
             <li
-              className="review-group"
+              className="plan-version"
               data-preview-target={row.versionItemId}
               key={row.versionItemId}
               data-current={row.versionItemId === selected}
             >
-              <h3>{versionTitle(row)}</h3>
-              <p>
-                {existing
-                  ? "使用已有工程"
-                  : "构建时新建 · " +
-                    automaticTemplateLabel(
-                      project?.source === "template"
-                        ? project.template
-                        : (row.template ?? settings.defaultTemplate),
-                    )}
-              </p>
-              <p className="fullpath">
-                {project?.source === "template"
-                  ? project.expectedProjectPath
-                  : (existing ?? "工程路径待确认")}
-              </p>
-              {showMaterial && (
-                <p className="agc-summary">
-                  AGC 补充文件 · {agcSummary(material)}
-                </p>
-              )}
-              {rowMessages.map((item) => (
-                <p
-                  key={item.id}
-                  className={
-                    item.status === "ready"
-                      ? "hint agc-summary"
-                      : "operation-problem"
+              <h3>
+                <button
+                  className="plan-toggle"
+                  aria-expanded={open}
+                  onClick={() =>
+                    position.select(
+                      row.versionItemId,
+                      open
+                        ? position.expanded.filter(
+                            (id) => id !== row.versionItemId,
+                          )
+                        : [...position.expanded, row.versionItemId],
+                    )
                   }
                 >
-                  {item.reason || item.title}
-                </p>
-              ))}
-              {rowMessages.some((item) => item.status === "blocked") && (
-                <button onClick={() => adjust(row.versionItemId)}>
-                  调整此版本
+                  <StudioIcon name={open ? "down" : "next"} />
+                  <span>
+                    <strong>{versionTitle(row)}</strong>
+                    {row.retainAfterBuild && (
+                      <small>已请求构建后保留窗口</small>
+                    )}
+                    <small>
+                      {existing
+                        ? "使用已有工程"
+                        : "构建时新建 · " +
+                          automaticTemplateLabel(
+                            project?.source === "template"
+                              ? project.template
+                              : (row.template ?? settings.defaultTemplate),
+                          )}
+                    </small>
+                  </span>
+                  <span className={blocked ? "error-text" : "plan-number"}>
+                    {blocked ? "受阻" : "全部平台"}
+                  </span>
                 </button>
-              )}
+              </h3>
+              <div hidden={!open && !blocked}>
+                <p className="fullpath">
+                  {project?.source === "template"
+                    ? project.expectedProjectPath
+                    : (existing ?? "工程路径待确认")}
+                </p>
+                {showMaterial && (
+                  <p className="agc-summary">
+                    AGC 补充文件 · {agcSummary(material)}
+                  </p>
+                )}
+                {rowMessages.map((item) => (
+                  <p
+                    key={item.id}
+                    className={
+                      item.status === "ready"
+                        ? "hint agc-summary"
+                        : "operation-problem"
+                    }
+                  >
+                    {item.reason || item.title}
+                  </p>
+                ))}
+                {blocked && (
+                  <button onClick={() => adjust(row.versionItemId)}>
+                    调整此版本
+                  </button>
+                )}
+              </div>
             </li>
           );
         })}

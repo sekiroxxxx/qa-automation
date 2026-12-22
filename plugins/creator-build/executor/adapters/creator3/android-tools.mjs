@@ -1,5 +1,6 @@
 import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { deadline, waitFor, withDeadline } from '../../../connectors/launcher/common.mjs';
 
 const tools = [
@@ -15,7 +16,7 @@ function toolResult(tool, status, path = '', error) {
 }
 
 export function androidToolsResult(items) {
-    const confirmed = items.filter(item => item.values.status === 'saved').length;
+    const confirmed = items.filter(item => ['saved', 'read'].includes(item.values.status)).length;
     const unknown = items.some(item => ['unknown', 'skipped'].includes(item.values.status));
     const message = unknown ? 'Android 工具路径写入待确认'
         : confirmed === items.length ? 'Creator 已回读 Android 工具路径'
@@ -43,14 +44,110 @@ export async function inspectAndroidToolPaths(input) {
     return { requested, rejected };
 }
 
-function readConfig(session, key) {
-    return withDeadline(() => session.page.evaluate(async preference => ({
-        config: await Editor.Profile.getConfig('program', preference, 'global') ?? null,
-    }), key), deadline(5000), 'android-tools-readback');
+// Runs in the editor. The program message service and the package storing
+// a preference are independent. A migrated profile can still contain both.
+async function accessToolProfile(input) {
+    const reading = typeof input === 'string';
+    const key = reading ? input : input.key;
+    const owners = Editor.Package.getPackages({ enable: true }).filter(pkg => {
+        const registration = pkg.info?.contributions?.program;
+        // 3.7.2 registers keys directly, newer Android packages use properties.
+        const fields = registration?.properties ?? registration;
+        return !pkg.invalid && fields && Object.prototype.hasOwnProperty.call(fields, key);
+    });
+    const owner = owners.length === 1 && owners[0].name;
+    if (owner !== 'program' && owner !== 'android') return null;
+    if (!reading) {
+        if (owner !== input.owner) return null;
+        try { await Editor.Profile.setConfig(owner, key, input.value, 'global'); return {}; }
+        catch { return { error: 'Creator 返回工具路径写入失败，请重新查询已保存的设置' }; }
+    }
+    const config = await Editor.Profile.getConfig(owner, key, 'global') ?? null;
+    let projectOverride = false;
+    try {
+        const local = await Editor.Profile.getConfig(owner, key, 'local');
+        projectOverride = typeof local?.path === 'string';
+    } catch { /* Only query-program-info establishes the running value. */ }
+    return { owner, config, projectOverride };
+}
+
+function readConfig(connection, key) {
+    return withDeadline(() => connection.page.evaluate(accessToolProfile, key), deadline(5000), 'android-tools-readback');
+}
+
+function preferenceResult(tool, status, preference, error) {
+    const item = toolResult(tool, status, preference?.config?.path ?? '', error);
+    if (preference?.projectOverride) {
+        item.values.projectOverride = true;
+        item.title += '（此工程有局部路径配置，已保留）';
+    }
+    return item;
+}
+
+// The launcher verifies the editor page inside the selected installation.
+// Keep its exact file, excluding transient URL parameters, across a restart.
+function editorFile(page) {
+    try { return fileURLToPath(page.url()); } catch { return undefined; }
+}
+
+// Pin the page for the whole operation. A reconnect may retain the same
+// project path, so checking the path alone cannot authorize another write.
+function toolConnection(session, target = {}) {
+    const page = session.page;
+    const { pid, actualVersion, projectPath, connectionGeneration, creatorPath } = session.status();
+    const identity = { pid, actualVersion, projectPath, creatorPath: creatorPath ?? session.creatorPath ?? target.creatorPath,
+        file: editorFile(page) };
+    if ((target.version && target.version !== session.version) || (actualVersion && actualVersion !== session.version) ||
+        (target.projectPath && projectPath && target.projectPath !== projectPath))
+        throw new Error('Android 工具设置与当前 Creator 版本或工程不匹配');
+    function check() {
+        const now = session.status();
+        if (now.state !== 'connected' || session.page !== page || page?.isClosed?.() || now.pid !== pid ||
+            now.connectionGeneration !== connectionGeneration || now.actualVersion !== actualVersion || now.projectPath !== projectPath ||
+            now.creatorPath !== creatorPath || editorFile(page) !== identity.file)
+            throw new Error('读取或应用工具路径期间 Creator 会话已变化，请重新核对');
+    }
+    return { page, check, identity, identified: Boolean(actualVersion && projectPath) };
+}
+
+async function runtimeReading(page, tool, path) {
+    const runtime = await withDeadline(() => page.evaluate(async key => {
+        const info = await Editor.Message.request('program', 'query-program-info', key);
+        return typeof info?.path === 'string' ? info.path : null;
+    }, tool.preference), deadline(5000), 'android-tools-query').catch(() => null);
+    return { runtimeStatus: typeof runtime !== 'string' || path === undefined ? 'unknown'
+        : !runtime ? 'unset' : path === runtime ? 'matched' : 'different',
+        ...(typeof runtime === 'string' && { runtimePath: runtime }) };
+}
+
+// An explicit settings query is passive. In particular it must not settle a
+// pending write, refresh a form, start Creator or assume a working toolchain.
+export async function queryAndroidTools(session) {
+    const version = /^3\.(\d+)\./.exec(session?.version || '');
+    if (!version || Number(version[1]) < 7 || session.status?.().state !== 'connected' || !session.page)
+        throw new Error('需要已接入的 Creator 3.7 或以上 3.x 会话才能读取 Android 工具路径');
+    const connection = toolConnection(session);
+    const items = await Promise.all(tools.map(async tool => {
+        const preference = await readConfig(connection, tool.preference).catch(() => undefined);
+        connection.check();
+        const config = preference?.config;
+        const readable = !!preference && (config == null || typeof config === 'object' && !Array.isArray(config)
+            && (config.path == null || typeof config.path === 'string'));
+        const path = readable ? config?.path || '' : '';
+        const status = pending.has(tool.field) ? 'pending' : !readable ? 'unknown' : path ? 'read' : 'unset';
+        const result = preferenceResult(tool, status, readable ? preference : undefined,
+            status === 'pending' ? '上次写入仍待确认' : !readable ? '无法确认工具路径的配置归属或保存值' : undefined);
+        if (status === 'unset') result.title = tool.title + ' · 全局路径未设置';
+        Object.assign(result.values, await runtimeReading(connection.page, tool, readable ? path : undefined));
+        return result;
+    }));
+    connection.check();
+    return { message: 'Android 工具路径查询完成，工具链可用性仍需在 Builder 核验', items };
 }
 
 function settle(tool, operation, readback) {
-    if (!readback || (!operation.acknowledged && readback.config?.path !== operation.expected)) return false;
+    if (!readback || readback.owner !== operation.profileOwner ||
+        (!operation.acknowledged && readback.config?.path !== operation.expected)) return false;
     if (pending.get(tool.field) === operation) {
         pending.delete(tool.field);
         if (tool.field === 'sdkPath' && readback.config?.path !== operation.previous) sdkRevision++;
@@ -58,46 +155,86 @@ function settle(tool, operation, readback) {
     return true;
 }
 
-export async function readAndroidToolState(session) {
+function replacesExitedWriter(operation, session, connection) {
+    const prior = operation.identity, next = connection.identity;
+    let old;
+    try { old = operation.owner.status(); } catch { return false; }
+    const now = session.status();
+    if (old?.state !== 'closed' || old.processState !== 'closed' || old.pid !== prior.pid ||
+        now.state !== 'connected' || now.processState !== 'running' || !connection.page || connection.page.isClosed?.() ||
+        !Number.isSafeInteger(prior.pid) || prior.pid <= 0 || !Number.isSafeInteger(next.pid) || next.pid <= 0 || prior.pid === next.pid ||
+        !connection.identified || prior.projectPath !== next.projectPath || prior.actualVersion !== next.actualVersion) return false;
+    if (prior.creatorPath && next.creatorPath && prior.creatorPath !== next.creatorPath) return false;
+    return prior.file || next.file ? prior.file === next.file
+        : Boolean(prior.creatorPath && isAbsolute(prior.creatorPath) && prior.creatorPath === next.creatorPath);
+}
+
+export async function readAndroidToolState(session, target) {
     await Promise.all(tools.map(async tool => {
         const operation = pending.get(tool.field);
         if (!operation) return;
-        const readback = await readConfig(session, tool.preference).catch(() => undefined);
-        settle(tool, operation, readback);
+        const replacement = operation.owner !== session;
+        const connection = toolConnection(session, target);
+        if (replacement && !replacesExitedWriter(operation, session, connection)) return;
+        connection.check();
+        const readback = await readConfig(connection, tool.preference).catch(() => undefined);
+        connection.check();
+        if (!readback || readback.owner !== operation.profileOwner) return;
+        if (!replacement) return settle(tool, operation, readback);
+        // This establishes the new baseline only. Never acknowledge the old
+        // operation from the new process, even when its path matches.
+        const config = readback?.config;
+        if (config !== null && (Array.isArray(config) || typeof config?.path !== 'string' || (config.path && !isAbsolute(config.path)))) return;
+        if (pending.get(tool.field) !== operation || !replacesExitedWriter(operation, session, connection)) return;
+        pending.delete(tool.field);
+        if (tool.field === 'sdkPath') sdkRevision++;
     }));
     return { sdkRevision, pending: [...pending.keys()] };
 }
 
-async function writeToolPath(session, tool) {
+async function writeToolPath(session, connection, tool) {
     const waiting = () => toolResult(tool, pending.has(tool.field) ? 'unknown' : 'skipped', '',
         'Creator 的上一项工具路径写入待确认');
     if (pending.size) return waiting();
-    const before = await readConfig(session, tool.preference).catch(() => undefined);
-    if (!before) return toolResult(tool, 'failed', '', '无法读取 Creator 当前设置');
+    const before = await readConfig(connection, tool.preference).catch(() => undefined);
+    connection.check();
+    if (!before) return toolResult(tool, 'failed', '', '无法确认 Creator 工具路径的配置归属或保存值，未写入');
     const current = before.config;
-    if (current != null && (typeof current !== 'object' || Array.isArray(current))) {
+    if (current != null && (typeof current !== 'object' || Array.isArray(current) ||
+        (current.path != null && typeof current.path !== 'string'))) {
         return toolResult(tool, 'failed', '', 'Creator 的工具路径配置格式不受支持');
     }
-    if (current?.path === tool.path) return toolResult(tool, 'saved', current.path);
+    if (current?.path === tool.path) {
+        const item = preferenceResult(tool, 'read', before);
+        item.title += '（读到相同路径，本次未写入）';
+        return item;
+    }
     if (pending.size) return waiting();
 
-    const operation = { expected: tool.path, previous: current?.path, acknowledged: false };
+    const operation = { owner: session, identity: connection.identity, profileOwner: before.owner,
+        expected: tool.path, previous: current?.path, acknowledged: false };
     pending.set(tool.field, operation);
-    const writing = Promise.resolve().then(() => session.page.evaluate(async ({ key, value }) => {
-        try { await Editor.Profile.setConfig('program', key, value, 'global'); return {}; }
-        catch (error) { return { error: error.message }; }
-    }, { key: tool.preference, value: { ...current, path: tool.path } }))
+    const writing = connection.page.evaluate(accessToolProfile,
+        { owner: before.owner, key: tool.preference, value: { ...current, path: tool.path } })
         .then(result => {
+            if (result === null) {
+                operation.notIssued = true;
+                if (pending.get(tool.field) === operation) pending.delete(tool.field);
+                return;
+            }
             operation.acknowledged = true;
             operation.error = result.error;
         }, () => {});
     await withDeadline(() => writing, deadline(15000), 'android-tools-configuration').catch(() => {});
-    const saved = await readConfig(session, tool.preference).catch(() => undefined);
+    connection.check();
+    if (operation.notIssued) return toolResult(tool, 'failed', '', '工具路径的配置归属发生变化，未写入');
+    const saved = await readConfig(connection, tool.preference).catch(() => undefined);
+    connection.check();
     if (!settle(tool, operation, saved)) return toolResult(tool, 'unknown', '', '写入已发起，尚无法确认 Creator 保存的路径');
-    if (saved.config?.path !== tool.path) {
+    if (operation.error || saved.config?.path !== tool.path) {
         return toolResult(tool, 'failed', saved.config?.path || '', operation.error || 'Creator 未保存所选路径');
     }
-    return toolResult(tool, 'saved', saved.config.path);
+    return preferenceResult(tool, 'saved', saved);
 }
 
 export async function configureAndroidTools(session, input, inspected) {
@@ -107,10 +244,12 @@ export async function configureAndroidTools(session, input, inspected) {
     if (session.status().state !== 'connected' || !session.page || !version || Number(version[1]) < 7) {
         throw new Error('当前 Creator 会话无法使用此 Android 工具设置入口');
     }
+    const connection = toolConnection(session, input);
     const until = deadline(45000);
     await waitFor(async () => {
+        connection.check();
         try {
-            await withDeadline(() => session.page.evaluate(key =>
+            await withDeadline(() => connection.page.evaluate(key =>
                 Editor.Message.request('program', 'query-program-info', key), requested[0].preference), until, 'android-tools-ready');
             return true;
         } catch (error) {
@@ -118,8 +257,37 @@ export async function configureAndroidTools(session, input, inspected) {
             return false;
         }
     }, until, 'android-tools-ready');
-    await readAndroidToolState(session);
+    connection.check();
+    const unresolved = new Map(pending);
+    await readAndroidToolState(session, input);
     const items = [...rejected];
-    for (const field of requested) items.push(await writeToolPath(session, field));
+    for (const [index, field] of requested.entries()) {
+        const prior = unresolved.get(field.field);
+        if (prior && prior.owner !== session && !pending.has(field.field)) {
+            items.push(toolResult(field, 'unknown', '', '已核实新进程的配置，原写入结果未知，本次未重发'));
+            continue;
+        }
+        let item;
+        try {
+            connection.check();
+            item = await writeToolPath(session, connection, field);
+            items.push(item);
+            connection.check();
+            if (!['saved', 'read'].includes(item.values.status) || !connection.identified) continue;
+            const runtime = await runtimeReading(connection.page, field, item.values.path);
+            connection.check();
+            Object.assign(item.values, runtime);
+            if (runtime.runtimeStatus === 'different') item.title += '（当前运行路径不同：' + runtime.runtimePath + '）';
+            else if (runtime.runtimeStatus === 'unset') item.title += '（运行路径未设置）';
+            else if (runtime.runtimeStatus === 'unknown') item.title += '（运行路径未核实）';
+        } catch (error) {
+            const issued = pending.get(field.field)?.owner === session;
+            if (!item && !issued && index === 0) throw error;
+            if (!item) items.push(toolResult(field, issued ? 'unknown' : 'skipped', '',
+                issued ? '写入后会话中断，结果待确认' : '会话中断，未执行写入'));
+            for (const rest of requested.slice(index + 1)) items.push(toolResult(rest, 'skipped', '', '会话中断，未执行写入'));
+            break;
+        }
+    }
     return androidToolsResult(tools.flatMap(tool => items.filter(item => item.values.field === tool.field)));
 }

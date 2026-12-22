@@ -17,9 +17,10 @@ const gamePlatform = { platformId: 'openpaas', categoryId: 'game' };
 const gameIdentity = { adapter: 'creator3', creatorVersion: '3.8.7' };
 const gameChoices = [{ value: '812', label: '812 (Existing game)' }];
 
-async function coldSudForm({ finishOnPoll, holdAction, submitOnPoll, withRenderedField, serviceError } = {}) {
+async function coldSudForm({ finishOnPoll, holdAction, submitOnPoll, withRenderedField, serviceError,
+    platform = 'openpaas', provider = 'openpaas', owner = provider } = {}) {
     const { openBuilder } = await import('../executor/adapters/creator3/session.mjs');
-    const options = { platform: 'openpaas' }, contextId = 'cold-sud';
+    const options = { platform }, contextId = 'cold-sud';
     const view = { games: [] };
     const port = { locked: Boolean(holdAction), interaction: false, patching: false,
         schemaContext: contextId, schemaPlatform: options.platform, initialPackageValidationRequest: 1,
@@ -38,8 +39,8 @@ async function coldSudForm({ finishOnPoll, holdAction, submitOnPoll, withRendere
             const lockedReason = panel.sharedOpenPaasLoading || panel.sharedSubmitting ? 'Builder form is locked' : undefined;
             return { contextId, platform: options.platform, lockedReason, fields: [
                 { id: 'debug', kind: 'boolean' },
-                { id: 'package:openpaas:appid', kind: 'select', readonly: panel.sharedOpenPaasLoading,
-                    binding: { pluginId: 'openpaas', key: 'appid', builtin: true } },
+                { id: 'package:' + provider + ':appid', kind: 'select', readonly: panel.sharedOpenPaasLoading,
+                    binding: { pluginId: provider, key: 'appid', builtin: true } },
             ] };
         },
     } };
@@ -47,11 +48,11 @@ async function coldSudForm({ finishOnPoll, holdAction, submitOnPoll, withRendere
     nativeRequire.cache = { '/builder/host/index.js': { exports: { methods: { 'change-debug-mode'() {} } } } };
     const surface = { filter() { return this; }, first() { return this; }, async waitFor() {} };
     const root = { locator: () => surface, async evaluate(fn, args) {
-        if (String(fn).includes('getPackages'))
+        if (!args && String(fn).includes('getPackages'))
             return { modulePath: '/builder/builder-api/creator.js', creatorVersion: '3.8.7', builderUiVersion: 'fixture' };
-        if (args.kind === 'schema') return { schema: {
+        if (args.kind === 'schema') return { context: { id: platform, owner, template: provider, resourcePlatform: provider }, schema: {
             common: { properties: { ...(withRenderedField && { valueFromLegacyControl: { type: 'string' } }) } },
-            platformOptions: { plugins: [{ pluginId: 'openpaas', optionsKey: 'packages.openpaas', builtin: true,
+            platformOptions: { plugins: [{ pluginId: provider, optionsKey: 'packages.' + platform, builtin: true,
                 views: [{}], properties: { appid: { type: 'string' } } }] },
         } };
         reads.push(args.mode);
@@ -79,6 +80,13 @@ test('the Creator startup lock caused by SUD loading uses field-scoped polling a
     assert.equal(observation.modelOnly, false);
     assert.deepEqual(observation.runtimeChoices[gameKey], { state: 'ready', choices: gameChoices });
     assert.deepEqual(reads, ['prepare', 'choices', 'choices']);
+});
+
+test('a rejected previous package context does not hide a loaded game list or confirm an application', async () => {
+    const { builder } = await coldSudForm({ finishOnPoll: 1, serviceError: 'OpenPaaS API error: /api/game/package/context, code=3000' });
+    const observation = await builder.getPlatformFormObservation('openpaas');
+    assert.deepEqual(observation.runtimeChoices[gameKey], { state: 'ready', choices: gameChoices });
+    assert.equal((await builder.gameState('openpaas')).applied, undefined);
 });
 
 test('OpenPaaS reports a safe service diagnosis and retains other fields without exposing provider details', async () => {
@@ -222,6 +230,25 @@ test('runtime game diagnostics preserve ordinary fields and only offer verified 
             assert.equal(result.editableFields.some(field => field.key === gameKey), false);
         } else {
             assert.deepEqual(result.editableFields.find(field => field.key === gameKey).choices, source.choices);
+        }
+    }
+});
+
+test('a shared game selector receives choices only for the current platform and verified owner', async () => {
+    for (const [platform, provider] of [['zhongxing', 'openpaas'], ['gi-bytedance', 'gi-openpaas']]) {
+        const key = 'packages.' + platform + '.appid';
+        for (const owner of [provider, 'other']) {
+            const { builder } = await coldSudForm({ platform, provider, owner, finishOnPoll: 1 });
+            const observed = await builder.getPlatformFormObservation(platform);
+            const prepared = await preparePlatformForm({}, {}, observed, { identity: gameIdentity },
+                { platformId: platform }, async () => true, async () => true);
+            if (owner === provider) {
+                assert.deepEqual(observed.runtimeChoices, { [key]: { state: 'ready', choices: gameChoices } });
+                assert.deepEqual(prepared.editableFields.map(item => item.key), ['debug', key]);
+            } else {
+                assert.equal(observed.runtimeChoices, undefined);
+                assert.deepEqual(prepared.editableFields.map(item => item.key), ['debug']);
+            }
         }
     }
 });

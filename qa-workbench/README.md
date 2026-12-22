@@ -28,31 +28,43 @@ npm start
 ## 验证与打包
 
 ```sh
-npm run check
 npm run build
 npm test
-npm run test:smoke
-npm run test:regressions
-npm run test:prepared
-npm run test:queue
-npm run test:groups
 ```
 
-smoke 启动隔离数据目录中的真实 Electron 窗口。自动化部分使用明确标注的接口夹具，不操作产品；人工部分实际保存记录与复制附件。可用 `QA_SMOKE_EXECUTABLE` 指定打包后的 Electron 程序执行同一流程。
+`npm test` 无需启动桌面，覆盖宿主、领域逻辑、草稿、计划、备份和任务跟踪。宿主与领域测试读取编译产物，修改后先构建。
+
+需要验证开发版桌面交互时，构建后按场景选择入口。以下脚本只启动隐藏的开发版 Electron，使用临时数据和模拟插件，不启动成品或真实 Creator。
+
+- `npm run test:smoke` 覆盖人工记录与附件、备份恢复、通用集合、任务和人工补查。
+- `npm run test:queue` 覆盖通用队列的调序、交接、继续和移除插件后的归档回看。
+- `npm run test:studio` 覆盖 Creator V3 多版本和全平台构建。
+- 需要上述全部场景时，`npm run test:desktop` 会先重新构建，再串行运行这三个入口。
 
 ## 体验包
 
-在 macOS 或 Windows 的 `qa-workbench` 目录运行下列命令。将验收命令的路径换成打包输出的 ZIP。
+在 macOS 或 Windows 的 `qa-workbench` 目录运行下列命令。组包和默认包体核查均不启动桌面。将示例路径换成对应的输出 ZIP。
 
 ```sh
 npm ci
 npm run package:trial
-npm run test:packaged -- path/to/workbench.zip
+npm run test:packaged -- path/to/workbench.zip --expect-empty
 ```
 
-打包会在独立暂存目录按锁文件重新编译公共契约和工作台，使用锁定版本的 Electron 组装应用。`release/` 中每份 ZIP 有独立构建号，包含工作台、运行依赖、使用说明和 `build-info.json`。清单记录源码基线提交、实际构建输入摘要、平台、架构及签名状态。成品测试从该 ZIP 解压启动，并通过设置接入外部测试插件。
+Mac Apple 芯片还支持带 Creator 插件的配套包。
 
-macOS 默认生成带临时签名的本机验收包。使用团队的 Developer ID 和 `notarytool` 钥匙串配置时，设置 `QA_WORKBENCH_MAC_SIGN_IDENTITY` 和 `QA_WORKBENCH_MAC_NOTARY_PROFILE`，再显式执行 `npm run package:trial -- --notarize`。Windows 输出便携包，在 Windows 实机执行同一条成品测试命令。
+```sh
+npm run package:trial -- --bundle-plugins creator-build
+npm run test:packaged -- path/to/with-creator.zip --expect-creator
+```
+
+打包在独立暂存目录按锁文件重新编译公共契约和工作台，使用锁定版本的 Electron 组装应用。`release/` 中每份 ZIP 有独立构建号，包含工作台、运行依赖、使用说明和 `build-info.json`。清单记录源码基线提交、实际构建输入摘要、平台、架构及签名状态。
+
+`test:packaged` 默认只核对包体，包括 ZIP 摘要（有同名 `.sha256` 时比对）、内外清单、入口文件、契约、插件目录与配套依赖，以及 macOS 签名。省略类型参数时按清单识别。默认结果中 `packageCheck` 只表示包体核查结果，`launch`、`pluginSource`、`business` 均为 `not-run`。
+
+**仅在需要显示成品窗口时**，在对应核查命令末尾追加 `--launch`。包体核查通过后，从该 ZIP 的解压目录启动工作台，使用临时个人目录，核对实际程序、页面和插件来源。独立包启动一次，检查空目录和空插件列表。配套包启动三次，分别核对默认包内插件、已保存的同版本外置副本、从设置改回包内目录后重启的执行器及依赖路径。两种包均不执行模拟业务、真实 Creator 或构建任务，业务验收另行进行。
+
+macOS 默认生成带临时签名的本机验收包。使用团队的 Developer ID 和 `notarytool` 钥匙串配置时，设置 `QA_WORKBENCH_MAC_SIGN_IDENTITY` 和 `QA_WORKBENCH_MAC_NOTARY_PROFILE`，再显式执行 `npm run package:trial -- --notarize`。Windows 输出便携包，需在 Windows 实机分别核查包体与启动行为。
 
 ## 代码边界
 

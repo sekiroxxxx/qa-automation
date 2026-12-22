@@ -28,6 +28,7 @@ export function ExecutionPreview({
   start,
   startLabel = "开始执行",
   origins,
+  stableSource,
   actionHost,
   versioned,
 }: {
@@ -41,6 +42,7 @@ export function ExecutionPreview({
   start: () => void;
   startLabel?: string;
   origins?: BuildOrigins;
+  stableSource?: (id?: string) => string;
   actionHost?: HTMLElement | null;
   versioned?: VersionPreview;
 }) {
@@ -115,6 +117,8 @@ export function ExecutionPreview({
       <section
         className="execution-group-result review-group"
         key={g.groupId}
+        data-review-group={g.groupId}
+        tabIndex={-1}
         aria-label={g.title + " · 组合预览"}
       >
         <div className="review-group-head">
@@ -148,7 +152,12 @@ export function ExecutionPreview({
           return (
             <div className="review-member-values" key={member.instanceId}>
               <strong>{definition?.title || member.caseId}</strong>
-              {origins && (
+              {stableSource && (
+                <small className="studio-origin">
+                  {stableSource(g.targetItemId)}
+                </small>
+              )}
+              {!stableSource && origins && (
                 <small className="studio-origin">
                   {origins[member.instanceId]
                     ? "来自 " +
@@ -167,9 +176,13 @@ export function ExecutionPreview({
               <SelectedValues
                 member={member}
                 definition={definition}
-                keys={(g.targetItemId
-                  ? (scopedKeys.get(g.targetItemId) ?? keys)
-                  : keys)(member)}
+                keys={
+                  stableSource
+                    ? Object.keys(member.parameters)
+                    : (g.targetItemId
+                        ? (scopedKeys.get(g.targetItemId) ?? keys)
+                        : keys)(member)
+                }
               />
             </div>
           );

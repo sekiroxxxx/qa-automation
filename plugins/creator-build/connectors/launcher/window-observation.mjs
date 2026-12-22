@@ -1,0 +1,98 @@
+import { randomUUID } from 'node:crypto';
+import { deadline, withDeadline } from './common.mjs';
+import { controlOwners, observeDocument } from './observed-controls.mjs';
+
+// Observe the main editor and the possible local Builder window. An Editor 2
+// Builder can place its form in a child frame of that window.
+export function windowObservation(isEditorWindow, { childFrames = false, entries = () => [] } = {}) {
+  const key = '__creator_' + randomUUID().replaceAll('-', '');
+  const hooks = new WeakMap();
+  let humanEditing = false;
+  let started = false;
+  const protect = () => { humanEditing = true; };
+
+  function selected({ browser, page }) {
+    const candidates = browser.contexts().flatMap(context => context.pages()).filter(candidate =>
+      candidate === page || (!candidate.isClosed?.() && isEditorWindow(candidate.url())));
+    return candidates.map(candidate => ({ page: candidate, main: candidate === page,
+      root: candidate.mainFrame(), frames: childFrames ? candidate.frames().slice(1) : [] }));
+  }
+  async function read(frame, action = 'read') {
+    if (!frame || frame.isDetached?.()) return;
+    return withDeadline(() => frame.evaluate(observeDocument, { key, action }), deadline(1800), 'window-observation')
+      .catch(() => undefined);
+  }
+  async function inspectLocal(active, installing = false) {
+    const windows = selected(active);
+    const rows = await Promise.all(windows.map(async window => {
+      const root = await read(window.root, installing ? 'install' : 'read');
+      const children = await Promise.all(window.frames.map(frame => read(frame, installing ? 'install' : 'read')));
+      return [{ frame: window.root, state: root, required: window.main || root?.builder === true },
+        ...window.frames.map((frame, index) => ({ frame, state: children[index],
+          required: children[index]?.builder === true }))];
+    }));
+    const local = rows.flat();
+    for (const row of local) {
+      if (!installing && row.state?.tracked === false && row.state.ready) {
+        // Establish a guard for the current local document. The native quit
+        // flow remains responsible for its own save/confirmation handling.
+        row.state = await read(row.frame, 'install');
+        row.required ||= row.state?.builder === true;
+      }
+    }
+    return local;
+  }
+  async function registerContexts(active) {
+    const { browser, page } = active;
+    const owner = { key, protect, isEditorWindow: url => url === page.url() || isEditorWindow(url) };
+    for (const context of browser.contexts()) {
+      if (hooks.has(context)) continue;
+      const registrations = [];
+      hooks.set(context, registrations);
+      try {
+        // The script immediately returns on unrelated renderer documents.
+        // The binding reports only observed human input, without DOM history.
+        await withDeadline(async () => {
+          registrations.push(await context.exposeBinding(key, protect));
+          registrations.push(await context.addInitScript(observeDocument,
+            { key, action: 'init', entries: entries(page), childFrames }));
+        }, deadline(1800), 'window-observation');
+      } catch { /* The local live guard below still verifies the selected documents. */ }
+      controlOwners.set(context, owner);
+    }
+  }
+  return {
+    key,
+    async begin(active) {
+      await registerContexts(active);
+      if (!started) {
+        started = true;
+        await inspectLocal(active, true);
+      }
+    },
+    async inspect(active) {
+      await registerContexts(active);
+      const rows = await inspectLocal(active);
+      const reasons = [];
+      if (!rows.some(row => row.required) || rows.some(row => row.required && !row.state)) reasons.push('frame-unreadable');
+      if (rows.some(row => row.required && row.state && (!row.state.tracked || !row.state.ready))) reasons.push('document-loading');
+      if (rows.some(row => row.required && row.frame.isDetached?.())) reasons.push('frame-changed');
+      if (rows.some(row => row.state?.inputObserved)) protect();
+      if (humanEditing) reasons.push('input-observed');
+      const modified = rows.some(row => row.state?.modified);
+      if (modified) reasons.push('modified');
+      const loginPending = rows.some(row => row.state?.modalVisible);
+      if (loginPending) reasons.push('modal-visible');
+      const safeToClose = reasons.length === 0;
+      return { automationOwned: true, safeToClose, reasons, humanEditing: humanEditing || modified, loginPending };
+    },
+    async remove(active) {
+      for (const context of active.browser.contexts()) {
+        controlOwners.delete(context);
+        for (const hook of (hooks.get(context) || []).reverse()) await hook?.dispose().catch(() => {});
+        hooks.delete(context);
+      }
+      await Promise.all(selected(active).flatMap(window => [window.root, ...window.frames]).map(frame => read(frame, 'remove')));
+    },
+  };
+}

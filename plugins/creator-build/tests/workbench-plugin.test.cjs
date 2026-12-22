@@ -61,10 +61,16 @@ test('the Android tools preparation validates paths independently before acquiri
     const writes = [];
     let programQueries = 0;
     const Editor = {
+        Package: { getPackages: () => [{ name: 'android', info: { contributions: {
+            program: { properties: { androidSDK: {}, androidNDK: {} } },
+        } } }] },
         Profile: {
-            getConfig: async (_pkg, key) => preferences[key],
+            async getConfig(pkg, key, scope) {
+                assert.equal(pkg, 'android');
+                return scope === 'global' ? preferences[key] : null;
+            },
             async setConfig(pkg, key, value, scope) {
-                assert.equal(pkg, 'program');
+                assert.equal(pkg, 'android');
                 assert.equal(scope, 'global');
                 writes.push(key);
                 preferences[key] = value;
@@ -86,7 +92,9 @@ test('the Android tools preparation validates paths independently before acquiri
                     return structuredClone(await runInNewContext('(' + fn.toString() + ')(fields)', { Editor, fields }));
                 } } };
         },
-        async release() { released++; },
+        async release() {
+            if (++released === 2) throw new Error('private disconnect trace');
+        },
     } });
     const chain = (await plugin.describe()).chains.find(row => row.id === 'build');
     const action = chain.setupActions[0];
@@ -106,6 +114,13 @@ test('the Android tools preparation validates paths independently before acquiri
     assert.deepEqual(writes, ['androidSDK']);
     assert.equal(acquired, 1);
     assert.equal(released, 1);
+    const partial = await plugin.setupAction({ chainId: chain.id, actionId: action.id,
+        input: { ...target, sdkPath: 'relative-sdk', ndkPath: dir } });
+    assert.deepEqual(partial.items.map(item => item.values.status), ['failed', 'saved']);
+    assert.match(partial.message, /现场收尾失败/);
+    assert.doesNotMatch(JSON.stringify(partial), /private disconnect trace/);
+    assert.deepEqual(writes, ['androidSDK', 'androidNDK']);
+    assert.equal(released, 2);
 });
 
 test('an unconfirmed SDK write waits for Creator readback before allowing another tool write', async t => {
@@ -115,14 +130,21 @@ test('an unconfirmed SDK write waits for Creator readback before allowing anothe
     t.after(() => rm(dir, { recursive: true, force: true }));
     const paths = { androidSDK: '/old-sdk', androidNDK: '/old-ndk' };
     const writes = [];
+    const Editor = {
+        Package: { getPackages: () => [{ name: 'android', info: { contributions: {
+            program: { properties: { androidSDK: {}, androidNDK: {} } },
+        } } }] },
+        Profile: { getConfig: async (pkg, key, scope) =>
+            pkg === 'android' && scope === 'global' ? { path: paths[key] } : null },
+        Message: { request: async () => ({}) },
+    };
     const session = { version: '3.8.7', status: () => ({ state: 'connected' }),
         page: { async evaluate(fn, input) {
             if (typeof input === 'object') {
                 writes.push(input.key);
                 throw new Error('The renderer response was lost after sending the write');
             }
-            if (fn.toString().includes('query-program-info')) return {};
-            return { config: { path: paths[input] } };
+            return structuredClone(await runInNewContext('(' + fn.toString() + ')(input)', { Editor, input }));
         } } };
     const before = await readAndroidToolState(session);
     const result = await configureAndroidTools(session, { sdkPath: dir, ndkPath: dir });

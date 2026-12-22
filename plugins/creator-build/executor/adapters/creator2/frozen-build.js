@@ -71,8 +71,14 @@ function createBuildSession(projectPath, builder) {
         if (!registered.includes(platformId)) throw new Error('BUILD_PLATFORM_NOT_REGISTERED');
         const saved = await builder.preferences.get(platformId);
         const expected = Object.fromEntries(testCase.operations.map(({ binding, target }) => [binding.key, target]));
-        if (verifySaved && Object.entries(expected).some(([key, value]) => !isDeepStrictEqual(readFieldValue(saved, key), value))) {
-            throw new Error('BUILD_CONFIGURATION_CHANGED');
+        for (const [field, value] of Object.entries(expected)) {
+            const actual = readFieldValue(saved, field);
+            if (verifySaved && !isDeepStrictEqual(actual, value)) {
+                throw Object.assign(new Error('BUILD_CONFIGURATION_CHANGED: ' + field), { fieldIssue: {
+                    field, stage: 'before-submit', expected: value, actual,
+                    reason: '提交前读到的 Builder 保存值与本轮目标不一致',
+                } });
+            }
         }
         const mode = verifySaved ? saved['local.buildScriptsOnly'] : expected['local.buildScriptsOnly'] ?? saved['local.buildScriptsOnly'];
         if (mode === true) throw new Error('BUILD_MODE_UNSUPPORTED: scripts-only');
@@ -96,6 +102,8 @@ function createBuildSession(projectPath, builder) {
             if (linked) prepared = { platformId: 'openpaas', expected: {} };
             const terminal = isTerminalState(native.state) && !!api && isTerminalState(api.state);
             if (!matchesBuildPlatform(prepared, native.platform, native.builderPlatform)
+                || (api?.builderPlatform !== undefined && api.builderPlatform !== prepared.platformId)
+                || (api?.platform !== undefined && api.platform !== native.platform && api.platform !== prepared.platformId)
                 || (!linked && terminal && native.state === 'success' && !native.distPath)) {
                 throw new Error('BUILD_TASK_SCOPE_MISMATCH');
             }

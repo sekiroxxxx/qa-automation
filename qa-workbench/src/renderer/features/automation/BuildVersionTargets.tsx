@@ -4,11 +4,10 @@ import type {
   TaskDetail,
   TaskRequest,
 } from "@qa/automation-contracts";
-import type { ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { targetQueueRows } from "./TargetQueueResults";
 import { statusLabels } from "./presentation";
 import type { BuildTarget } from "./buildStudioModel";
-import "./buildVersionTargets.css";
 
 export function buildVersionRows(
   target: BuildTarget | undefined,
@@ -117,15 +116,35 @@ export function BuildTaskVersions({
   choose: (id: string) => void;
   invoke: (action: NonNullable<TaskDetail["actions"]>[number]) => void;
   busy: boolean;
-  summarize?: (row: BuildTaskVersion) => { status: string; project?: string };
+  summarize?: (row: BuildTaskVersion) => {
+    status: string;
+    project?: string;
+    fraction?: number;
+    conflict?: boolean;
+  };
   showReportedActions?: boolean;
 }) {
+  const [folded, fold] = useState(false);
+  const listId = useId();
   const lifecycle = detail.task.lifecycle;
   const active = lifecycle === "preparing" || lifecycle === "running";
   return (
     <section className="build-version-list" aria-label="本轮版本结果">
-      <h2>版本执行</h2>
-      <ol>
+      <div className="build-version-disclosure">
+        <button
+          type="button"
+          className="studio-rail-disclosure"
+          aria-expanded={!folded}
+          aria-controls={listId}
+          onClick={() => fold(!folded)}
+        >
+          <span aria-hidden="true">{folded ? "›" : "⌄"}</span>
+          <strong>本轮版本</strong>
+          <small>{rows.length} 项</small>
+          <small>{folded ? "展开队列" : "收起队列"}</small>
+        </button>
+      </div>
+      <ol id={listId}>
         {rows.map((row, index) => {
           const summary = summarize?.(row) ?? {
             project: versionProject(row.target),
@@ -133,7 +152,7 @@ export function BuildTaskVersions({
           };
           const project = summary.project;
           return (
-            <li key={row.id}>
+            <li key={row.id} hidden={folded && row.id !== selected}>
               <button
                 type="button"
                 aria-pressed={row.id === selected}
@@ -141,9 +160,11 @@ export function BuildTaskVersions({
               >
                 <strong>{versionLabel(row, index)}</strong>
                 <small
-                  data-result-status={versionValue(
-                    row.actual?.outcome ?? row.actual?.status,
-                  )}
+                  data-result-status={
+                    summary.conflict
+                      ? "failed"
+                      : versionValue(row.actual?.outcome ?? row.actual?.status)
+                  }
                 >
                   {summary.status}
                 </small>
@@ -151,6 +172,13 @@ export function BuildTaskVersions({
                   <small title={project}>
                     {project.split(/[\\/]/).filter(Boolean).at(-1)}
                   </small>
+                )}
+                {summary.fraction !== undefined && (
+                  <progress
+                    aria-label="当前构建进度"
+                    value={summary.fraction}
+                    max={1}
+                  />
                 )}
               </button>
               {row.id === selected && (active || showReportedActions) && (

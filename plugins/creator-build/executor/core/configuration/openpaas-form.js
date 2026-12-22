@@ -2,6 +2,7 @@
 
 const timeoutKeys = ['XMLHttpRequest', 'Websocket', 'uploadFile', 'downloadFile'];
 const uploadTimeoutKey = 'packages.openpaas.networkTimeout.uploadFile';
+const isSharedProvider = id => id === 'openpaas' || id === 'gi-openpaas';
 
 function readLegacyOpenPaasTimeout(options, field) {
     const value = options && Object.hasOwn(options, 'networkTimeout') ? options.networkTimeout : undefined;
@@ -38,4 +39,4 @@ function projectOpenPaasForm(schema, view) {
     networkTimeout.hidden = false;
 }
 
-module.exports = { projectOpenPaasForm, readLegacyOpenPaasTimeout, uploadTimeoutKey };
+module.exports = { projectOpenPaasForm, readLegacyOpenPaasTimeout, uploadTimeoutKey, isSharedProvider };

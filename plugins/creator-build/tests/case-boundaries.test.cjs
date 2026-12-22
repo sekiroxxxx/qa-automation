@@ -152,14 +152,17 @@ test('a legacy OpenPaaS timeout reads consistently before submission and from th
     assert.equal(receipt.parametersMatch, true);
 });
 
-test('an OpenPaaS selection with a stale saved ID must receive the native application confirmation', async () => {
-    const key = 'packages.openpaas.appid';
-    const platform = { categoryId: 'game', platformId: 'openpaas' };
+async function checkGameConfirmation(platformId) {
+    const key = 'packages.' + platformId + '.appid';
+    const platform = { categoryId: platformId.startsWith('gi-') ? 'gi' : 'game', platformId };
     const target = '1234567890123456789';
     const label = target + ' (Test Game)';
-    for (const confirms of [true, false]) {
+    for (const mode of ['missing','empty','stale','valid','no-event','wrong-context','unavailable']) {
         const page = new EventEmitter();
-        let saved = '9876543210987654321', selected = '请选择游戏', open = false, clicks = 0;
+        const prior = '9876543210987654321', oldLabel = prior + ' (Original)';
+        const initial = mode === 'missing' ? undefined : mode === 'empty' ? '' : prior;
+        const valid = mode === 'valid';
+        let saved = initial, selected = valid ? oldLabel : '请选择游戏', open = false, clicks = 0, restore;
         const control = {
             count: async () => 1, isVisible: async () => true, isEnabled: async () => true,
             getAttribute: async name => ({ id: 'game', 'aria-expanded': String(open), 'aria-controls': 'game-options' })[name],
@@ -172,37 +175,51 @@ test('an OpenPaaS selection with a stale saved ID must receive the native applic
             getAttribute: async name => name === 'role' ? 'listbox' : undefined,
             waitFor: async () => assert(open),
             getByRole(_role, options) {
-                if (options.includeHidden) return { evaluateAll: async () => [{ label: '新建游戏', enabled: true }, { label, enabled: true }] };
-                assert.equal(options.name, label);
+                if (options.includeHidden) return { evaluateAll: async () => [{ label: '新建游戏', enabled: true }, { label, enabled: true },
+                    ...(valid ? [{ label: oldLabel, enabled: true }] : [])] };
+                assert.equal(options.name, clicks ? oldLabel : label);
                 return { count: async () => 1, isEnabled: async () => true, async click() {
                     clicks++;
                     open = false;
-                    selected = label;
-                    saved = target;
-                    if (confirms) page.emit('console', { text: () => '[builder-ui][portal][env][service-apply]' });
+                    selected = options.name;
+                    saved = selected === label ? target : prior;
+                    if (mode !== 'no-event') page.emit('console', { text: () => '[builder-ui][portal][env][service-apply]' });
                 } };
             },
         };
         const operation = applyObservedCase({ testCase: { platform, requirements: [], operations: [
-            { purpose: key, binding: { key, controlId: 'game' }, before: '', target },
+            { purpose: key, binding: { key, controlId: 'game' }, before: valid ? prior : '', target },
         ] }, template: { [key]: { type: 'string', control: 'game' } }, identity: { adapter: 'creator3' },
         frame: { locator: selector => selector === '[id="game-options"]' ? list : control, page: () => page },
-        ownsForm: async () => true, api: async method => method === 'saved-fields' ? { [key]: saved } : true,
+        ownsForm: async () => true, api: async method => method === 'saved-fields' ? saved === undefined ? {} : { [key]: saved } : true,
+        gameState: async () => ({ state: 'ready', contextId: 'current', games: mode === 'unavailable' ? [] :
+            valid ? [prior,target] : [target], applied: mode === 'wrong-context' ? prior : saved }),
         waitFor: async predicate => { if (!await predicate()) throw new Error('NATIVE_APPLY_NOT_CONFIRMED'); },
-        onRecovery() {},
+        onRecovery(action) { restore = action; },
         });
-        if (confirms) {
+        if (mode === 'unavailable') {
+            await assert.rejects(operation, { code: 'OPENPAAS_GAME_UNAVAILABLE' });
+            assert.equal(clicks, 0);
+            continue;
+        }
+        if (!['no-event','wrong-context'].includes(mode)) {
             const result = await operation;
             assert.equal(result.saved[key], target);
             assert.deepEqual(result.operations[0].steps, [target]);
+            assert.deepEqual(await restore(), valid ? { status: 'passed' } : { status: 'retained', retainedFields: [key] });
+            assert.equal(saved, valid ? prior : target);
         } else {
             await assert.rejects(operation, error => error.message === 'NATIVE_APPLY_NOT_CONFIRMED'
                 && error.stopObservation === true && error.configuration.operations[0].steps.length === 0);
         }
-        assert.equal(clicks, 1);
+        assert.equal(clicks, valid ? 2 : 1);
         assert.equal(page.listenerCount('console'), 0);
     }
-});
+}
+for (const platformId of ['openpaas', 'zhongxing', 'gi-bytedance']) {
+    test(platformId + ' selection with a stale saved ID must receive the native application confirmation',
+        () => checkGameConfirmation(platformId));
+}
 
 test('successful Web tasks check their recorded output for a nonempty entry file', t => {
     const project = realpathSync(mkdtempSync(join(tmpdir(), 'creator-build-artifact-')));
@@ -313,3 +330,166 @@ test('an occupied case output path is reported before launching either applicati
     assert.match(result.stderr, /CASE_FILE_EXISTS/);
     assert.equal(readFileSync(file, 'utf8'), 'preserve these cases');
 });
+
+for (const adapter of ['creator2', 'creator3']) for (const diverged of [false, true]) {
+    test('R12: ' + adapter + ' later input refused, earlier saved field diverged=' + diverged, async () => {
+        const values = { first: 'old', second: 'old' };
+        let pending, firstRead = true, refused = false, readsAfterRefusal = 0;
+        const controls = Object.fromEntries(Object.keys(values).map(key => [key, {
+            filter() { return this; }, count: () => 1, isVisible: () => true, isEnabled: () => true,
+            inputValue: () => values[key],
+            async fill(value) {
+                if (key === 'second') {
+                    refused = true;
+                    throw Object.assign(new Error('blocked'), { inputRefused: true, stopObservation: true });
+                }
+                values[key] = value;
+            },
+            async press() {},
+        }]));
+        const keys = Object.keys(values);
+        await assert.rejects(applyObservedCase({
+            identity: { adapter }, ownsForm: () => true, page: { evaluate: async () => {} },
+            testCase: { platform: { platformId: 'web' }, requirements: [],
+                operations: keys.map(key => ({ binding: { key, controlId: key }, purpose: key, before: 'old', target: 'new' })) },
+            template: Object.fromEntries(keys.map(key => [key, { type: 'string', control: 'text' }])),
+            frame: { locator: selector => controls[selector.includes('first') ? 'first' : 'second'] },
+            waitFor: async check => assert.equal(await check(), true),
+            api(method) {
+                if (method === 'guard') return true;
+                if (refused) readsAfterRefusal++;
+                const result = { ...values };
+                if (values.first === 'new') {
+                    if (!firstRead && diverged) result.first = 'changed';
+                    firstRead = false;
+                }
+                return result;
+            },
+            beginWrite(write) { pending = write; },
+            finishWrite() { pending = undefined; },
+        }), { inputRefused: true });
+        assert.deepEqual(values, { first: 'new', second: 'old' });
+        assert.equal(!!pending, diverged);
+        if (adapter === 'creator2') assert.equal(readsAfterRefusal, 0);
+    });
+}
+
+for (const mode of ['passed', 'first-refused', 'second-refused', 'second-refused-diverged',
+    'second-disabled', 'second-disabled-diverged',
+    'diverged-at-refusal', 'read-failed-at-refusal', 'takeover-at-refusal', 'creator2-refused', 'creator2-refused-control-diverged',
+    'creator2-refused-takeover',
+    'second-restore-read-failed', 'lost-input', 'lost-saved', 'takeover', 'unconfirmed-application',
+    'derived-retained', 'derived-auto-restored', 'derived-control-refused']) {
+    test('R16: multi-field restoration with ' + mode, async () => {
+        const values = { first: 'old', second: 'old' };
+        const persisted = { ...values };
+        const writes = [], attempts = [];
+        const derived = mode.startsWith('derived-');
+        if (derived) persisted.remote = false;
+        let pending, restore, restoring, refused = false, readAfterSecond = 0, readsAfterRefusal = 0;
+        const controls = Object.fromEntries(Object.keys(values).map(key => [key, {
+            filter() { return this; }, count: () => 1, isVisible: () => true,
+            isEnabled() {
+                if (key !== 'first' || !restoring || !mode.startsWith('second-disabled')) return true;
+                assert.equal(persisted.second, 'old');
+                if (mode === 'second-disabled-diverged') persisted.second = 'changed';
+                return false;
+            },
+            inputValue: () => values[key],
+            async fill(value) {
+                attempts.push(key + '=' + value);
+                if (restoring && (key === 'second' && mode === 'first-refused' || key === 'first' &&
+                    ['second-refused', 'second-refused-diverged', 'unconfirmed-application', 'derived-retained', 'derived-auto-restored',
+                        'diverged-at-refusal', 'read-failed-at-refusal', 'takeover-at-refusal', 'creator2-refused',
+                        'creator2-refused-control-diverged', 'creator2-refused-takeover'].includes(mode))) {
+                    refused = true;
+                    if (mode === 'diverged-at-refusal') persisted.second = 'changed';
+                    if (mode === 'creator2-refused-control-diverged') values.second = 'changed';
+                    throw Object.assign(new Error('control refused'), { inputRefused: true, stopObservation: true });
+                }
+                values[key] = value;
+                writes.push(key + '=' + value);
+                if (restoring && key === 'first' && mode === 'lost-input')
+                    throw Object.assign(new Error('lost receipt'), { inputPerformed: true });
+            },
+            async press() {
+                if (restoring && key === 'first' && mode === 'lost-saved' ||
+                    !restoring && key === 'second' && mode === 'unconfirmed-application') return;
+                persisted[key] = values[key];
+                if (derived && key === 'second' && (!restoring || mode === 'derived-auto-restored'))
+                    persisted.remote = !restoring;
+            },
+        }]));
+        if (derived) controls.remote = {
+            filter() { return this; }, count: () => 1, isVisible: () => true, isEnabled: () => true,
+            isChecked: () => persisted.remote,
+            async setChecked() { throw Object.assign(new Error('locked'), { inputRefused: true, stopObservation: true }); },
+        };
+        const keys = Object.keys(values);
+        const options = {
+            identity: { adapter: mode.startsWith('creator2-') ? 'creator2' : 'creator3' }, ownsForm: () => true,
+            page: { evaluate: async () => {} },
+            testCase: { platform: { platformId: 'web' }, requirements: derived ? [{ after: 'second', key: 'remote', value: true, controlId: 'remote' }] : [],
+                operations: keys.map(key => ({ binding: { key, controlId: key }, purpose: key, before: 'old', target: 'new' })) },
+            template: Object.fromEntries(keys.map(key => [key, { type: 'string', control: 'text' }])),
+            frame: { locator: selector => controls[selector.match(/\[id="([^"]+)"\]/)[1]] },
+            waitFor: async check => { if (!await check()) throw new Error('saved not confirmed'); },
+            authorize() {
+                if (mode === 'takeover' && restoring && persisted.second === 'old') throw new Error('taken');
+                if (['takeover-at-refusal', 'creator2-refused-takeover'].includes(mode) && refused) throw new Error('taken');
+            },
+            api(method) {
+                if (method === 'guard') return true;
+                if (refused) {
+                    readsAfterRefusal++;
+                    if (mode === 'read-failed-at-refusal') throw new Error('read failed');
+                }
+                const result = { ...persisted };
+                if (restoring && writes.includes('second=old') && ++readAfterSecond > 1) {
+                    if (mode === 'second-refused-diverged') result.second = 'changed';
+                    if (mode === 'second-restore-read-failed') throw new Error('read failed');
+                }
+                return result;
+            },
+            beginWrite(write) {
+                const prior = pending;
+                pending = write;
+                return () => { if (pending === write) pending = prior; };
+            },
+            finishWrite() { pending = undefined; },
+            onRecovery(recover) { restore = recover; },
+            withRestore(action) { restoring = true; return action(); },
+        };
+        let restoration;
+        if (mode === 'unconfirmed-application') {
+            await assert.rejects(applyObservedCase(options), error => {
+                restoration = error.configurationRestoration;
+                return error.message === 'saved not confirmed';
+            });
+        } else {
+            await applyObservedCase(options);
+            assert.equal(pending, undefined);
+            restoration = await restore();
+        }
+        assert.equal(restoration.status, mode === 'passed' ? 'passed' : 'failed');
+        const expectedWrites = ['first=new', 'second=new'];
+        if (mode !== 'first-refused') expectedWrites.push('second=old');
+        if (['passed', 'lost-input', 'lost-saved', 'derived-control-refused'].includes(mode)) expectedWrites.push('first=old');
+        assert.deepEqual(writes, expectedWrites);
+        if (['passed', 'first-refused', 'second-refused', 'second-disabled', 'creator2-refused'].includes(mode) || derived) assert.equal(pending, undefined);
+        else assert.equal(pending.kind, 'restore');
+        if (mode === 'first-refused') assert.deepEqual(restoration.unrestoredFields, ['first', 'second']);
+        else if (['second-refused', 'second-disabled', 'derived-auto-restored', 'creator2-refused'].includes(mode)) assert.deepEqual(restoration.unrestoredFields, ['first']);
+        else if (mode === 'derived-retained') assert.deepEqual(restoration.unrestoredFields, ['first', 'remote']);
+        else if (mode === 'derived-control-refused') assert.deepEqual(restoration.unrestoredFields, ['remote']);
+        else assert.equal(restoration.unrestoredFields, undefined);
+        if (['second-refused-diverged', 'second-restore-read-failed', 'takeover'].includes(mode)) assert.ok(!attempts.includes('first=old'));
+        if (mode.startsWith('second-disabled')) {
+            assert.equal(restoration.inputRefused, true);
+            assert.ok(!attempts.includes('first=old'));
+        }
+        if (mode === 'takeover') assert.equal(readAfterSecond, 1);
+        if (mode === 'takeover-at-refusal' || mode.startsWith('creator2-')) assert.equal(readsAfterRefusal, 0);
+        if (['diverged-at-refusal', 'read-failed-at-refusal'].includes(mode)) assert.equal(readsAfterRefusal, 1);
+    });
+}

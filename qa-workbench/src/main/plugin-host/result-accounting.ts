@@ -341,8 +341,8 @@ export function accountResults(
   task: AutomationTask,
   scope?: ConfirmedScope,
   issue?: string,
+  final = hasFinalReport(task),
 ): AutomationTask {
-  const final = hasFinalReport(task);
   const problems = issue ? [issue] : [];
   if (scope?.automaticPlan)
     scope = discoveredScope(task, scope, problems, final);

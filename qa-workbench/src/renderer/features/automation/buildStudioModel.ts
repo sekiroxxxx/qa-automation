@@ -6,16 +6,21 @@ import {
   type CollectionMember,
   type PluginDescriptor,
 } from "@qa/automation-contracts";
-import { z } from "zod";
+import { creatorRetryPrefix } from "../../../domain/automation/buildReplay";
+import { promoteBuildTarget } from "../../../domain/automation/buildTargets";
+import type { BuildDraft } from "../../../domain/automation/buildDraft";
+export {
+  buildDraftSchema,
+  type BuildDraft,
+} from "../../../domain/automation/buildDraft";
 import type { SavedCollection } from "../../../domain/automation/collections";
 import {
   caseTargetRows,
   targetFingerprint,
   type TargetCaseDraft,
 } from "../../../domain/automation/targetDrafts";
-import { editorDraftSchema } from "./collectionDrafts";
 import {
-  creatorSettingsSchema,
+  defaultCreatorSettings as initialSettings,
   freshMaterialTarget,
   clearAgcApprovals,
   updateAutomaticMaterials,
@@ -28,14 +33,7 @@ export {
 
 export type BuildChain = PluginDescriptor["chains"][number];
 export type BuildTarget = Record<string, unknown>;
-export const sameCreatorTarget = (a: BuildTarget, b: BuildTarget) =>
-  [
-    "launchMode",
-    "dashboardPath",
-    "version",
-    "creatorPath",
-    "projectPath",
-  ].every((key) => a[key] === b[key]);
+export { sameCreatorTarget } from "../../../domain/automation/buildTargets";
 export const isCreatorBuild = (pluginId: string, chainId: string) =>
   pluginId === "creator-build" && chainId === "build";
 export const isBuildStudio = (pluginId: string, chainId: string) =>
@@ -49,7 +47,7 @@ export const legacyRoundKey = (pluginId: string, chainId: string) =>
 export const roundKey = (pluginId: string, chainId: string) =>
   legacyRoundKey(pluginId, chainId) +
   (isCreatorBuild(pluginId, chainId) ? ":v2" : "");
-export const creatorRetryPrefix = "creator-retry-";
+export { creatorRetryPrefix };
 export function buildRoundStorageKey(
   pluginId: string,
   chainId: string,
@@ -61,16 +59,6 @@ export function buildRoundStorageKey(
     ? key + ":" + roundId
     : key;
 }
-const originSchema = z.object({
-  label: z.string(),
-  parameters: z.record(z.string(), z.unknown()),
-});
-export const buildDraftSchema = editorDraftSchema.extend({
-  origins: z.record(z.string(), originSchema).optional(),
-  excluded: z.array(z.string()).optional(),
-  creatorSettings: creatorSettingsSchema.optional(),
-});
-export type BuildDraft = z.infer<typeof buildDraftSchema>;
 export type BuildOrigins = NonNullable<BuildDraft["origins"]>;
 export type BuildUnit = {
   id: string;
@@ -243,24 +231,41 @@ function appendTargetSelections(
       groups.push({ ...original, groupId, targetItemId, members });
     }
   }
-  if (
-    draft.collection.groups?.length ||
-    draft.collection.cases.length ||
-    draft.targetDrafts?.length
-  )
-    add(draft, false);
+  if (hasBuildContent(draft)) add(draft, false);
   add(saved, true);
   return {
     ...draft,
     collection: { ...draft.collection, cases: [], groups },
     caseTargets: descriptor,
     target: { [descriptor.itemsKey]: rows },
+    ...(draft.choices && {
+      choices: Object.fromEntries(
+        rows.map((row, index) => {
+          const id = String(row[descriptor.itemIdKey]);
+          return [
+            id,
+            draft.choices?.[id] ?? { checked: index === 0, source: "config" },
+          ];
+        }),
+      ),
+    }),
     targetDrafts,
     definitions: [],
     origins,
   };
 }
-export function loadBuildSelection(
+export function hasBuildContent(draft: BuildDraft) {
+  const rows = draft.caseTargets && draft.target[draft.caseTargets.itemsKey];
+  return !!(
+    draft.collection.groups?.length ||
+    draft.collection.cases.length ||
+    draft.stable ||
+    Object.values(draft.choices ?? {}).some((c) => c.binding) ||
+    draft.targetDrafts?.length ||
+    (Array.isArray(rows) && rows.length)
+  );
+}
+function mergeBuildSelection(
   draft: BuildDraft,
   saved: SavedCollection,
   append: boolean,
@@ -271,6 +276,15 @@ export function loadBuildSelection(
     base = draft.collection;
   if (incoming.chainId !== base.chainId || incoming.pluginId !== base.pluginId)
     throw new Error("请选择当前链路的集合");
+  if (!append && isCreatorBuild(base.pluginId, base.chainId)) {
+    draft = {
+      ...clearAgcApprovals(draft),
+      draftId: crypto.randomUUID(),
+      singleItem: undefined,
+      stable: undefined,
+      choices: undefined,
+    };
+  }
   if (append && incoming.revision !== base.revision)
     throw new Error("集合来源修订不同，请先在集合编辑中核对");
   if (append && (draft.caseTargets || saved.caseTargets)) {
@@ -281,6 +295,8 @@ export function loadBuildSelection(
         draft.caseTargets.itemIdKey !== descriptor.itemIdKey)
     )
       throw new Error("集合的目标描述不同，无法追加");
+    if (draft.singleItem && !draft.caseTargets)
+      draft = promoteBuildTarget(draft, descriptor);
     const next = appendTargetSelections(draft, saved, descriptor);
     return isCreatorBuild(base.pluginId, base.chainId)
       ? updateAutomaticMaterials(draft, next)
@@ -373,5 +389,26 @@ export function loadBuildSelection(
     origins,
     excluded: append ? draft.excluded : [],
     ...(dynamic && { definitions }),
+  };
+}
+
+export function loadBuildSelection(
+  draft: BuildDraft,
+  saved: SavedCollection,
+  append: boolean,
+  dynamic: boolean,
+  definitions: CaseDefinition[],
+): BuildDraft {
+  if (saved.stable) throw new Error("请从稳定用例库应用指定修订。");
+  const next = mergeBuildSelection(draft, saved, append, dynamic, definitions);
+  if (!isCreatorBuild(next.collection.pluginId, next.collection.chainId))
+    return next;
+  return {
+    ...next,
+    creatorSettings: {
+      ...initialSettings,
+      ...next.creatorSettings,
+      previewScope: "selected-groups",
+    },
   };
 }

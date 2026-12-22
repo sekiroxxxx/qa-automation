@@ -1,3 +1,5 @@
+import { previewTask, startTask } from "./taskRuntime";
+import { usePreviewScope } from "./useTasks";
 import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import type {
@@ -178,6 +180,12 @@ export function TargetQueuePanel({
   const [busy, setBusy] = useState(false),
     [error, setError] = useState("");
   const key = JSON.stringify(draft.draft);
+  const scope = usePreviewScope(
+    pluginId,
+    chain.id,
+    "target-queue:" + pluginId + ":" + chain.id,
+    key,
+  );
   useEffect(() => {
     setError("");
     setPreview(undefined);
@@ -211,20 +219,24 @@ export function TargetQueuePanel({
     void perform(async () => {
       setPreview(undefined);
       const requestId = crypto.randomUUID();
-      const plan = await window.qa.previewTask(pluginId, {
-        requestId,
-        title,
-        chainId: chain.id,
-        target,
-        collection: {
-          id: requestId,
+      const plan = await previewTask(
+        pluginId,
+        {
+          requestId,
           title,
-          pluginId,
           chainId: chain.id,
-          revision: chain.revision,
-          cases: [],
+          target,
+          collection: {
+            id: requestId,
+            title,
+            pluginId,
+            chainId: chain.id,
+            revision: chain.revision,
+            cases: [],
+          },
         },
-      });
+        scope(),
+      );
       if (mounted.current) setPreview({ key, plan });
     });
   }
@@ -232,7 +244,7 @@ export function TargetQueuePanel({
     if (!plan?.canStart) return;
     void perform(async () => {
       setPreview(undefined);
-      const task = await window.qa.startTask(pluginId, plan.id);
+      const task = await startTask(pluginId, plan);
       if (mounted.current) {
         if (onStarted) onStarted(task);
         else openTask({ pluginId: task.pluginId, taskId: task.id });

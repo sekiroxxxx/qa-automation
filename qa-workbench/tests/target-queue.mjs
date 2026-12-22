@@ -1,10 +1,8 @@
-import { chooseChain } from "./automation-navigation.mjs";
+import { launchWorkbench } from "./automation-navigation.mjs";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, copyFile, writeFile, rename } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { tmpdir } from "node:os";
-import electron from "electron";
-import { _electron } from "playwright-core";
 const root = await mkdtemp(join(tmpdir(), "qa-target-queue-")),
   pkgDir = join(root, "plugins", "sample");
 await mkdir(pkgDir, { recursive: true });
@@ -16,28 +14,11 @@ await copyFile(
   join(import.meta.dirname, "fixtures/target-queue.mjs"),
   join(pkgDir, "plugin.mjs"),
 );
-const launch = () =>
-  _electron.launch({
-    executablePath: process.env.QA_SMOKE_EXECUTABLE || electron,
-    args: process.env.QA_SMOKE_EXECUTABLE
-      ? []
-      : [resolve(import.meta.dirname, "..")],
-    env: {
-      ...process.env,
-      QA_DATA_DIR: join(root, "data"),
-      QA_PLUGINS_DIR: join(root, "plugins"),
-    },
-  });
-let app = await launch();
+let app = await launchWorkbench(root);
 try {
   let page = await app.firstWindow();
   page.setDefaultTimeout(8000);
   const button = (name) => page.getByRole("button", { name, exact: true });
-  const run = async () => {
-    await page.getByRole("button", { name: /自动化测试/ }).click();
-    await chooseChain(page, "sample-queue:verify");
-  };
-  await run();
   await page.getByText("读取可用目标", { exact: true }).first().click();
   await button("读取可用目标").click();
   await button("加入队列 · 样例 B").click();
@@ -47,14 +28,13 @@ try {
     "B",
   ]);
   await button("上移").last().click();
-  await button("上移").last().click();
   assert.deepEqual(await fields.evaluateAll((xs) => xs.map((x) => x.value)), [
-    "A",
     "B",
+    "A",
   ]);
   await button("预览接入队列").click();
   await button("开始接入").waitFor();
-  await fields.last().fill("B 调整");
+  await fields.first().fill("B 调整");
   assert.equal(await button("开始接入").count(), 0);
   await button("预览接入队列").click();
   await button("开始接入").click();
@@ -74,21 +54,27 @@ try {
   );
   await assert.rejects(
     page.evaluate(
-      async ({ ref, task }) =>
-        window.qa.taskAction(ref, {
-          requestId: crypto.randomUUID(),
-          actionId: "close",
-          targetId: task.requestedTarget.destinations[0].rowId,
-        }),
+      async ({ ref, task }) => {
+        const { host } = await window.qa.taskDetail(ref);
+        return window.qa.taskAction(
+          ref,
+          {
+            requestId: crypto.randomUUID(),
+            actionId: "close",
+            targetId: task.requestedTarget.destinations[0].rowId,
+          },
+          { hostId: host.hostId, requestId: task.requestId },
+        );
+      },
       { ref, task },
     ),
-    /过期|可用/,
+    /过期|可用|未开放该项操作/,
   );
   await row(1).getByRole("button", { name: "关闭此项" }).click();
   await row(1).getByText("已关闭", { exact: true }).waitFor();
   await app.close();
   await rename(pkgDir, join(root, "removed-package"));
-  app = await launch();
+  app = await launchWorkbench(root);
   page = await app.firstWindow();
   await page.getByRole("button", { name: /自动化测试/ }).click();
   await page.getByRole("button", { name: "测试记录", exact: true }).waitFor();
@@ -112,7 +98,10 @@ try {
     ref,
   );
   assert.equal(record.preview.plannedSubmissions, 0);
-  assert.equal(record.task.actualTarget.destinations[1].label, "B 调整");
+  assert.deepEqual(
+    record.task.actualTarget.destinations.map((item) => item.label),
+    ["B 调整", "A"],
+  );
   console.log(
     JSON.stringify({
       passed: true,

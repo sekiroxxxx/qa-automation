@@ -22,7 +22,6 @@ import {
 import { SchemaInput } from "../structured/SchemaInput";
 import { Dialog } from "../../components/Dialog";
 import { chooseFile } from "../../browserBridge";
-import "./automation.css";
 
 import { statusLabels, message } from "./presentation";
 import { commonScopes, ExecutionGroups } from "./ExecutionGroups";
@@ -35,6 +34,8 @@ import {
   type EditorDraft,
 } from "./collectionDrafts";
 import { CreatorBuildTarget } from "./CreatorBuildTarget";
+import { startTask } from "./taskRuntime";
+import { usePreviewScope } from "./useTasks";
 import { requestCollectionPreview } from "./previewCollection";
 
 export function CollectionEditor({
@@ -126,6 +127,7 @@ export function CollectionEditor({
     ? (draft.draft.definitions ?? chain.cases)
     : chain.cases;
   const key = JSON.stringify(draft.draft);
+  const previewScope = usePreviewScope(plugin.id, chain.id, storageKey, key);
   useEffect(() => {
     setError("");
   }, [key]);
@@ -187,6 +189,8 @@ export function CollectionEditor({
       collection,
       runtimeTarget,
       availableCases,
+      undefined,
+      previewScope(),
     );
     if (mounted.current) setPreview({ key, value, collection });
   }
@@ -342,8 +346,9 @@ export function CollectionEditor({
             start={() =>
               void perform(async () => {
                 setPreview(undefined);
-                const task = await window.qa.startTask(plugin.id, current.id);
-                openTask({ pluginId: task.pluginId, taskId: task.id });
+                const task = await startTask(plugin.id, current);
+                if (mounted.current)
+                  openTask({ pluginId: task.pluginId, taskId: task.id });
               })
             }
           />

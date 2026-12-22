@@ -1,21 +1,9 @@
-import {
-  caseSchema,
-  queueDescriptorSchema,
-  collectionSchema,
-  type Collection,
-} from "@qa/automation-contracts";
+import type { Collection } from "@qa/automation-contracts";
 import { z } from "zod";
 import { draftKeys, readDraft } from "../../components/useDraft";
 import type { SavedCollection } from "../../../domain/automation/collections";
-
-import { targetCaseDraftSchema } from "../../../domain/automation/targetDrafts";
-export const editorDraftSchema = z.object({
-  target: z.record(z.string(), z.unknown()),
-  collection: collectionSchema,
-  definitions: z.array(caseSchema).optional(),
-  caseTargets: queueDescriptorSchema.optional(),
-  targetDrafts: z.array(targetCaseDraftSchema).optional(),
-});
+import { editorDraftSchema } from "../../../domain/automation/buildDraft";
+export { editorDraftSchema };
 export type EditorDraft = z.infer<typeof editorDraftSchema>;
 export type CollectionRef = Pick<Collection, "id" | "pluginId" | "chainId">;
 

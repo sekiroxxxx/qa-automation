@@ -1,11 +1,29 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { access, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { parseArgs } from "node:util";
+import { treeDigest } from "../scripts/stage-trial-resources.mjs";
 
-const [archive] = process.argv.slice(2);
-if (!archive) throw new Error("用法：npm run test:packaged -- <体验包.zip>");
+const { positionals, values } = parseArgs({
+  allowPositionals: true,
+  options: {
+    "expect-creator": { type: "boolean" },
+    "expect-empty": { type: "boolean" },
+    launch: { type: "boolean" },
+  },
+});
+const [archive] = positionals;
+if (
+  !archive ||
+  positionals.length !== 1 ||
+  (values["expect-creator"] && values["expect-empty"])
+)
+  throw new Error(
+    "用法：npm run test:packaged -- <体验包.zip> [--expect-creator | --expect-empty] [--launch]",
+  );
 const { platform, arch } = process;
 if (platform !== "win32" && platform !== "darwin")
   throw new Error("请在对应平台验证体验包。");
@@ -13,6 +31,14 @@ if (platform !== "win32" && platform !== "darwin")
 const root = await mkdtemp(join(tmpdir(), "qa-workbench-release-"));
 try {
   const zip = resolve(archive);
+  const sha256 = createHash("sha256")
+    .update(await readFile(zip))
+    .digest("hex");
+  const recorded = await readFile(zip + ".sha256", "utf8").catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (recorded !== undefined)
+    assert.equal(recorded.trim().split(/\s+/)[0], sha256);
   if (platform === "darwin") {
     execFileSync("/usr/bin/ditto", ["-x", "-k", zip, root]);
   } else {
@@ -36,28 +62,73 @@ try {
       ? "QA Workbench.app/Contents/MacOS/QA-Workbench"
       : "QA-Workbench.exe";
   assert.equal(build.executable, executable);
+  const executablePath = join(directory, executable);
+  await access(executablePath);
+  const app = join(resources, "app");
+  assert.deepEqual(await readJson(join(app, "build-info.json")), build);
+  const pkg = await readJson(join(app, "package.json"));
+  assert.equal(pkg.version, build.version);
+  assert.equal(pkg.main, "dist-electron/main/index.js");
+  await access(join(app, pkg.main));
+  await access(join(app, "dist-electron/preload/index.cjs"));
+  await access(join(app, "dist/index.html"));
+  await access(join(directory, "使用说明.md"));
+  const plugins = join(resources, "plugins");
+  const bundled = build.bundledPlugins ?? [];
+  const creator = bundled.length > 0;
+  if (values["expect-creator"] || values["expect-empty"])
+    assert.equal(creator, !!values["expect-creator"], "交付包类型不符");
+  const expected = creator ? ["creator-build"] : [];
   assert.deepEqual(
-    await readJson(join(resources, "app", "build-info.json")),
-    build,
+    bundled.map((p) => p.id),
+    expected,
   );
-  assert.deepEqual(
-    await readdir(join(resources, "plugins")),
-    [],
-    "交付包的插件目录应为空",
-  );
+  assert.deepEqual(await readdir(plugins), expected);
+  const contract = join(resources, "app/node_modules/@qa/automation-contracts");
+  if (build.contractDistSha256 || creator) {
+    assert.equal(
+      await treeDigest(join(contract, "dist")),
+      build.contractDistSha256,
+    );
+    await access(join(contract, "dist/coordination.js"));
+  }
+  if (creator) {
+    assert.equal(platform, "darwin");
+    assert.equal(arch, "arm64");
+    const [info] = bundled;
+    const root = join(plugins, info.id);
+    assert.ok(typeof info.version === "string" && info.version.length > 0);
+    assert.equal(info.entry, "plugin/index.mjs");
+    assert.deepEqual(await readJson(join(root, "qa-plugin.json")), {
+      id: info.id,
+      entry: info.entry,
+    });
+    assert.equal(
+      (await readJson(join(root, "package.json"))).version,
+      info.version,
+    );
+    await access(join(root, info.entry));
+    const lock = await readJson(join(root, "package-lock.json"));
+    const pw = await readJson(
+      join(root, "node_modules/playwright-core/package.json"),
+    );
+    assert.equal(
+      pw.version,
+      lock.packages["node_modules/playwright-core"].version,
+    );
+    assert.equal(pw.version, info.dependencies["playwright-core"]);
+    assert.equal(await treeDigest(root, true), info.inputsSha256);
+    assert.equal(await treeDigest(root), info.filesSha256);
+    for (const file of [
+      "executor/index.mjs",
+      "connectors/launcher/index.mjs",
+      "connectors/launcher/dashboard-ownership.mjs",
+      "connectors/launcher/observed-controls.mjs",
+    ])
+      await access(join(root, file));
+  }
   assert.equal(
-    (
-      await readJson(
-        join(
-          resources,
-          "app",
-          "node_modules",
-          "@qa",
-          "automation-contracts",
-          "package.json",
-        ),
-      )
-    ).version,
+    (await readJson(join(contract, "package.json"))).version,
     build.contractVersion,
   );
   if (platform === "darwin") {
@@ -83,23 +154,32 @@ try {
     assert.equal(plist("QAWorkbenchBuildId"), build.buildId);
   }
 
-  const smoke = spawnSync(
-    process.execPath,
-    [join(import.meta.dirname, "smoke.mjs")],
-    {
-      stdio: "inherit",
-      env: { ...process.env, QA_SMOKE_EXECUTABLE: join(directory, executable) },
-    },
-  );
-  if (smoke.error) throw smoke.error;
-  assert.equal(smoke.status, 0, "从最终体验包启动的工作台冒烟应通过");
+  let launches;
+  if (values.launch) {
+    const { checkPackagedLaunch } = await import("./packaged-launch.mjs");
+    launches = await checkPackagedLaunch({
+      root,
+      executablePath,
+      resources,
+      creator: bundled[0],
+    });
+  }
   console.log(
     JSON.stringify({
       buildId: build.buildId,
+      sha256,
+      checksum: recorded === undefined ? "not-provided" : "matched",
+      bundledPlugins: bundled,
+      contractDistSha256: build.contractDistSha256,
       platform,
       arch,
       signing: build.signing,
-      passed: true,
+      signatureCheck: platform === "darwin" ? "verified" : "not-run",
+      packageCheck: "passed",
+      launch: launches ? "passed" : "not-run",
+      pluginSource: !launches ? "not-run" : creator ? "verified" : "empty",
+      launches,
+      business: "not-run",
     }),
   );
 } finally {

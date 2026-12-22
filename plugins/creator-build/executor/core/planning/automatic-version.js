@@ -1,7 +1,24 @@
 'use strict';
 
-const { preparationHold } = require('../execution/dispatch-order');
+const { noSubmission, preparationHold } = require('../execution/dispatch-order');
+const { notApplicable } = require('./platform-availability');
+const { activeQueueCode } = require('../evidence/history-checks');
 const { gameKey, gameDiagnostic } = require('../configuration/openpaas-game');
+
+// Only the live executor consumes this audit. A reason string alone cannot prove
+// that the observation left the editor, its preferences and the task queue safe.
+function observationEvidence(report) {
+    const { identity, buildSubmitted, tasks, restoration, navigationChanged, configurationPending, preserveWindow } = report;
+    if (['builder-opening', 'idle'].includes(report.startupAudit?.stage) && buildSubmitted === false && !tasks) return report.startupAudit;
+    if (noSubmission(report) && !configurationPending && !preserveWindow && !navigationChanged && !report.pageClosed &&
+        !report.catalogInterrupted && tasks?.idle === false && !tasks.scopeChanged && tasks.unchanged !== false &&
+        (tasks.busy || tasks.error === activeQueueCode))
+        return { stage: 'idle', identity, ...(tasks.busy === 'native' && { native: true }) };
+    if (report.beforeObservation && buildSubmitted === false) return { stage: 'connection', identity };
+    return { stage: 'observation', identity, buildSubmitted, tasks, restoration, navigationChanged, configurationPending, preserveWindow,
+        platformMap: report.platformMap, pageClosed: report.pageClosed, initialNavigation: report.initialNavigation,
+        catalogInterrupted: report.catalogInterrupted };
+}
 
 function prepareAutomaticVersion(report, { targetItemId, expectedTarget, makeExecution, stopped = false, holdReason }) {
     const hold = holdReason || preparationHold(report);
@@ -29,7 +46,7 @@ function prepareAutomaticVersion(report, { targetItemId, expectedTarget, makeExe
         const platform = { platformId, title, ...(categoryId && { categoryId }) };
         if (!row) {
             Object.assign(platform, { readiness: 'skipped', reason: reason || '发现中断，本平台未检查' });
-        } else if (row.status === 'unavailable' && row.reason === 'platform-hidden-on-os') {
+        } else if (row.status === 'unavailable' && notApplicable(row.reason)) {
             Object.assign(platform, { readiness: 'not-applicable', reason: row.reason });
         } else if (row.status !== 'read') {
             Object.assign(platform, { readiness: 'blocked', reason: row.reason || '未取得平台表单' });
@@ -42,7 +59,7 @@ function prepareAutomaticVersion(report, { targetItemId, expectedTarget, makeExe
                     preparedCases: [prepared], expectedTarget,
                 });
                 platform.readiness = 'ready';
-                const gameIssue = row.fieldDiagnostics?.find(field => field.key === gameKey);
+                const gameIssue = row.fieldDiagnostics?.find(field => field.game || field.key === gameKey);
                 if (gameIssue) platform.reason = '准备时 ' + gameDiagnostic(gameIssue.reason);
                 groups.push({ platformId, title, selection, execute });
             } catch (error) {
@@ -51,8 +68,11 @@ function prepareAutomaticVersion(report, { targetItemId, expectedTarget, makeExe
         }
         discovery.platforms.push(platform);
     }
-    return { targetItemId, identity: report.identity, discovery, groups, ...(hold && { holdReason: hold }),
+    return { targetItemId, identity: report.identity, discovery, groups, ...(hold && { holdReason: hold, audit: observationEvidence(report) }),
+        ...(report.diagnostics && { diagnostics: report.diagnostics }),
+        ...(report.consoleEvidence && { consoleEvidence: report.consoleEvidence }),
+        ...(report.detachOnly && { detachOnly: true }),
         ...(report.preserveWindow && { preserveWindow: true }) };
 }
 
-module.exports = { prepareAutomaticVersion };
+module.exports = { prepareAutomaticVersion, observationEvidence };

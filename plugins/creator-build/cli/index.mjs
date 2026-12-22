@@ -1,10 +1,16 @@
 #!/usr/bin/env node
+import { homedir } from 'node:os';
+import { executionEvidence } from '../executor/recovery.mjs';
+import { observationEvidence } from '../executor/core/planning/automatic-version.js';
 import { lstat, readFile, realpath, writeFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { CreatorSessions } from '../executor/session.mjs';
+import { writeJson } from '../executor/storage/json.mjs';
+import { submissionJournal } from '../executor/storage/submissions.mjs';
+import digest from '../executor/core/content-digest.js';
 import dispatch from '../executor/core/execution/dispatch-order.js';
 import { createCaseExecution, prepareCases } from '../executor/index.mjs';
 
@@ -13,6 +19,7 @@ const usage = [
     'creator-build prepare --creator <安装路径> --project <工程> --version <版本> [--platform <平台>] [--dashboard <Dashboard 路径>]',
     'creator-build execute --creator <安装路径> --project <工程> --version <版本> --cases <用例 JSON> [--dashboard <Dashboard 路径>]',
     'run 和 prepare 可重复指定 --platform，省略时读取当前 Builder 的全部平台。run 保存后等待 execute、execute close 或 quit。',
+    '执行时在用例文件旁的 .creator-runs/<本轮编号> 保存本轮确认、提交意图与原生回执。',
 ].join('\n');
 
 async function waitForExecution(file, signal, preparedCases, expectedTarget) {
@@ -44,7 +51,8 @@ async function waitForExecution(file, signal, preparedCases, expectedTarget) {
 const safePreparation = report => !report.preserveWindow && !dispatch.preparationHold(report) && report.status !== 'failed'
     && report.tasks?.idle === true && report.tasks.unchanged
     && ['passed', 'not-needed'].includes(report.restoration?.status);
-const safeExecution = report => report.tasks?.idle === true && !!report.execution && !dispatch.executionHold(report)
+const safeExecution = report => !report.detachOnly && !report.preserveWindow && report.tasks?.idle === true
+    && !!report.execution && !dispatch.executionHold(report)
     && !report.execution.cases.some(row => row.preserveWindow);
 const readCases = async file => JSON.parse(await readFile(file, 'utf8'));
 
@@ -67,7 +75,8 @@ async function main() {
         creator: { type: 'string' }, project: { type: 'string' }, version: { type: 'string' },
         platform: { type: 'string', multiple: true }, cases: { type: 'string' }, dashboard: { type: 'string' },
     } });
-    if (!['run', 'prepare', 'execute'].includes(command) || !values.creator || !values.project || !values.version?.startsWith('3.')
+    if (!['run', 'prepare', 'execute'].includes(command) || !values.creator || !values.project ||
+        !/^[23]\.\d+\.\d+(?:[-+].*)?$/.test(values.version || '')
         || (command === 'execute' && (values.platform || !values.cases))
         || (command === 'run' && !values.cases) || (command === 'prepare' && values.cases)) throw new Error(usage);
 
@@ -77,76 +86,113 @@ async function main() {
         version: values.version, launchMode: values.dashboard ? 'dashboard' : 'direct',
         ...(values.dashboard && { dashboardPath: resolve(values.dashboard) }),
     };
-    const standalone = command === 'execute' && createCaseExecution(await readCases(values.cases), { expectedTarget: target });
+    const input = command === 'execute' && await readCases(values.cases);
+    const standalone = command === 'execute' && createCaseExecution(input, { expectedTarget: target });
     const abort = new AbortController();
     const stop = () => abort.abort();
     process.on('SIGINT', stop);
     process.on('SIGTERM', stop);
-    const sessions = new CreatorSessions();
+    const outputDirectory = values.cases && join(dirname(resolve(values.cases)), '.creator-runs');
+    const sessions = new CreatorSessions({ dataDirectory: join(homedir(), '.creator-build', 'cli'), outputDirectory });
     let session, report, preparation;
     let cleanup = 'disconnect';
-    const runOptions = {
-        signal: abort.signal,
-        onProgress: status => console.error(JSON.stringify(status)),
-    };
-    try {
-        session = await sessions.acquire(target, randomUUID());
-        if (abort.signal.aborted) throw new Error('RUN_STOP_REQUESTED');
-        if (command === 'execute') {
-            report = await standalone(session, runOptions);
-            if (safeExecution(report)) cleanup = 'handoff';
-        } else {
-            report = await prepareCases(session, { platformIds: values.platform, signal: abort.signal });
-            if (safePreparation(report)) cleanup = 'close';
-            if (command === 'run' && cleanup === 'close' && report.cases.length) {
-                const preparedCases = report.cases;
-                preparation = {
-                    status: report.status, identity: report.identity, tasks: report.tasks, session: session.status(),
-                    platforms: report.platforms.map(({ id, status, reason }) => ({ id, status, reason })),
-                };
-                await writeFile(values.cases, JSON.stringify(report, null, 2) + '\n', { flag: 'wx' });
-                cleanup = 'disconnect';
-                const decision = await waitForExecution(values.cases, abort.signal, preparedCases, target);
-                if (!decision || abort.signal.aborted) report = { ...report, status: 'stopped' };
-                else {
-                    await session.connect();
-                    report = await decision.execute(session, runOptions);
-                    const selected = new Set(decision.edited.cases.map(row => row.platform.platformId));
-                    for (const platform of preparation.platforms) platform.selected = selected.has(platform.id);
-                    if (preparation.status === 'partial' && report.status === 'passed') report.status = 'partial';
-                    if (safeExecution(report)) cleanup = decision.cleanup;
+    const taskId = randomUUID();
+    let evidenceDirectory, audit;
+    async function execute(run, cases) {
+        const requestId = randomUUID(), previewId = randomUUID();
+        const directory = join(outputDirectory, taskId);
+        sessions.lifecycle.stage('execution', { requestId });
+        const items = cases.cases.map(({ platform }, i) => ({
+            id: 'item-' + i, instanceId: 'row-' + i, caseId: platform.categoryId + '.' + platform.platformId,
+            target: platform.platformId,
+        }));
+        await writeJson(directory, 'admission.json', { requestId, previewId, taskId, target, items,
+            caseDigest: digest.contentDigest(cases.cases) }, { immutable: true });
+        evidenceDirectory = directory;
+        const callbacks = submissionJournal({ directory, taskId, requestId, previewId, writeJson, signal: abort.signal,
+            onEvidence(kind, submissionPath) {
+                sessions.lifecycle.stage(kind === 'intent' ? 'submission-intent' : 'submission',
+                    { submissionPath, dispatch: kind === 'intent' ? 'unknown' : 'submitted' });
+            },
+            onFailure: () => abort.abort() })({
+            items, verify() {
+                const status = session.status();
+                if (status.state !== 'connected' || status.actualVersion !== target.version || status.projectPath !== target.projectPath)
+                    throw new Error('提交前 Creator 版本、工程或连接已变化');
+            },
+        });
+        return run(session, { signal: abort.signal, ...callbacks, onProgress: status => console.error(JSON.stringify(status)) });
+    }
+    async function perform() {
+        try {
+            session = await sessions.acquire(target, taskId, { signal: abort.signal });
+            if (abort.signal.aborted) throw new Error('RUN_STOP_REQUESTED');
+            if (command === 'execute') {
+                report = await execute(standalone, input);
+                if (safeExecution(report)) cleanup = 'handoff';
+            } else {
+                report = await prepareCases(session, { platformIds: values.platform, signal: abort.signal });
+                if (safePreparation(report)) cleanup = 'close';
+                if (command === 'run' && cleanup === 'close' && report.cases.length) {
+                    const preparedCases = report.cases;
+                    preparation = {
+                        status: report.status, identity: report.identity, tasks: report.tasks, session: session.status(),
+                        platforms: report.platforms.map(({ id, status, reason }) => ({ id, status, reason })),
+                    };
+                    await writeFile(values.cases, JSON.stringify(report, null, 2) + '\n', { flag: 'wx' });
+                    cleanup = 'disconnect';
+                    const decision = await waitForExecution(values.cases, abort.signal, preparedCases, target);
+                    if (!decision || abort.signal.aborted) report = { ...report, status: 'stopped' };
+                    else {
+                        await session.connect();
+                        report = await execute(decision.execute, decision.edited);
+                        const selected = new Set(decision.edited.cases.map(row => row.platform.platformId));
+                        for (const platform of preparation.platforms) platform.selected = selected.has(platform.id);
+                        if (preparation.status === 'partial' && report.status === 'passed') report.status = 'partial';
+                        if (safeExecution(report)) cleanup = decision.cleanup;
+                    }
                 }
             }
-        }
-    } catch (error) {
-        session ||= error.session;
-        if (command === 'prepare' && error.stage === 'builder-startup' && error.outcome === 'blocked') cleanup = 'close';
-        report = { status: error.outcome === 'stopped' ? 'stopped' : 'failed',
-            error: error.message, stage: error.stage, outcome: error.outcome };
-    }
-    if (preparation) report.preparation = preparation;
-    if (session) {
-        try {
-            if (cleanup === 'close') report.session = await sessions.closeCurrent();
-            else if (cleanup === 'handoff') report.session = await sessions.handoff() ?? session.status();
-            else report.session = await sessions.release();
         } catch (error) {
-            report.session = session.status();
-            report.sessionError = error.message;
-            report.status = 'failed';
+            session ||= error.session;
+            audit = error.startupAudit;
+            if (!error.preserve && command === 'prepare' && error.stage === 'builder-startup' && error.outcome === 'blocked') cleanup = 'close';
+            report = { status: error.outcome === 'stopped' ? 'stopped' : 'failed',
+                error: error.message, stage: error.stage, outcome: error.outcome };
+        }
+        if (preparation) report.preparation = preparation;
+        if (evidenceDirectory) report.evidenceDirectory = evidenceDirectory;
+        if (session) {
+            try {
+                if (cleanup === 'close') report.session = await sessions.closeCurrent();
+                else if (cleanup === 'handoff') report.session = await sessions.handoff() ?? session.status();
+                else {
+                    const hold = audit ? report.error : report.tasks && (evidenceDirectory
+                        ? dispatch.executionHold(report) : dispatch.preparationHold(report));
+                    report.session = await sessions.release(hold, audit ?? (hold && (evidenceDirectory
+                        ? executionEvidence(report) : observationEvidence(report))));
+                }
+            } catch (error) {
+                report.session = session.status();
+                report.sessionError = error.message;
+                report.status = 'failed';
+            }
+        }
+        if (sessions.dashboard) {
+            try {
+                const close = report.session?.state === 'closed' || (!session && report.outcome === 'blocked');
+                const dashboard = await sessions.finishDashboard(!close);
+                if (close) report.dashboard = dashboard;
+            }
+            catch (error) {
+                report.dashboardError = error.message;
+                report.status = 'failed';
+            }
         }
     }
-    if (sessions.dashboard) {
-        try {
-            const close = report.session?.state === 'closed' || (!session && report.outcome === 'blocked');
-            const dashboard = await sessions.finishDashboard(!close);
-            if (close) report.dashboard = dashboard;
-        }
-        catch (error) {
-            report.dashboardError = error.message;
-            report.status = 'failed';
-        }
-    }
+    await sessions.lifecycle.run('cli-' + taskId, perform, { kind: 'cli', taskId });
+    const issues = sessions.lifecycle.snapshot();
+    if (issues.length) report.lifecycle = issues;
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
     console.log(JSON.stringify(report, null, 2));

@@ -18,7 +18,10 @@ class UiError extends Error {
 }
 function redactEvidence(value, secrets = [], seen = new Set()) {
     if (typeof value === 'string') {
-        let text = value.replace(/(\b(?:authorization|password|token|secret|xxteaKey)\s*[:=]\s*)[^\s,;&]+/gi, '$1<private-material>');
+        let text = value
+            .replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/gi, '<private-material>')
+            .replace(/\b(?:Bearer|Basic)\s+[^\s,;"']+/gi, '<private-material>')
+            .replace(/(\b(?:authorization|cookie|set-cookie|password|passphrase|(?:access|refresh|id)?[_-]?token|(?:client[_-]?)?secret|private[_-]?key|api[_-]?key|xxteaKey|contextSignature)["']?\s*[:=]\s*)[^\r\n]*/gi, '$1<private-material>');
         for (const secret of secrets) if (typeof secret === 'string' && secret) text = text.split(secret).join('<private-material>');
         return text;
     }

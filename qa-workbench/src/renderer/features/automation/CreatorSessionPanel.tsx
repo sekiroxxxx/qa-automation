@@ -1,12 +1,16 @@
 import { DashboardReadStatus } from "./BuildEnvironment";
-import { useEffect, useState, useRef } from "react";
+import { useTask } from "./useTasks";
+import { taskObserver } from "./taskRuntime";
+import { refOf } from "./taskStatus";
+import { SessionControls, type SessionOwner } from "./SessionControls";
+import { matchesBuildTarget } from "./taskStatus";
 import type { ReactNode } from "react";
-import type { AutomationTask, TaskDetail } from "@qa/automation-contracts";
+import type { AutomationTask } from "@qa/automation-contracts";
 import { sameCreatorTarget, type BuildTarget } from "./buildStudioModel";
 import { targetQueueRows } from "./TargetQueueResults";
 import { buildTaskVersions, BuildVersionFacts } from "./BuildVersionTargets";
 import { BuildProgressPanel } from "./BuildProgress";
-import { creatorVersionProgress } from "./automaticBuildProgress";
+import { versionProgress } from "./CreatorResults";
 
 const sessionStates: Record<string, string> = {
   pending: "排队中",
@@ -213,78 +217,15 @@ function SessionQueue({
   task: AutomationTask;
   visible: boolean;
 }) {
-  const [detail, setDetail] = useState<TaskDetail>();
-  const [readError, setReadError] = useState("");
-  const [error, setError] = useState(""),
-    [busy, setBusy] = useState(false),
-    [revision, refresh] = useState(0);
-  const pending = useRef(false);
-  useEffect(() => {
-    if (!visible) return;
-    let live = true;
-    let timer: ReturnType<typeof setTimeout>;
-    async function read() {
-      try {
-        const d = await window.qa.taskDetail({
-          pluginId: task.pluginId,
-          taskId: task.id,
-        });
-        if (!live) return;
-        setDetail(d);
-        setReadError("");
-        if (["preparing", "running", "stopping"].includes(d.task.lifecycle))
-          timer = setTimeout(read, 1200);
-      } catch (e) {
-        if (live) {
-          setReadError(e instanceof Error ? e.message : String(e));
-          timer = setTimeout(read, 2000);
-        }
-      }
-    }
-    void read();
-    return () => {
-      live = false;
-      clearTimeout(timer);
-    };
-  }, [visible, task.pluginId, task.id, task.requestId, revision]);
-  async function invoke(action?: NonNullable<TaskDetail["actions"]>[number]) {
-    if (pending.current) return;
-    pending.current = true;
-    setBusy(true);
-    setError("");
-    const ref = { pluginId: task.pluginId, taskId: task.id };
-    try {
-      if (action)
-        await window.qa.taskAction(ref, {
-          requestId: crypto.randomUUID(),
-          actionId: action.id,
-          targetId: action.targetId,
-        });
-      else await window.qa.stopTask(ref);
-      setDetail((last) => last && { ...last, actions: [] });
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      pending.current = false;
-      setBusy(false);
-      refresh((n) => n + 1);
-    }
-  }
+  const { detail, canAct, canStop, error, actionError, invoke, refresh } =
+    useTask(refOf(task), visible);
   const current = detail?.task ?? task;
-  const active =
-    !readError &&
-    (current.lifecycle === "preparing" || current.lifecycle === "running");
   const commands = (id?: string) =>
-    active &&
+    canAct &&
     detail?.actions
       ?.filter((a) => a.targetId === id)
       .map((a) => (
-        <button
-          type="button"
-          key={a.id}
-          disabled={busy}
-          onClick={() => void invoke(a)}
-        >
+        <button type="button" key={a.id} onClick={() => invoke(a)}>
           {a.title}
         </button>
       ));
@@ -292,21 +233,18 @@ function SessionQueue({
     <>
       <CreatorTaskTargets
         task={current}
-        lastKnown={!!readError}
+        lastKnown={!!error || detail?.host?.source === "last-known"}
         controls={(id) => (
           <div className="queue-scene-controls">{commands(id)}</div>
         )}
       />
       <div className="queue-scene-controls">
         {commands()}
-        {active && detail && (
-          <button disabled={busy} onClick={() => void invoke()}>
-            结束本轮
-          </button>
-        )}
+        {canStop && <button onClick={() => invoke()}>结束本轮</button>}
+        {error && <button onClick={() => void refresh()}>重新核对</button>}
       </div>
-      {readError && <p role="alert">{readError}</p>}
       {error && <p role="alert">{error}</p>}
+      {actionError && <p role="alert">{actionError}</p>}
     </>
   );
 }
@@ -314,6 +252,11 @@ function SessionQueue({
 export function DashboardSessionPanel({
   target,
   collectionId,
+  draftId,
+  bindingRev,
+  preparationRef,
+  preparationNotice,
+  onPreparationEnded,
   targetItemId,
   preparation,
   visible,
@@ -323,6 +266,11 @@ export function DashboardSessionPanel({
 }: {
   target: BuildTarget;
   collectionId: string;
+  draftId?: string;
+  bindingRev?: number;
+  preparationRef?: SessionOwner;
+  preparationNotice?: string;
+  onPreparationEnded?: (status: string) => void;
   targetItemId?: string;
   preparation?: BuildTarget;
   visible: boolean;
@@ -336,48 +284,41 @@ export function DashboardSessionPanel({
     !tasks.some((t) => t.id === recent.id && t.pluginId === recent.pluginId)
       ? [recent, ...tasks]
       : tasks;
-  const versionByTask = new Map(
-    candidates.flatMap((task) => {
-      if (
-        task.pluginId !== "creator-build" ||
-        task.chainId !== "build" ||
-        task.collectionId !== collectionId ||
-        !targetItemId
-      )
-        return [];
-      const version = buildTaskVersions(task).find(
-        (row) => row.id === targetItemId,
-      );
-      return version ? [[task, version] as const] : [];
-    }),
-  );
-  const active = candidates.filter((t) => {
-    if (
-      (target.launchMode === "dashboard" && !path) ||
-      t.pluginId !== "creator-build" ||
-      (t.requestId !== recent?.requestId &&
-        !["preparing", "running", "stopping"].includes(t.lifecycle))
-    )
+  const currentBuild = (task: AutomationTask) => {
+    if (task.chainId !== "build" || task.pluginId !== "creator-build")
       return false;
+    const planned = task.caseTargets
+      ? buildTaskVersions(task).find((row) => row.id === targetItemId)?.target
+      : task.requestedTarget;
+    if (!planned || !sameCreatorTarget(planned, target)) return false;
+    const observed = taskObserver.get(refOf(task));
+    return matchesBuildTarget({
+      task,
+      detail: observed.detail,
+      collectionId,
+      draftId,
+      targetItemId,
+      bindingRev,
+    });
+  };
+  const active = candidates.filter((t) => {
+    if (t.pluginId !== "creator-build") return false;
     if (recent && t.id === recent.id && t.requestId === recent.requestId)
       return true;
-    if (t.caseTargets) return versionByTask.has(t);
-    const targets = t.targetQueue
-      ? targetQueueRows(t.requestedTarget, t.targetQueue.itemsKey)
-      : [t.requestedTarget];
-    return targets.some((row) =>
-      target.launchMode === "dashboard"
-        ? row.launchMode === "dashboard" && row.dashboardPath === path
-        : sameCreatorTarget(row, target),
+    if (!["preparing", "running", "stopping"].includes(t.lifecycle))
+      return false;
+    if (t.chainId === "build") return currentBuild(t);
+    if (!t.targetQueue) return false;
+    return targetQueueRows(t.requestedTarget, t.targetQueue.itemsKey).some(
+      (row) =>
+        target.launchMode === "dashboard"
+          ? !!path &&
+            row.launchMode === "dashboard" &&
+            row.dashboardPath === path
+          : sameCreatorTarget(row, target),
     );
   });
-  const current = active.some(
-    (t) =>
-      versionByTask.has(t) ||
-      (!t.targetQueue &&
-        t.collectionId === collectionId &&
-        sameCreatorTarget(t.requestedTarget, target)),
-  );
+  const current = active.some(currentBuild);
   return (
     <section
       id="dashboard-session-panel"
@@ -400,16 +341,34 @@ export function DashboardSessionPanel({
         </code>
       </div>
       {target.launchMode === "dashboard" && <DashboardReadStatus path={path} />}
-      {!current && preparation && (
+      {((!current && preparation) || preparationRef || preparationNotice) && (
         <>
           <h4>获取用例时的回报</h4>
-          <ol>
-            <TargetRow target={target} actual={preparation} />
-          </ol>
+          {!current && preparation && (
+            <>
+              <small>上次观察，仅供参考</small>
+              <ol>
+                <TargetRow target={target} actual={preparation} />
+              </ol>
+            </>
+          )}
+          {preparationNotice && (
+            <small role="status">{preparationNotice}</small>
+          )}
+          {preparationRef && visible && targetItemId && (
+            <SessionControls
+              owner={preparationRef}
+              targetItemId={targetItemId}
+              onEnded={onPreparationEnded}
+            />
+          )}
         </>
       )}
       {active.map((t) => {
-        const version = versionByTask.get(t);
+        const version = t.caseTargets
+          ? buildTaskVersions(t).find((row) => row.id === targetItemId)
+          : undefined;
+        const readError = taskObserver.get(refOf(t)).error;
         return (
           <section key={t.id}>
             <button
@@ -425,7 +384,7 @@ export function DashboardSessionPanel({
                   actual={version.actual}
                 />
                 <BuildProgressPanel
-                  progress={creatorVersionProgress({ task: t }, version, "")}
+                  progress={versionProgress({ task: t }, version, readError)}
                 />
               </>
             ) : t.targetQueue ? (

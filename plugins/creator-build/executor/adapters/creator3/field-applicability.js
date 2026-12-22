@@ -27,7 +27,7 @@ function schemaFormFields(schema, definition) {
     visit(schema.common, []);
     if (!schema.platformOptions || !Array.isArray(schema.platformOptions.plugins)) throw new Error('FORM_SCHEMA_UNAVAILABLE');
     for (const plugin of schema.platformOptions.plugins)
-        visit(plugin, ['packages', plugin.pluginId], plugin.builtin === true && Boolean(plugin.views?.length));
+        visit(plugin, ['packages', plugin.builderTarget || plugin.pluginId], plugin.builtin === true && Boolean(plugin.views?.length));
     return fields;
 }
 module.exports = { fieldControlId, schemaFormFields };

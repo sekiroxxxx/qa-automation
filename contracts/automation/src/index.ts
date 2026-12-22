@@ -1,4 +1,16 @@
 import { z } from "zod";
+import {
+  archiveStateSchema,
+  diagnosticSchema,
+  identifierSchema as id,
+  instanceRefSchema,
+  reportStateSchema,
+  sessionRefSchema,
+  targetUsesSchema,
+  type DraftScope,
+  type StartResolution,
+} from "./coordination.js";
+export * from "./coordination.js";
 
 export type ParameterSchema = {
   type?: string;
@@ -19,7 +31,6 @@ export type ParameterSchema = {
   pattern?: string;
   "x-reference"?: string;
 };
-const id = z.string().regex(/^[a-zA-Z0-9][\w.-]{0,199}$/);
 const text = z.string();
 const values = z.record(z.string(), z.unknown());
 const schema = values as z.ZodType<ParameterSchema>;
@@ -62,23 +73,59 @@ export const prepareCasesRequestSchema = z
   })
   .refine(hasPreparationIdentityPair, "按项目准备必须关联版本项和请求编号");
 export type PrepareCasesRequest = z.infer<typeof prepareCasesRequestSchema>;
+// Evidence only. Commands must be checked against the current host and operation.
+export const lifecycleObservationSchema = z.object({
+  operationId: text.min(1),
+  requestId: text.optional(),
+  taskId: text.optional(),
+  targetItemId: text.optional(),
+  stage: text.min(1),
+  probe: text.optional(),
+  version: text.optional(),
+  projectPath: text.optional(),
+  pid: z.number().int().positive().optional(),
+  elapsedMs: z.number().nonnegative().optional(),
+  historical: z.boolean().optional(),
+  dispatch: z.enum(["not-opened", "open-issued", "not-submitted", "submitted", "unknown"]).optional(),
+  scope: z.enum(["project", "shared"]).optional(),
+  reason: text.optional(),
+  detail: text.optional(),
+  recovery: text.optional(),
+  actions: z.array(z.enum(["recheck", "stop"])),
+});
+export type LifecycleObservation = z.infer<typeof lifecycleObservationSchema>;
 export const prepareCasesResultSchema = z
   .object({
     ...preparationIdentity,
-    dispatchHold: z.object({ reason: text.min(1) }).optional(),
+    sessionRef: sessionRefSchema.optional(),
+    instanceRef: instanceRefSchema.optional(),
+    dispatchHold: z.object({ reason: text.min(1), lifecycle: lifecycleObservationSchema.optional() }).optional(),
     status: z.enum(["ready", "partial", "failed"]),
     actualTarget: values.optional(),
     definitions: z.array(caseSchema),
     diagnostics: z.array(
-      z.object({
+      diagnosticSchema.partial({ code: true }).extend({
         targetId: text.optional(),
-        status: z.enum(["blocked", "not-applicable", "unknown"]),
         reason: text.min(1),
       }),
     ),
   })
   .refine(hasPreparationIdentityPair, "按项目准备回报必须关联版本项和请求编号")
   .superRefine((result, ctx) => {
+    if ((result.sessionRef || result.instanceRef) && !result.requestId)
+      ctx.addIssue({ code: "custom", message: "现场引用缺少取例请求及目标项" });
+    if (result.sessionRef && result.instanceRef)
+      ctx.addIssue({ code: "custom", message: "业务取例引用与实例管理引用不能混用" });
+    if (result.sessionRef && result.status === "failed")
+      ctx.addIssue({ code: "custom", message: "失败取例不得签发业务取例引用" });
+    if (result.instanceRef && result.status === "ready")
+      ctx.addIssue({ code: "custom", message: "实例管理引用不能代替成功取例引用" });
+    if (
+      result.diagnostics.some(
+        (d) => d.targetItemId && d.targetItemId !== result.targetItemId,
+      )
+    )
+      ctx.addIssue({ code: "custom", message: "取例诊断与目标项不一致" });
     if (
       new Set(result.definitions.map((d) => d.id)).size !==
       result.definitions.length
@@ -176,6 +223,8 @@ export const setupActionRequestSchema = z.object({
   input: values,
 });
 export const setupActionResultSchema = z.object({
+  lifecycle: z.array(lifecycleObservationSchema).optional(),
+  hostId: id.optional(),
   message: text,
   items: z.array(z.object({ title: text, values })).optional(),
 });
@@ -209,6 +258,13 @@ export const pluginSchema = z.object({
         supportsPrepareCases: z.boolean().optional(),
         supportsExecutionGroups: z.boolean().optional(),
         supportsAutomaticBuild: z.boolean().optional(),
+        supportsDiagnostics: z.boolean().optional(),
+        supportsDraftScope: z.boolean().optional(),
+        supportsResolveStart: z.boolean().optional(),
+        supportsReportState: z.boolean().optional(),
+        supportsTargetUses: z.boolean().optional(),
+        supportsSessionRefs: z.boolean().optional(),
+        supportsDiscoveryReuse: z.boolean().optional(),
         targetQueue: queueDescriptorSchema.optional(),
         caseTargets: queueDescriptorSchema.optional(),
         setupActions: z
@@ -335,6 +391,15 @@ export const automaticPlanSchema = z.object({
     .min(1),
 });
 export type AutomaticPlan = z.infer<typeof automaticPlanSchema>;
+// The surrounding sealed discovery supplies the target, platform, group and
+// execution identities. This describes the instruction, never historical values.
+export const discoveryReuseSchema = z.strictObject({
+  version: z.literal(1),
+  useCurrentConfiguration: z.literal(true),
+  caseRevision: text.min(1),
+  definition: caseSchema,
+});
+export type DiscoveryReuse = z.infer<typeof discoveryReuseSchema>;
 export const discoverySchema = z.object({
   targetItemId: id,
   status: z.enum(["pending", "complete", "interrupted"]),
@@ -347,7 +412,14 @@ export const discoverySchema = z.object({
         z.object({
           groupId: id,
           title: text.min(1),
-          expectedItems: z.array(z.object({ id, instanceId: id, caseId: id })),
+          expectedItems: z.array(
+            z.object({
+              id,
+              instanceId: id,
+              caseId: id,
+              reuse: discoveryReuseSchema.optional(),
+            }),
+          ),
         }),
       ),
       status: z
@@ -362,6 +434,50 @@ export const discoveryCheckpointSchema = discoverySchema.extend({
   taskId: id,
   requestId: id,
 });
+// Check eligibility separately from reading a record. A legacy or inconsistent
+// declaration is still useful to a human, but cannot supply a reusable case.
+// The host must also compare this declaration with the original checkpoint.
+export const reusableDiscoverySchema = discoveryCheckpointSchema.superRefine(
+  (declaration, ctx) => {
+    const seen = new Set<string>();
+    for (const platform of declaration.platforms) {
+      for (const group of platform.groups) {
+        for (const item of group.expectedItems) {
+          const reuse = item.reuse;
+          const definition = reuse?.definition;
+          const current =
+            definition?.parameters.properties?.useCurrentConfiguration;
+          const source = definition?.source?.context.platform;
+          if (
+            !reuse ||
+            !definition ||
+            seen.has(item.id) ||
+            definition.id !== item.caseId ||
+            definition.revision !== reuse.caseRevision ||
+            !definition.groupScopes?.some(
+              (scope) => scope.id === platform.platformId,
+            ) ||
+            !source ||
+            typeof source !== "object" ||
+            !("platformId" in source) ||
+            source.platformId !== platform.platformId ||
+            current?.type !== "boolean" ||
+            current.enum?.length !== 1 ||
+            current.enum[0] !== true ||
+            Object.keys(definition.defaults).length
+          )
+            ctx.addIssue({
+              code: "custom",
+              message: "缺少匹配的沿用配置定义：" + item.id,
+            });
+          seen.add(item.id);
+        }
+      }
+    }
+    if (!seen.size || declaration.status !== "complete")
+      ctx.addIssue({ code: "custom", message: "没有已完成发现的可复用成员" });
+  },
+);
 export const previewSchema = z.object({
   id,
   requestId: id,
@@ -370,6 +486,7 @@ export const previewSchema = z.object({
   title: text,
   canStart: z.boolean(),
   reason: text,
+  diagnostics: z.array(diagnosticSchema).optional(),
   automaticPlan: automaticPlanSchema.optional(),
   selectedCount: z.number().int().nonnegative(),
   resolvedCount: z.number().int().nonnegative().nullable(),
@@ -462,6 +579,8 @@ export const taskSchema = z.object({
   }),
   requestedTarget: values,
   actualTarget: values.optional(),
+  targetUses: targetUsesSchema.optional(),
+  diagnostics: z.array(diagnosticSchema).optional(),
   targetQueue: queueDescriptorSchema.optional(),
   caseTargets: queueDescriptorSchema.optional(),
   discoveries: z.array(discoverySchema).optional(),
@@ -504,6 +623,9 @@ export const recordSchema = z
   .object({
     kind: z.literal("qa-automation-record"),
     schemaVersion: z.literal(1),
+    // The same marker may be present in memory before the file is written.
+    // Only a verified on-disk record can establish offline finality.
+    reportState: reportStateSchema.optional(),
     plugin: pluginSchema.pick({ id: true, name: true, version: true }),
     request: requestSchema,
     preview: previewSchema,
@@ -522,6 +644,11 @@ export const recordSchema = z
   })
   .superRefine((record, context) => {
     const { task, request, preview, plugin } = record;
+    if (
+      record.reportState === "final" &&
+      !["finished", "unknown"].includes(task.lifecycle)
+    )
+      context.addIssue({ code: "custom", message: "执行中快照不能标记为终报" });
     if (
       plugin.id !== task.pluginId ||
       plugin.version !== task.pluginVersion ||
@@ -614,12 +741,41 @@ export const recordSchema = z
       });
   });
 export type AutomationRecord = z.infer<typeof recordSchema>;
-export type TaskDetail = {
-  task: AutomationTask;
-  record?: AutomationRecord;
-  logs: string;
-  actions?: z.infer<typeof taskActionSchema>[];
-};
+export const taskDetailSchema = z
+  .object({
+    task: taskSchema,
+    record: recordSchema.optional(),
+    logs: text,
+    actions: z.array(taskActionSchema).optional(),
+    reportState: reportStateSchema.optional(),
+    archive: archiveStateSchema.optional(),
+  })
+  .superRefine(({ task, record, reportState, archive }, ctx) => {
+    if (archive && archive.status !== "unknown" && reportState !== "final")
+      ctx.addIssue({
+        code: "custom",
+        message: "终报未形成，不能确认终报写入状态",
+      });
+    if (
+      reportState === "final" &&
+      !["finished", "unknown"].includes(task.lifecycle)
+    )
+      ctx.addIssue({ code: "custom", message: "执行中不能回报终报已形成" });
+    if (!record) return;
+    const attached = record.task;
+    if (
+      attached.pluginId !== task.pluginId ||
+      attached.pluginVersion !== task.pluginVersion ||
+      attached.id !== task.id ||
+      attached.chainId !== task.chainId ||
+      attached.requestId !== task.requestId ||
+      attached.collectionId !== task.collectionId
+    )
+      ctx.addIssue({ code: "custom", message: "随附归档与详情任务不一致" });
+    if (archive?.status === "saved" && record.reportState !== "final")
+      ctx.addIssue({ code: "custom", message: "随附快照缺少已保存的终报标记" });
+  });
+export type TaskDetail = z.infer<typeof taskDetailSchema>;
 export type PluginContext = {
   dataDirectory: string;
   outputDirectory: string;
@@ -627,11 +783,21 @@ export type PluginContext = {
 };
 export interface AutomationPlugin {
   describe(): Promise<PluginDescriptor>;
-  prepareCases?(request: PrepareCasesRequest): Promise<PrepareCasesResult>;
+  prepareCases?(
+    request: PrepareCasesRequest,
+    scope?: DraftScope,
+  ): Promise<PrepareCasesResult>;
   setupAction?(request: SetupActionRequest): Promise<SetupActionResult>;
   taskAction?(taskId: string, request: TaskActionRequest): Promise<void>;
-  preview(request: TaskRequest): Promise<TaskPreview>;
+  preview(request: TaskRequest, scope?: DraftScope): Promise<TaskPreview>;
+  invalidateDraft?(scope: DraftScope): void | Promise<void>;
+  beginConfirmation?(ref: { requestId: string; previewId: string }): void;
+  cancelConfirmation?(ref: {
+    requestId: string;
+    previewId: string;
+  }): Promise<StartResolution>;
   start(previewId: string): Promise<AutomationTask>;
+  resolveStart?(requestId: string, previewId: string): Promise<StartResolution>;
   list(): Promise<AutomationTask[]>;
   detail(taskId: string): Promise<TaskDetail>;
   stop(taskId: string): Promise<void>;

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { link, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
+import { writeJson } from '../executor/storage/json.mjs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import templates from '../executor/core/configuration/case-templates.js';
@@ -7,20 +8,20 @@ import agc from '../executor/core/configuration/agc-material.js';
 import dispatch from '../executor/core/execution/dispatch-order.js';
 import { caseTargets, chainId, pluginId } from './cases.mjs';
 
-export async function writeJson(directory, name, value, { immutable = false } = {}) {
-    await mkdir(directory, { recursive: true });
-    const tmp = join(directory, name + '.' + randomUUID() + '.tmp');
-    const file = join(directory, name);
-    await writeFile(tmp, JSON.stringify(value, null, 2) + '\n', { flag: 'wx' });
-    if (!immutable) return rename(tmp, file);
-    try { await link(tmp, file); }
-    finally { await rm(tmp, { force: true }); }
+export function verifyLive(session, target) {
+    const { state, actualVersion, projectPath, processState } = session.status();
+    if (state !== 'connected' || actualVersion !== target.version || projectPath !== target.projectPath ||
+        (processState && processState !== 'running')) throw new Error('提交前 Creator 版本、工程或连接已变化');
 }
+
+export { writeJson };
 
 export function newTask(plan, version) {
     const automatic = plan.preview.automaticPlan;
     const versionItems = plan.targets?.map(item => {
+        const requested = plan.request.target?.versionItems?.find(row => row.versionItemId === item.targetItemId);
         const row = { versionItemId: item.targetItemId, requestedVersion: item.target.version,
+            ...(requested?.retainAfterBuild !== undefined && { retainAfterBuild: requested.retainAfterBuild }),
             launchMode: item.target.launchMode, state: 'pending' };
         if (!automatic) return { ...row, projectPath: item.target.projectPath };
         const { project, target } = item;
@@ -32,7 +33,7 @@ export function newTask(plan, version) {
     return { id: randomUUID(), pluginId, pluginVersion: version, chainId, collectionId: plan.request.collection.id,
         requestId: plan.preview.requestId, title: plan.request.title, startedAt: new Date().toISOString(),
         lifecycle: 'preparing', outcome: 'pending', phase: { id: 'connecting', label: '接入 Creator' },
-        counts: { total: automatic ? null : plan.members.length, completed: 0 }, requestedTarget: plan.request.target, errors: [],
+        counts: { total: automatic ? null : plan.members.length, completed: 0 }, requestedTarget: plan.request.target, errors: [], diagnostics: [],
         ...(versionItems && { caseTargets: { ...caseTargets }, actualTarget: { versionItems } }),
         ...(automatic && { discoveries: automatic.targets.map(({ targetItemId }) => ({ targetItemId, status: 'pending', platforms: [] })) }),
         ...(plan.groups && { groups: plan.groups.map(({ groupId, title, targetItemId }) => ({
@@ -106,8 +107,16 @@ export function applyFieldChecks(item, row, { definition, selection }, aliases, 
         if (validation) add('validation', 'Builder 校验', validation.actual, 'failed', validation.reason);
         const beforeSubmit = issueAt('before-submit');
         if (beforeSubmit) add('before-submit', '提交前配置核对', beforeSubmit.actual, 'failed', beforeSubmit.reason);
+        const packageName = key === 'packages.android.packageName' || key === 'packages.google-play.packageName';
         if (admission !== undefined) compare('native-admission', '原生入队参数', admission);
-        compare('native-parameter', '原生任务参数', row.task?.parameters?.[key]);
+        else if (packageName && row.submission?.receipt)
+            add('native-admission', '原生入队参数', undefined, 'unknown', '本任务入队时尚未取得包名');
+        // An interrupted follow can return the admission receipt as row.task.
+        // It still identifies the native task, but cannot prove its final value.
+        if (packageName && row.submission?.receipt && (row.submission.receipt.id !== row.task?.id ||
+            !['success', 'failed'].includes(row.task?.state) || row.task === row.submission.receipt))
+            add('native-parameter', '原生任务参数', undefined, 'unknown', '未核实本任务终态的包名');
+        else compare('native-parameter', '原生任务参数', row.task?.parameters?.[key]);
     }
 }
 
@@ -118,6 +127,14 @@ export function applyAgcMaterialCheck(result, row) {
     result.checks.push({ id: 'agc.service-config', title: '华为 AGC 服务配置文件', status: passed ? 'passed' : status,
         actual: status === 'existing' ? '沿用工程配置' : status === 'imported' ? '已导入并核对内容' : undefined,
         ...(reason && { reason }) });
+}
+
+export function caseResultReason(row) {
+    const reason = row.task?.failureMessage || row.reason;
+    const restore = row.configurationRestoration;
+    if (restore?.status === 'retained') return [reason, '未提交构建，工程已保留本次选择的游戏（AppID）'].filter(Boolean).join(' · ');
+    if (restore?.status !== 'failed' || !restore.unrestoredFields?.length) return reason;
+    return [reason, '请检查工程配置，以下字段未还原：' + restore.unrestoredFields.join('、')].filter(Boolean).join(' · ');
 }
 
 export function applyReport(task, plan, report) {
@@ -131,8 +148,8 @@ export function applyReport(task, plan, report) {
             continue;
         }
         item.status = row.outcome === 'not-run' ? 'skipped' : row.outcome;
-        if (row.reason) item.reason = row.reason;
-        if (row.task?.failureMessage) item.reason = row.task.failureMessage;
+        const reason = caseResultReason(row);
+        if (reason) item.reason = reason;
         item.nativeTasks = [row.task, ...(row.linkedTasks || [])].filter(Boolean)
             .map(({ id, state, progress }) => ({ id, state, ...(Number.isFinite(progress) && { progress }) }));
         if (row.linkedTasks?.some(linked => linked.state === 'failed')) {
@@ -179,7 +196,7 @@ export async function archivedTask(directory, id) {
     try { task = JSON.parse(await readFile(archivePath(directory, id, 'task.json'), 'utf8')); }
     catch (error) { if (error.code !== 'ENOENT') throw error; return readRecordTask(); }
     if (['preparing', 'running', 'stopping'].includes(task.lifecycle)) {
-        // The final record is published before the final task checkpoint.
+        // A prior writer may have published a record despite losing its last checkpoint.
         try { return await readRecordTask(); }
         catch (error) { if (error.code !== 'ENOENT') throw error; }
         task.lifecycle = 'unknown';
@@ -192,8 +209,62 @@ export async function archivedTask(directory, id) {
 export async function archivedDetail(directory, id) {
     try {
         const record = JSON.parse(await readFile(archivePath(directory, id, 'record.json'), 'utf8'));
-        return { task: record.task, record, logs: record.logs };
-    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+        const { task, request, preview } = record;
+        if (task.id !== id || task.pluginId !== pluginId || record.plugin.id !== pluginId ||
+            task.requestId !== request.requestId || preview.requestId !== request.requestId ||
+            task.chainId !== request.chainId || preview.chainId !== task.chainId) throw new Error('归档与原任务不匹配');
+        const final = record.reportState === 'final' && ['finished', 'unknown'].includes(task.lifecycle);
+        return { task, record, logs: record.logs, reportState: final ? 'final' : 'unknown',
+            archive: { status: final ? 'saved' : 'unknown' } };
+    } catch (error) { if (!['ENOENT', 'EISDIR'].includes(error.code)) throw error; }
     const task = await archivedTask(directory, id);
-    return { task, logs: task.errors.join('\n') };
+    try {
+        const failure = JSON.parse(await readFile(archivePath(directory, id, 'archive-failure.json'), 'utf8'));
+        if (failure.taskId === id && failure.requestId === task.requestId && failure.reason &&
+            ['finished', 'unknown'].includes(task.lifecycle))
+            return { task, logs: task.errors.join('\n'), reportState: 'final', archive: { status: 'failed', reason: failure.reason } };
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    return { task, logs: taskLogs(task), reportState: 'unknown', archive: { status: 'unknown' } };
+}
+
+export function taskLogs(task, events = []) {
+    const lines = [task.phase.label, ...events];
+    for (const item of task.actualTarget?.versionItems || []) {
+        lines.push([item.versionItemId, item.actualVersion || item.requestedVersion, item.state,
+            item.outcome, item.cleanupState, item.reason].filter(Boolean).join(' · '));
+    }
+    for (const row of task.groups || task.items) {
+        const ids = (row.nativeTasks || []).map(native => native.id + ' ' + native.state);
+        lines.push([row.targetItemId, row.platformId || row.target, row.groupId || row.id, row.status, ...ids,
+            row.reason].filter(Boolean).join(' · '));
+    }
+    return [...lines, ...task.errors].join('\n');
+}
+
+export async function publishReport(state, plan, version, cases, artifacts) {
+    const { task, directory } = state;
+    const record = { kind: 'qa-automation-record', schemaVersion: 1, plugin: { id: pluginId, name: 'Creator 构建测试', version },
+        request: plan.request, preview: plan.preview, task, cases, artifacts, reportState: 'final', logs: taskLogs(task, state.events) };
+    state.reportState = 'final';
+    state.record = record;
+    state.archive = { status: 'writing' };
+    // The immutable record is the final publication, not a signal that more
+    // files still need to be created. A checkpoint alone never proves finality.
+    try { await writeJson(directory, 'task.json', task); }
+    catch (error) {
+        task.errors.push('终态进度写入失败：' + error.message);
+        record.logs = taskLogs(task, state.events);
+    }
+    try {
+        await writeJson(directory, 'record.json', record, { immutable: true });
+        state.archive = { status: 'saved' };
+    } catch (error) {
+        const reason = (plan.queue ? '队列归档写入失败：' : '归档写入失败：') + error.message;
+        task.errors.push(reason);
+        record.logs = taskLogs(task, state.events);
+        try { await writeJson(directory, 'archive-failure.json', { taskId: task.id, requestId: task.requestId, reason }); }
+        catch (failure) { task.errors.push('归档失败原因未能保存：' + failure.message); }
+        try { await writeJson(directory, 'task.json', task); }
+        finally { state.archive = { status: 'failed', reason }; }
+    }
 }

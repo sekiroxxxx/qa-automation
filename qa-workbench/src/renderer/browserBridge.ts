@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { browserBackup, parseBrowserBackup } from "./browserBackup";
 import { saveBrowserRecovery, readBrowserRecovery } from "./browserRecovery";
 import {
   recognizeProject,
@@ -6,11 +6,7 @@ import {
 } from "../shared/projectSelection";
 import type { DesktopBridge, Reply } from "../shared/bridge";
 import { webHostMethods, type WebHostMethod } from "../shared/webDevelopment";
-import {
-  routeFileSchema,
-  validateState,
-  type Attachment,
-} from "../shared/model";
+import { routeFileSchema, type Attachment } from "../shared/model";
 import {
   initializeBrowserStore,
   readBrowserState,
@@ -18,7 +14,6 @@ import {
   saveBrowserState,
   saveBrowserAttachment,
   readBrowserAttachment,
-  type BrowserEnvelope as Envelope,
 } from "./browserStore";
 
 const browserBridgeMarker = Symbol.for("qa-workbench.browser-bridge");
@@ -103,31 +98,13 @@ export function download(name: string, value: unknown) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
   return name;
 }
-const filesSchema = z.record(
-  z.string(),
-  z.string().regex(/^[A-Za-z0-9+/]*={0,2}$/),
-);
-function portable(env: Envelope) {
-  const state = structuredClone(env.state),
-    files: Record<string, string> = {};
-  for (const r of state.runs)
-    for (const i of r.issues)
-      for (const a of i.attachments) {
-        if (env.files[a.id]) files[a.id] = env.files[a.id];
-        a.path = "";
-      }
-  return { kind: "qa-personal-backup", schemaVersion: 1, state, files };
-}
 export async function exportBeforeRestoreBackup() {
   const raw = await readBrowserRecovery();
   if (!raw)
     throw new Error("尚无恢复前副本，请使用“导出个人备份”保存当前记录。");
-  const value = z
-    .object({ state: z.unknown(), files: filesSchema })
-    .parse(JSON.parse(raw));
   return download(
     "qa-before-restore-backup.json",
-    portable({ state: validateState(value.state), files: value.files }),
+    browserBackup(JSON.parse(raw)),
   );
 }
 async function pickEvidence(): Promise<Attachment | null> {
@@ -226,34 +203,20 @@ const bridge: DesktopBridge = {
     return null;
   },
   async exportBackup() {
-    const content = portable(await readBrowserEnvelope());
-    if (new Blob([JSON.stringify(content, null, 2)]).size > 32 * 1024 * 1024)
-      throw new Error("备份超过 32 MB 限制");
-    return download("qa-personal-backup.json", content);
+    return download(
+      "qa-personal-backup.json",
+      browserBackup(await readBrowserEnvelope()),
+    );
   },
   async restoreBackup(revision) {
     const file = await chooseFile();
     if (!file) return null;
-    const input = z
-      .object({
-        kind: z.literal("qa-personal-backup"),
-        schemaVersion: z.literal(1),
-        state: z.unknown(),
-        files: filesSchema,
-      })
-      .parse(JSON.parse(await file.text()));
-    const next = validateState(input.state),
-      current = await readBrowserEnvelope();
+    const { state: next, files } = parseBrowserBackup(
+      JSON.parse(await file.text()),
+    );
+    const current = await readBrowserEnvelope();
     if (current.state.revision !== revision)
       throw new Error("记录已更新，请重试");
-    for (const r of next.runs)
-      for (const i of r.issues)
-        for (const a of i.attachments) {
-          const bytes = input.files[a.id];
-          if (bytes && (bytes.length * 3) / 4 > 8 * 1024 * 1024)
-            throw new Error("单个附件超过限制");
-          a.path = bytes ? "browser:" + a.id : "";
-        }
     if (
       !confirm(
         "用备份替换当前浏览器记录？恢复前会保存可导出的副本，未保存草稿保留，Electron 数据不受影响。",
@@ -263,7 +226,7 @@ const bridge: DesktopBridge = {
     if ((await readBrowserState()).revision !== revision)
       throw new Error("记录已更新，请重试");
     await saveBrowserRecovery(JSON.stringify(current), null);
-    return saveBrowserState(next, revision, input.files);
+    return saveBrowserState(next, revision, files);
   },
   async exportRoute(route) {
     const { id: _id, ...definition } = route;
@@ -300,7 +263,7 @@ const bridge: DesktopBridge = {
         ?.issues.find((i) => i.id === issueId)
         ?.attachments.find((a) => a.id === id),
       data = await readBrowserAttachment(id);
-    if (!a || !data) throw new Error("证据缺失，请重新补充");
+    if (!a || data === undefined) throw new Error("证据缺失，请重新补充");
     const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
     const url = URL.createObjectURL(
       new Blob([bytes], { type: "application/octet-stream" }),

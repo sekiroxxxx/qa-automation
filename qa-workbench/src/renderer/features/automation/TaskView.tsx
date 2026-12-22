@@ -1,11 +1,22 @@
-import { useEffect, useRef, useState } from "react";
+import { CreatorLifecycle } from "./CreatorLifecycle";
+import { CreatorDirectory } from "./CreatorFrame";
+import { sessionRefSchema } from "@qa/automation-contracts";
+import { SessionControls } from "./SessionControls";
+import { RememberVersion, useTask, useConfirmedStart } from "./useTasks";
+import { reportFacts } from "./taskStatus";
+import { CreatorNav } from "./CreatorWorkspace";
+import { CreatorReport } from "./CreatorReport";
+import { ReportStatus } from "./CreatorResults";
+import { RoundProgress, VersionStage, versionSummary } from "./CreatorResults";
+import { StudioIcon } from "./StudioIcon";
+import { useContext, useEffect, useRef, useState } from "react";
+import { SaveStableDialog, type StableStore } from "./StableCases";
+import { reportSource, clearPlan } from "./stableSources";
+import type { CaseSource } from "../../../domain/automation/stableCases";
 import { isBuildStudio } from "./buildStudioModel";
 import { ExecutionResults } from "./ExecutionResults";
 import { AutomaticBuildResults } from "./AutomaticBuildResults";
-import {
-  creatorVersionProgress,
-  automaticVersionStatus,
-} from "./automaticBuildProgress";
+import { versionProgress } from "./CreatorResults";
 import {
   automaticRetryVersion,
   type AutomaticBuildRetry,
@@ -28,14 +39,11 @@ import {
 } from "./BuildProgress";
 import type {
   TaskRef,
-  TaskDetail,
   AutomationRecord,
   AutomationTask,
 } from "@qa/automation-contracts";
 import { Dialog } from "../../components/Dialog";
 import { download } from "../../browserBridge";
-import "./automation.css";
-import "./creatorWorkspace.css";
 
 import { statusLabels, message } from "./presentation";
 export function OriginalReport({
@@ -64,7 +72,13 @@ export function OriginalReport({
   );
 }
 export function TaskView({
+  lifecycleHost,
   reference,
+  backLabel = "返回本轮配置",
+  showHistory,
+  stableStore,
+  retryGroups,
+  retryRound,
   initialVersionId = "",
   back,
   follow,
@@ -72,22 +86,40 @@ export function TaskView({
   retryAutomatic,
   visible = true,
 }: {
+  lifecycleHost?: string;
   reference: TaskRef;
+  backLabel?: string;
+  showHistory?: () => void;
+  stableStore?: StableStore;
+  retryRound?: (
+    record: AutomationRecord,
+    origin?: import("../../../shared/automationHost").TaskOrigin,
+  ) => void;
+  retryGroups?: (source: CaseSource, requestId: string) => void;
   initialVersionId?: string;
   visible?: boolean;
   studioNavigate?: (
     page: "work" | "library" | "history",
     chainId: string,
   ) => void;
-  retryAutomatic?: (row: AutomaticBuildRetry) => void;
+  retryAutomatic?: (row: AutomaticBuildRetry, requestId: string) => void;
   back: () => void;
-  follow: (
+  follow?: (
     record: AutomationRecord,
     item: AutomationTask["items"][number],
   ) => void;
 }) {
-  const [detail, setDetail] = useState<TaskDetail>();
-  const [error, setError] = useState("");
+  const [capture, setCapture] = useState<{
+    source: CaseSource;
+    failed: boolean;
+  }>();
+  const [savedMessage, setSavedMessage] = useState("");
+  const observation = useTask(reference, visible);
+  const { detail, error, invoke, historical, canStop, refresh } = observation;
+  const confirmed = useConfirmedStart(detail);
+  const facts = detail && reportFacts(detail);
+  const canReplay = !!facts?.canReplay && !error;
+  const remember = useContext(RememberVersion);
   const [report, setReport] = useState<{ title: string; html: string }>();
   const [textArtifact, setTextArtifact] = useState<{
     title: string;
@@ -96,50 +128,18 @@ export function TaskView({
   const [busy, setBusy] = useState(false);
   const commandPending = useRef(false);
   const [actionError, setActionError] = useState("");
-  const [refresh, setRefresh] = useState(0);
+
   const [selectedResult, setSelectedResult] = useState("");
   const [selectedVersionId, setSelectedVersionId] = useState(initialVersionId);
-  const lastRead = useRef<number>(undefined);
   useEffect(() => {
-    if (!visible) return;
-    let live = true;
-    let timer: ReturnType<typeof setTimeout>;
-    let archiveChecks = 0;
-    async function read() {
-      try {
-        const value = await window.qa.taskDetail(reference);
-        if (!live) return;
-        lastRead.current = Date.now();
-        setDetail(value);
-        setError("");
-        const task = value.task;
-        if (["preparing", "running", "stopping"].includes(task.lifecycle)) {
-          timer = setTimeout(read, 800);
-        } else if (
-          !value.record &&
-          task.pluginId === "creator-build" &&
-          task.chainId === "build" &&
-          (task.requestedTarget.buildMode === "automatic"
-            ? task.lifecycle === "finished" || task.lifecycle === "unknown"
-            : task.lifecycle === "finished" && !task.finishedAt) &&
-          archiveChecks < 6
-        ) {
-          archiveChecks++;
-          timer = setTimeout(read, 800);
-        }
-      } catch (e) {
-        if (live) {
-          setError(message(e));
-          timer = setTimeout(read, 2000);
-        }
-      }
-    }
-    void read();
-    return () => {
-      live = false;
-      clearTimeout(timer);
-    };
-  }, [reference.pluginId, reference.taskId, refresh, visible]);
+    if (detail?.task.pluginId === "creator-build" && facts?.verified)
+      clearPlan(detail.task);
+  }, [detail?.task.id, detail?.task.requestId, facts?.verified]);
+  function chooseVersion(id: string) {
+    setSelectedVersionId(id);
+    setSelectedResult("");
+    remember?.(reference, id);
+  }
   async function perform(action: () => Promise<void>) {
     if (commandPending.current) return;
     commandPending.current = true;
@@ -152,7 +152,6 @@ export function TaskView({
     } finally {
       commandPending.current = false;
       setBusy(false);
-      setRefresh((v) => v + 1);
     }
   }
   function openArtifact(artifact: AutomationRecord["artifacts"][number]) {
@@ -162,15 +161,6 @@ export function TaskView({
         setReport({ title: artifact.title, html: content });
       else setTextArtifact({ title: artifact.title, text: content });
     });
-  }
-  function invoke(action: NonNullable<TaskDetail["actions"]>[number]) {
-    void perform(() =>
-      window.qa.taskAction(reference, {
-        requestId: crypto.randomUUID(),
-        actionId: action.id,
-        targetId: action.targetId,
-      }),
-    );
   }
   const task = detail?.task;
   const creatorBuild =
@@ -194,20 +184,42 @@ export function TaskView({
     versions.find((row) => row.id === selectedVersionId) ??
     attentionVersion ??
     versions[0];
+  const session =
+    creatorBuild &&
+    !historical &&
+    visible &&
+    !error &&
+    !facts?.history &&
+    !facts?.inconsistent &&
+    detail?.host?.origin &&
+    version &&
+    task.targetUses?.some((use) => use.targetItemId === version.id)
+      ? sessionRefSchema.safeParse(version.actual?.sessionRef).data
+      : undefined;
+  const source =
+    creatorBuild &&
+    stableStore &&
+    detail &&
+    !facts?.history &&
+    !facts?.inconsistent &&
+    (!error || facts?.verified)
+      ? reportSource(detail, version?.id, stableStore.saved, confirmed)
+      : undefined;
   const retry =
-    automatic && task && version && retryAutomatic
+    automatic && task && version && retryAutomatic && canReplay
       ? automaticRetryVersion(task, version)
       : undefined;
   const progress =
     creatorBuild && detail && version
-      ? creatorVersionProgress(detail, version, error)
+      ? versionProgress(detail, version, error)
       : detail && creatorBuild && !task.caseTargets
-        ? buildTaskProgress(detail, error, lastRead.current)
+        ? buildTaskProgress(detail, error, observation.observedAt)
         : undefined;
   const groupList = (task?.groups ?? []).filter(
     (group) => !version || group.targetItemId === version.id,
   );
-  const plannedGroups = detail?.record?.request.collection.groups ?? [];
+  const submitted = detail?.record?.request ?? confirmed?.request;
+  const plannedGroups = submitted?.collection.groups ?? [];
   const frozen = plannedGroups.filter(
     (group) => !version || group.targetItemId === version.id,
   );
@@ -221,7 +233,7 @@ export function TaskView({
       (!original || original.targetItemId === version.id)
     );
   });
-  const collected = detail?.record?.request.collection;
+  const collected = submitted?.collection;
   const paths = new Set(
     [...groupList, ...items]
       .flatMap(
@@ -230,7 +242,11 @@ export function TaskView({
       .filter(Boolean),
   );
   const artifacts = detail?.record?.artifacts.filter(
-    (artifact) => !version || paths.has(artifact.path),
+    (artifact) =>
+      !version ||
+      paths.has(artifact.path) ||
+      artifact.kind === "log" ||
+      !!artifact.error,
   );
   const hold = task?.actualTarget?.dispatchHold;
   const holdReason =
@@ -287,17 +303,9 @@ export function TaskView({
     rows.find((r) => r.status === "running") ??
     rows[0];
   const stopControl = task &&
+    !historical &&
     ["preparing", "running", "stopping"].includes(task.lifecycle) && (
-      <button
-        disabled={
-          busy || task.lifecycle === "stopping" || (!!progress && !!error)
-        }
-        onClick={() =>
-          void perform(async () => {
-            await window.qa.stopTask(reference);
-          })
-        }
-      >
+      <button disabled={!canStop} onClick={() => invoke()}>
         {task.lifecycle === "stopping"
           ? "等待收尾…"
           : task.targetQueue
@@ -310,167 +318,339 @@ export function TaskView({
       detail={detail}
       rows={versions}
       selected={version.id}
-      choose={(id) => {
-        setSelectedVersionId(id);
-        setSelectedResult("");
-      }}
-      busy={busy || !!error}
+      choose={chooseVersion}
+      busy={observation.busy || !observation.canAct}
       invoke={invoke}
-      summarize={
-        automatic
-          ? (row) => ({
-              project: versionValue(
-                row.actual?.projectPath ?? row.target.projectPath,
-              ),
-              status: automaticVersionStatus(row, task),
-            })
-          : undefined
-      }
+      summarize={creatorBuild ? (row) => versionSummary(task, row) : undefined}
       showReportedActions={automatic}
     />
   );
+  const settled =
+    task?.lifecycle === "finished" || task?.lifecycle === "unknown";
+  const resultArea = useRef<HTMLDivElement>(null);
+  function locateFailure(id?: string) {
+    if (id) chooseVersion(id);
+    requestAnimationFrame(() => {
+      const row = resultArea.current?.querySelector<HTMLElement>(
+        '[data-result="failed"] tr',
+      );
+      row?.focus({ preventScroll: true });
+      row?.scrollIntoView({ block: "nearest" });
+    });
+  }
+  const monitor = build && !creatorBuild && (
+    <aside className="studio-run-monitor">
+      {!creatorBuild && versionQueue}
+      {!automatic && (
+        <>
+          <h2>{version ? "此版本执行项" : "本轮执行项"}</h2>
+          <div>
+            {rows.map((r, i) => (
+              <button
+                key={r.key}
+                aria-pressed={selected?.key === r.key}
+                onClick={() => setSelectedResult(r.key)}
+              >
+                <strong>
+                  {i + 1}. {r.title}
+                </strong>
+                <small>{statusLabels[r.status]}</small>
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+      {stopControl}
+    </aside>
+  );
+  const showingReport = creatorBuild && settled;
   return (
     <section
+      data-v4={creatorBuild || undefined}
+      data-report={showingReport || undefined}
       className={
         "automation-record" +
-        (build ? " studio-task" : "") +
+        (build && !creatorBuild ? " studio-task" : "") +
         (creatorBuild ? " creator-task" : "")
       }
       data-page="automation-run"
       data-stage-progress={!!progress}
-      data-version-monitor={creatorBuild && automatic ? "left" : undefined}
     >
-      {build && (
-        <aside className="studio-task-navigation">
-          <small>自动化构建</small>
-          <strong>{detail?.record?.plugin.name || task.pluginId}</strong>
-          {!creatorBuild && (
-            <nav className="studio-navigation">
-              {studioNavigate &&
-                (["work", "library", "history"] as const).map((v, i) => (
-                  <button
-                    key={v}
-                    aria-current={v === "history" ? "page" : undefined}
-                    onClick={() => studioNavigate(v, task.chainId)}
-                  >
-                    {["本轮构建", "用例与草稿", "运行记录"][i]}
-                  </button>
-                ))}
-            </nav>
-          )}
-          <button onClick={back}>← 返回</button>
-          {creatorBuild && versionQueue}
-          {creatorBuild && automatic && stopControl}
-        </aside>
+      {creatorBuild && task && (
+        <CreatorNav
+          page={showingReport ? "history" : "work"}
+          go={(p) => {
+            if (studioNavigate) studioNavigate(p, task.chainId);
+            else if (p === "history" && showHistory) showHistory();
+            else back();
+          }}
+        />
       )}
-      <button className="text-button" onClick={back}>
-        ← 返回
-      </button>
-      <div className="page-heading">
-        <div>
-          <p>
-            {detail?.record?.plugin.name || task?.pluginId}{" "}
-            {task?.pluginVersion}
-          </p>
-          <h1>{task?.title || "正在读取任务…"}</h1>
-          {versions.length > 0 ? (
-            <small>本轮 {versions.length} 个版本</small>
-          ) : (
-            build &&
-            task && (
-              <small>
-                本轮目标 ·{" "}
-                {[
-                  task.requestedTarget.launchMode === "dashboard"
-                    ? "Dashboard"
-                    : task.requestedTarget.launchMode === "direct"
-                      ? "Creator 直启"
-                      : undefined,
-                  task.requestedTarget.version,
-                  task.requestedTarget.projectPath,
-                ]
-                  .filter((v) => typeof v === "string" && v)
-                  .join(" · ")}
-              </small>
-            )
+      {showingReport ? null : creatorBuild && task ? (
+        <CreatorDirectory task context={task.id}>
+          {versionQueue ?? (
+            <div className="single-target">
+              {versionTitle(task.requestedTarget)}
+            </div>
           )}
-        </div>
-        <div className="toolbar">
-          {!build && stopControl}
-          <button
-            disabled={busy}
-            onClick={() =>
-              void perform(() => window.qa.openTaskDirectory(reference))
-            }
-          >
-            打开本轮目录
+        </CreatorDirectory>
+      ) : (
+        build && (
+          <aside className="studio-task-navigation">
+            <small>自动化构建</small>
+            <strong>{detail?.record?.plugin.name || task.pluginId}</strong>
+            {!creatorBuild && (
+              <nav className="studio-navigation">
+                {studioNavigate &&
+                  (["work", "library", "history"] as const).map((v, i) => (
+                    <button
+                      key={v}
+                      aria-current={v === "history" ? "page" : undefined}
+                      onClick={() => studioNavigate(v, task.chainId)}
+                    >
+                      {["本轮构建", "用例与草稿", "运行记录"][i]}
+                    </button>
+                  ))}
+              </nav>
+            )}
+            <button onClick={back}>← 返回</button>
+          </aside>
+        )
+      )}
+      {!creatorBuild && (
+        <>
+          <button className="text-button" onClick={back}>
+            ← 返回
           </button>
-          {detail?.record && (
-            <button
-              onClick={() => download("automation-record.json", detail.record)}
-            >
-              导出本轮记录
-            </button>
-          )}
-          {creatorQueue && task && !detail?.record && (
-            <button
-              onClick={() =>
-                download("creator-queue-status.json", {
-                  kind: "qa-queue-status-report",
-                  schemaVersion: 1,
-                  exportedAt: new Date().toISOString(),
-                  task,
-                })
-              }
-            >
-              导出队列状态报告
-            </button>
-          )}
-        </div>
-      </div>
-      {progress && <BuildProgressHeader progress={progress} />}
-      {(actionError || error) && (
+          <div className="page-heading">
+            <div>
+              <p>
+                {detail?.record?.plugin.name || task?.pluginId}{" "}
+                {task?.pluginVersion}
+              </p>
+              <h1>{task?.title || "正在读取任务…"}</h1>
+              {versions.length > 0 ? (
+                <small>本轮 {versions.length} 个版本</small>
+              ) : (
+                build &&
+                task && (
+                  <small>
+                    本轮目标 ·{" "}
+                    {[
+                      task.requestedTarget.launchMode === "dashboard"
+                        ? "Dashboard"
+                        : task.requestedTarget.launchMode === "direct"
+                          ? "Creator 直启"
+                          : undefined,
+                      task.requestedTarget.version,
+                      task.requestedTarget.projectPath,
+                    ]
+                      .filter((v) => typeof v === "string" && v)
+                      .join(" · ")}
+                  </small>
+                )
+              )}
+            </div>
+            <div className="toolbar">
+              {!build && stopControl}
+              <button
+                disabled={busy}
+                onClick={() =>
+                  void perform(() => window.qa.openTaskDirectory(reference))
+                }
+              >
+                打开本轮目录
+              </button>
+              {detail?.record && (
+                <button
+                  onClick={() =>
+                    download("automation-record.json", detail.record)
+                  }
+                >
+                  导出本轮记录
+                </button>
+              )}
+              {creatorQueue && task && !detail?.record && (
+                <button
+                  onClick={() =>
+                    download("creator-queue-status.json", {
+                      kind: "qa-queue-status-report",
+                      schemaVersion: 1,
+                      exportedAt: new Date().toISOString(),
+                      task,
+                    })
+                  }
+                >
+                  导出队列状态报告
+                </button>
+              )}
+            </div>
+          </div>
+        </>
+      )}
+      {!showingReport && progress && (
+        <BuildProgressHeader progress={progress} />
+      )}
+      {(actionError || observation.actionError || error) && (
         <p role="alert" className="error-text">
-          {actionError || error}
+          {[actionError, observation.actionError, error]
+            .filter(Boolean)
+            .join(" · ")}
+          {!task && (
+            <button type="button" onClick={() => void refresh()}>
+              重新读取
+            </button>
+          )}
         </p>
       )}
       {task && (
         <div className={build ? "studio-result-layout" : undefined}>
-          <div>
+          <div ref={resultArea}>
+            {showingReport ? (
+              <>
+                <CreatorReport
+                  detail={detail}
+                  request={submitted}
+                  origin={detail.host?.origin ?? confirmed?.origin}
+                  error={error}
+                >
+                  <button
+                    disabled={busy}
+                    onClick={() =>
+                      void perform(() => window.qa.openTaskDirectory(reference))
+                    }
+                  >
+                    <StudioIcon name="materials" />
+                    打开结果目录
+                  </button>
+                </CreatorReport>
+                {savedMessage && <p role="status">{savedMessage}</p>}
+              </>
+            ) : (
+              creatorBuild && (
+                <>
+                  <div className="section-heading run-heading">
+                    <div>
+                      <small>
+                        {task.title} ·{" "}
+                        {new Date(task.startedAt).toLocaleString()}
+                      </small>
+                      <h1>{settled ? "测试报告" : "正在构建"}</h1>
+                    </div>
+                    <div className="toolbar">
+                      {showHistory && !settled && (
+                        <button className="text-button" onClick={showHistory}>
+                          <StudioIcon name="history" /> 运行记录
+                        </button>
+                      )}
+                      <details className="more-menu">
+                        <summary aria-label="报告与文件">•••</summary>
+                        <div>
+                          <button
+                            disabled={busy}
+                            onClick={() =>
+                              void perform(() =>
+                                window.qa.openTaskDirectory(reference),
+                              )
+                            }
+                          >
+                            打开本轮目录
+                          </button>
+                          {detail.record && (
+                            <button
+                              onClick={() =>
+                                download(
+                                  "automation-record.json",
+                                  detail.record,
+                                )
+                              }
+                            >
+                              导出本轮记录
+                            </button>
+                          )}
+                        </div>
+                      </details>
+                    </div>
+                  </div>
+                  <RoundProgress
+                    task={task}
+                    versions={versions}
+                    locate={locateFailure}
+                  />
+                  {savedMessage && (
+                    <p role="status" className="notice">
+                      {savedMessage}
+                    </p>
+                  )}
+                </>
+              )
+            )}
+            {visible && lifecycleHost && !historical && (
+              <CreatorLifecycle
+                key={[lifecycleHost, task.id, task.lifecycle].join("/")}
+                hostId={lifecycleHost}
+                taskId={task.id}
+                waiting={!settled}
+              />
+            )}
+            <ReportStatus
+              detail={detail}
+              historical={historical}
+              error={error}
+              observedAt={observation.observedAt}
+              refresh={refresh}
+            />
+            {session && detail.host && version && (
+              <SessionControls
+                owner={{
+                  hostId: detail.host.hostId,
+                  requestId: task.requestId,
+                  sessionRef: session,
+                }}
+                targetItemId={version.id}
+              />
+            )}
             {automatic && holdReason && (
               <p role="status" className="operation-problem">
                 后续派发已暂停 · {holdReason}
               </p>
             )}
-            {automatic && !holdReason && (
-              <p className={"task-verdict " + task.outcome} role="status">
-                本轮 · {task.phase.label}
-                {task.lifecycle === "finished" &&
-                  " · " + statusLabels[task.outcome]}
-              </p>
+            {showingReport && (
+              <div className="v4-more">
+                {detail.record && (
+                  <button
+                    className="text-button"
+                    onClick={() =>
+                      download("automation-record.json", detail.record)
+                    }
+                  >
+                    导出原始记录
+                  </button>
+                )}
+                {versionQueue}
+              </div>
             )}
-            {creatorBuild && version && !automatic && (
-              <p className={"task-verdict " + task.outcome} role="status">
-                本轮 · {task.phase.label} · 已完成 {task.counts.completed} /{" "}
-                {task.counts.total ?? "待确认"}
-              </p>
-            )}
-            {progress ? (
-              <BuildProgressPanel progress={progress} />
-            ) : (
+            {!showingReport && (
               <>
-                <p role="status" className={"task-verdict " + task.outcome}>
-                  {task.phase.label} · {statusLabels[task.outcome]} · 已完成{" "}
-                  {task.counts.completed} / {task.counts.total ?? "待确认"}
-                </p>
-                {task.counts.total === null ? (
-                  <progress aria-label="等待范围确认" />
+                {" "}
+                {progress ? (
+                  !version && <BuildProgressPanel progress={progress} />
                 ) : (
-                  <progress
-                    max={Math.max(1, task.counts.total)}
-                    value={task.counts.completed}
-                    aria-label="任务进度"
-                  />
+                  <>
+                    <p role="status" className={"task-verdict " + task.outcome}>
+                      {task.phase.label} · {statusLabels[task.outcome]} · 已完成{" "}
+                      {task.counts.completed} / {task.counts.total ?? "待确认"}
+                    </p>
+                    {task.counts.total === null ? (
+                      <progress aria-label="等待范围确认" />
+                    ) : (
+                      <progress
+                        max={Math.max(1, task.counts.total)}
+                        value={task.counts.completed}
+                        aria-label="任务进度"
+                      />
+                    )}
+                  </>
                 )}
               </>
             )}
@@ -484,17 +664,26 @@ export function TaskView({
                 className="review-group build-version-review"
                 aria-label="当前查看的版本"
               >
-                <h2>{versionTitle(version.target)}</h2>
-                <p role="status">
-                  {versionTaskStatus(version, task.lifecycle)}
-                </p>
-                <BuildVersionFacts
-                  planned={version.target}
-                  actual={version.actual}
-                />
+                {showingReport ? null : creatorBuild && progress ? (
+                  <VersionStage task={task} row={version} progress={progress} />
+                ) : (
+                  <>
+                    <h2>{versionTitle(version.target)}</h2>
+                    <p role="status">
+                      {versionTaskStatus(version, task.lifecycle)}
+                    </p>
+                  </>
+                )}
+                <details>
+                  <summary>工程与接入详情</summary>
+                  <BuildVersionFacts
+                    planned={version.target}
+                    actual={version.actual}
+                  />
+                </details>
               </section>
             )}
-            {!automatic && task.errors.length > 0 && (
+            {!showingReport && !automatic && task.errors.length > 0 && (
               <div role="alert" className="operation-problem">
                 <strong>执行诊断</strong>
                 {task.errors.map((e, i) => (
@@ -519,12 +708,14 @@ export function TaskView({
                 task={task}
                 queue={task.targetQueue}
                 actions={detail.actions ?? []}
-                busy={busy}
+                busy={observation.busy || !observation.canAct}
                 invoke={invoke}
               />
             )}
             {automatic && version ? (
               <AutomaticBuildResults
+                progress={progress}
+                confirmed={confirmed}
                 detail={detail}
                 version={version}
                 openArtifact={openArtifact}
@@ -532,29 +723,43 @@ export function TaskView({
                 holdReason={holdReason}
                 retry={
                   retry && retryAutomatic
-                    ? () => void perform(async () => retryAutomatic(retry))
+                    ? () =>
+                        void perform(async () =>
+                          retryAutomatic(retry, task.requestId),
+                        )
                     : undefined
                 }
                 retryDisabled={busy || !!error}
               />
             ) : (
-              <ExecutionResults
-                focusKey={selected?.key}
-                targetItemId={version?.id}
-                detail={detail}
-                follow={follow}
-                openArtifact={openArtifact}
-                busy={busy}
-              />
+              (!showingReport || !task.groups?.length) && (
+                <ExecutionResults
+                  key={version?.id}
+                  compact={creatorBuild}
+                  confirmed={confirmed}
+                  focusKey={creatorBuild ? undefined : selected?.key}
+                  targetItemId={version?.id}
+                  detail={detail}
+                  follow={follow}
+                  openArtifact={openArtifact}
+                  busy={busy}
+                />
+              )
             )}
-            {automatic &&
-              detail.actions?.some((action) => action.targetId == null) && (
+            {creatorBuild &&
+              detail.actions?.some(
+                (action) => action.targetId == null || !version,
+              ) && (
                 <div className="toolbar automatic-result-actions">
                   {detail.actions
-                    .filter((action) => action.targetId == null)
+                    .filter(
+                      (action) =>
+                        action.targetId == null ||
+                        (!version && action.targetId),
+                    )
                     .map((action) => (
                       <button
-                        disabled={busy || !!error}
+                        disabled={!observation.canAct}
                         key={action.id}
                         onClick={() => invoke(action)}
                       >
@@ -582,7 +787,7 @@ export function TaskView({
                   : "尚未确认实际目标"}
               </pre>
             </details>
-            {!automatic && detail.record && collected && (
+            {!automatic && submitted && collected && (
               <details>
                 <summary>
                   {version ? "此版本的组合与取值快照" : "本轮集合与取值快照"}
@@ -594,15 +799,15 @@ export function TaskView({
                   }
                   definitions={
                     version
-                      ? (detail.record.request.targetDefinitions?.find(
+                      ? (submitted.targetDefinitions?.find(
                           (bucket) => bucket.targetItemId === version.id,
                         )?.definitions ?? [])
-                      : detail.record.cases
+                      : (submitted.definitions ?? detail.record?.cases ?? [])
                   }
                 />
               </details>
             )}
-            {!automatic && !!artifacts?.length && (
+            {!!artifacts?.length && (
               <section>
                 <h2>原始报告与文件</h2>
                 {artifacts.map((a) => (
@@ -624,32 +829,91 @@ export function TaskView({
               <pre className="raw-result">{detail.logs || "尚无日志"}</pre>
             </details>
           </div>
-          {build && !(creatorBuild && automatic) && (
-            <aside className="studio-run-monitor">
-              {!creatorBuild && versionQueue}
-              {!automatic && (
-                <>
-                  <h2>{version ? "此版本执行项" : "本轮执行项"}</h2>
-                  <div>
-                    {rows.map((r, i) => (
-                      <button
-                        key={r.key}
-                        aria-pressed={selected?.key === r.key}
-                        onClick={() => setSelectedResult(r.key)}
-                      >
-                        <strong>
-                          {i + 1}. {r.title}
-                        </strong>
-                        <small>{statusLabels[r.status]}</small>
-                      </button>
-                    ))}
-                  </div>
-                </>
-              )}
-              {stopControl}
-            </aside>
-          )}
+          {monitor}
         </div>
+      )}
+      {creatorBuild && (
+        <footer className="creator-run-actions">
+          <button className="text-button" onClick={back}>
+            <StudioIcon name="back" />
+            {backLabel}
+          </button>
+          {showHistory && backLabel !== "返回运行记录" && (
+            <button
+              className="text-button"
+              onClick={() =>
+                studioNavigate
+                  ? studioNavigate("history", task.chainId)
+                  : showHistory()
+              }
+            >
+              <StudioIcon name="history" />
+              运行记录
+            </button>
+          )}
+          {retryRound && canReplay && detail?.record && (
+            <button
+              onClick={() =>
+                void perform(async () =>
+                  retryRound(
+                    detail.record!,
+                    detail.host?.origin ?? confirmed?.origin,
+                  ),
+                )
+              }
+              disabled={busy}
+            >
+              <StudioIcon name="refresh" />
+              重新测试
+            </button>
+          )}
+          {source && (
+            <>
+              {retryGroups &&
+                !automatic &&
+                canReplay &&
+                !!source.failed?.length && (
+                  <button
+                    disabled={busy}
+                    className="primary"
+                    onClick={() =>
+                      void perform(async () =>
+                        retryGroups(source, task.requestId),
+                      )
+                    }
+                  >
+                    <StudioIcon name="refresh" />
+                    重试失败项
+                  </button>
+                )}
+              <button onClick={() => setCapture({ source, failed: false })}>
+                保存为稳定用例
+              </button>
+              {!!source.failed?.length && (
+                <button onClick={() => setCapture({ source, failed: true })}>
+                  保存失败组
+                </button>
+              )}
+            </>
+          )}
+          {capture && stableStore && (
+            <SaveStableDialog
+              {...stableStore}
+              source={capture.source}
+              failuresOnly={capture.failed}
+              pluginName={detail?.record?.plugin.name ?? "Creator 构建"}
+              close={() => setCapture(undefined)}
+              done={(v) => {
+                setCapture(undefined);
+                setSavedMessage(
+                  "已保存「" + v.collection.title + "」到稳定用例库",
+                );
+              }}
+            />
+          )}
+
+          {stopControl}
+        </footer>
       )}
       {report && (
         <OriginalReport {...report} close={() => setReport(undefined)} />
