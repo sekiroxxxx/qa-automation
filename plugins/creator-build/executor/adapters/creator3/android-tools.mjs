@@ -1,7 +1,6 @@
 import { realpath, stat } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
 import { deadline, waitFor, withDeadline } from '../../../connectors/launcher/common.mjs';
-import { isAbsolutePath, normalizePathKey, sameInstallation, samePath } from '../../../shared/platform-paths.mjs';
+import { fileUrlToPathKey, isAbsolutePath, sameInstallation, samePath } from '../../../shared/platform-paths.mjs';
 
 const sameOptionalPath = (left, right) => (!left && !right) || samePath(left, right);
 
@@ -101,7 +100,12 @@ function preferenceResult(tool, status, preference, error) {
 // The launcher verifies the editor page inside the selected installation.
 // Keep its exact file, excluding transient URL parameters, across a restart.
 function editorFile(page) {
-    try { return normalizePathKey(fileURLToPath(page.url())); } catch { return undefined; }
+    const url = page?.url?.();
+    if (typeof url !== 'string') return undefined;
+    const key = fileUrlToPathKey(url);
+    if (key) return key;
+    const posix = fileUrlToPathKey(url, 'posix');
+    return posix ? (process.platform === 'win32' ? posix.toLowerCase() : posix) : undefined;
 }
 
 // Pin the page for the whole operation. A reconnect may retain the same

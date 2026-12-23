@@ -57,7 +57,7 @@ function fixture() {
             }
             if (typeof args === 'string') return { platforms: [{ id: 'web', title: 'Web', categoryId: 'native' },
                 { id: 'windows', title: 'Windows', categoryId: 'native' }] };
-            const req = () => path;
+            const req = () => path.posix;
             req.cache = {
                 [args.modulePath]: { exports: { acquireCreatorBuilderApi: async () => ({
                     builder: { ...state.api, checkBuildOption: () => ({ valid: true }), preferences: { get: id =>
@@ -446,7 +446,7 @@ for (const suffix of ['.js', '.ccc']) {
             queryPlatformConfig: () => { configQueries++; throw new Error('optional query unavailable'); },
             getDynamicPlatformDefinitions: () => { dynamicQueries++; throw new Error('optional definitions unavailable'); },
         };
-        const req = id => { assert.equal(id, 'path'); return path; };
+        const req = id => { assert.equal(id, 'path'); return path.posix; };
         req.resolve = name => name;
         req.cache = {
             [base + '/dist/builder-api/creator' + suffix]: { exports: {

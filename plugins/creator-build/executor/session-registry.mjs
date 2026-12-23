@@ -1,7 +1,7 @@
 import { pathKey, separate } from './lifecycle.mjs';
-import { sameInstallation, samePath } from '../shared/platform-paths.mjs';
+import { isAbsolutePath, sameInstallation, samePath } from '../shared/platform-paths.mjs';
 import { randomUUID } from 'node:crypto';
-import { isAbsolute, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
 const projectKey = path => pathKey(path) ?? path?.normalize().toLowerCase();
@@ -34,7 +34,7 @@ function targetIdentity(target) {
     const { launchMode, version, creatorPath, dashboardPath, projectPath, creationReceiptId } = target;
     if (!['direct', 'dashboard'].includes(launchMode)) throw new Error('启动方式无效');
     function path(value) {
-        if (typeof value !== 'string' || !isAbsolute(value)) throw new Error('使用登记需要目标绝对路径');
+        if (typeof value !== 'string' || !isAbsolutePath(value)) throw new Error('使用登记需要目标绝对路径');
         return resolve(value);
     }
     return { launchMode, version: requireId(version, 'version'), creatorPath: path(creatorPath),

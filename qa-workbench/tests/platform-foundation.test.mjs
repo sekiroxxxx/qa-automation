@@ -90,6 +90,22 @@ test("dist-electron platformPaths handles Windows and macOS adversarial inputs",
     fileUrlToPathKey("file:///C:/foo/100%/a.json", "win32"),
     "c:\\foo\\100%\\a.json",
   );
+  assert.equal(
+    sameFileUrl(
+      "file:///fixture/sub.html",
+      "file:///fixture/sub.html?x=1#y",
+      "win32",
+    ),
+    true,
+  );
+  assert.equal(
+    sameFileUrl(
+      "file:///C:/fixture/sub.html",
+      "file:///fixture/sub.html",
+      "win32",
+    ),
+    false,
+  );
   const mixed = ["a\\b.js", "a2\\c.js", "a/a.js"];
   assert.deepEqual(sortRelativePaths(mixed).map(toPosixRelativePath), [
     "a/a.js",
