@@ -20,6 +20,8 @@ mock.module(new URL('../host.mjs', import.meta.url), {
     spawnWithCdp: (executable, args) => machine.spawn(executable, args),
     waitForOwnedCdp: async pid => machine.waitForCdp(pid),
     ownedProcess: async owner => machine.ownedProcess(owner),
+    inspectOwnedProcess: async owner => machine.inspectOwnedProcess(owner),
+    inspectControllerProcess: async pid => machine.inspectControllerProcess(pid),
     stopOwnedProcess: async owner => machine.stopOwnedProcess(owner),
   },
 });
@@ -103,6 +105,20 @@ async function fixture(t) {
     if (current.startedAt !== owner.startedAt || current.command !== owner.command)
       throw new LaunchError('creator-identity', '进程身份已变化');
     return current;
+  };
+  const inspectOwnedProcess = owner => {
+    const current = processTable.find(process => process.pid === owner.pid);
+    if (!current) return { state: 'exited' };
+    if (current.startedAt !== owner.startedAt || current.command !== owner.command) {
+      return { state: 'changed', reason: '进程身份已变化', replacement: current };
+    }
+    return { state: 'alive', process: current };
+  };
+  const inspectControllerProcess = pid => {
+    const current = processTable.find(process => process.pid === pid);
+    return current
+      ? { state: 'alive', pid, startedAt: current.startedAt }
+      : { state: 'exited', pid };
   };
   const stopOwnedProcess = owner => {
     const current = ownedProcess(owner);
@@ -312,7 +328,17 @@ async function fixture(t) {
     return browser;
   };
 
-  machine = { readApp, spawn, processTable, waitForCdp, connect, ownedProcess, stopOwnedProcess };
+  machine = {
+    readApp,
+    spawn,
+    processTable,
+    waitForCdp,
+    connect,
+    ownedProcess,
+    inspectOwnedProcess,
+    inspectControllerProcess,
+    stopOwnedProcess,
+  };
   return { root, dash, two, three, project2, project3, events, processTable, state, browsers, getOptions: () => options };
 }
 

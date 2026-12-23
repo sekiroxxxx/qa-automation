@@ -13,6 +13,7 @@
 | 构建、调试、验证工作台或组包 | [工作台开发说明](qa-workbench/README.md) |
 | 扩展平台参数、增加产物判据、使用 CLI | [Creator 执行器](plugins/creator-build/README.md) · [接入器](plugins/creator-build/connectors/launcher/README.md) |
 | 维护预览、发现清单、任务或历史报告 | [自动化契约](contracts/automation/README.md) |
+| 维护 Mac / Windows 跨平台底座契约与红线 | [跨平台底座契约](docs/cross-platform-foundation.md) |
 | 运行 PinK 独立后端 | [PinK 构建说明](plugins/pink-build/README.md) · [构建用例索引](docs/pink-build-cases.md) |
 | 查阅早期范围和决策 | [自动化需求](docs/pink-automation-requirements-baseline.md) · [回归用例](docs/pink-regression-cases.md) · [历史记录](docs/archive/README.md) |
 

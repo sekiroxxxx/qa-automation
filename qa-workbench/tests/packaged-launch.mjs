@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+  access,
   cp,
   mkdir,
   mkdtemp,
@@ -8,12 +9,18 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { join, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { _electron } from "playwright-core";
 import { workbenchEnvironment } from "./automation-navigation.mjs";
 
+const pathKey = (value) =>
+  process.platform === "win32" ? value.toLowerCase() : value;
+
 async function assertSamePath(actual, expected) {
-  assert.equal(await realpath(actual), await realpath(expected));
+  assert.equal(
+    pathKey(await realpath(actual)),
+    pathKey(await realpath(expected)),
+  );
 }
 
 async function checkCreatorSource(app, catalog, directory, creator) {
@@ -44,15 +51,17 @@ async function checkCreatorSource(app, catalog, directory, creator) {
     ),
   );
   const root = await realpath(join(directory, creator.id));
+  await access(join(root, "shared", "platform-paths.mjs"));
   const source = catalog.sources?.[creator.id];
   if (source) {
-    assert.equal(source.entry, join(root, creator.entry));
+    assert.equal(pathKey(source.entry), pathKey(join(root, creator.entry)));
     assert.match(source.codeDigest, /^[a-f0-9]{64}$/);
   }
   function loadedModule(...parts) {
     const path = join(...parts);
-    const matches = loaded.filter((file) => file.endsWith(sep + path));
-    assert.deepEqual(matches, [join(root, path)]);
+    const suffix = pathKey(sep + path);
+    const matches = loaded.filter((file) => pathKey(file).endsWith(suffix));
+    assert.deepEqual(matches.map(pathKey), [pathKey(join(root, path))]);
     return matches[0];
   }
   return {
@@ -76,7 +85,7 @@ export async function checkPackagedLaunch({
   bundled = creator ? [creator] : [],
   bundledNode,
 }) {
-  const bundled = join(resources, "plugins");
+  const bundledDir = join(resources, "plugins");
   const launches = [];
   async function check(profile, directory, scenario) {
     const env = workbenchEnvironment(profile);
@@ -108,9 +117,33 @@ export async function checkPackagedLaunch({
       await assertSamePath(runtime.executable, executablePath);
       await assertSamePath(runtime.resources, resources);
       await assertSamePath(runtime.appPath, join(resources, "app"));
-      assert.equal(
+      await assertSamePath(
         fileURLToPath(page.url()),
         join(runtime.appPath, "dist/index.html"),
+      );
+      const packagedModulePath = join(
+        runtime.appPath,
+        "dist-electron/shared/platformPaths.js",
+      );
+      await access(packagedModulePath);
+      const packagedPlatform = await import(
+        pathToFileURL(packagedModulePath).href
+      );
+      assert.equal(
+        packagedPlatform.samePath("C:/Foo/Bar/", "c:\\foo\\bar", "win32"),
+        true,
+      );
+      assert.equal(
+        packagedPlatform.pathsSeparate("C:\\", "C:\\foo", "win32"),
+        false,
+      );
+      assert.equal(
+        packagedPlatform.sameInstallation(
+          "C:\\Cocos\\CocosCreator.exe",
+          "c:/cocos/",
+          "win32",
+        ),
+        true,
       );
       const { settings, catalog } = await page.evaluate(async () => ({
         settings: await window.qa.getSettings(),
@@ -146,7 +179,10 @@ export async function checkPackagedLaunch({
           creator,
         );
         if (loaded.source) {
-          assert.equal(loaded.source.bundled, directory === bundled);
+          assert.equal(
+            loaded.source.bundled,
+            pathKey(directory) === pathKey(bundledDir),
+          );
           const release = JSON.parse(
             await readFile(join(runtime.appPath, "build-info.json"), "utf8"),
           );
@@ -163,7 +199,7 @@ export async function checkPackagedLaunch({
 
       // A working external plugin has no settings panel in V4. Exercise
       // persistence via the host, then verify the loaded modules after restart.
-      if (directory !== bundled)
+      if (pathKey(directory) !== pathKey(bundledDir))
         await page.evaluate(async (pluginsDirectory) => {
           const { nodePath, outputDirectory } = await window.qa.getSettings();
           await window.qa.saveSettings({
@@ -171,7 +207,7 @@ export async function checkPackagedLaunch({
             nodePath,
             outputDirectory,
           });
-        }, bundled);
+        }, bundledDir);
       assert.deepEqual(errors, []);
     } finally {
       await app.close();
@@ -179,18 +215,18 @@ export async function checkPackagedLaunch({
   }
 
   const clean = await mkdtemp(join(root, "clean-"));
-  await check(clean, bundled, creator ? "clean-bundle" : "clean-empty");
+  await check(clean, bundledDir, creator ? "clean-bundle" : "clean-empty");
   if (creator) {
     const profile = await mkdtemp(join(root, "upgrade-"));
     const previous = join(profile, "previous", "plugins");
-    await cp(bundled, previous, { recursive: true });
+    await cp(bundledDir, previous, { recursive: true });
     await mkdir(join(profile, "data"));
     await writeFile(
       join(profile, "data/settings-v2.json"),
       JSON.stringify({ pluginsDirectory: previous }),
     );
     await check(profile, previous, "saved-external");
-    await check(profile, bundled, "restored-bundle");
+    await check(profile, bundledDir, "restored-bundle");
   }
   return launches;
 }

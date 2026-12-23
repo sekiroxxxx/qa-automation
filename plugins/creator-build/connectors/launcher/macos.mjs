@@ -1,31 +1,32 @@
 import { execFile, spawn } from 'node:child_process';
 import { access, realpath, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
-import { basename, dirname, extname, isAbsolute, join, posix } from 'node:path';
+import { basename, dirname, extname, join } from 'node:path';
 import { promisify } from 'node:util';
+import {
+  canonicalAppPath as sharedCanonicalAppPath,
+  isAbsolutePath,
+  normalizePathKey,
+  samePath as sharedSamePath,
+} from '../../shared/platform-paths.mjs';
 import { cdpArgs, findCdpEndpoint, LaunchError, remaining, waitFor, withDeadline } from './common.mjs';
 
 const exec = promisify(execFile);
 
 export function normalizePath(value) {
-  if (typeof value !== 'string' || !value) return '';
-  return posix.normalize(value).replace(/\/+$/, '') || '/';
+  return normalizePathKey(value, 'darwin');
 }
 
 export function samePath(left, right) {
-  return Boolean(left && right && normalizePath(left) === normalizePath(right));
+  return sharedSamePath(left, right, 'darwin');
 }
 
 export function canonicalAppPath(input) {
-  if (typeof input !== 'string' || !input) return '';
-  if (posix.extname(input) !== '.app' && posix.basename(posix.dirname(input)) === 'MacOS' && posix.basename(posix.dirname(posix.dirname(input))) === 'Contents') {
-    return posix.dirname(posix.dirname(posix.dirname(input)));
-  }
-  return input;
+  return sharedCanonicalAppPath(input, 'darwin');
 }
 
 export async function resolveInstallationPath(input, label = '安装') {
-  if (typeof input !== 'string' || !isAbsolute(input)) throw new LaunchError('installation', '请选择' + label + '的完整路径');
+  if (typeof input !== 'string' || !isAbsolutePath(input, 'darwin')) throw new LaunchError('installation', '请选择' + label + '的完整路径');
   const resolved = await realpath(input);
   const info = await stat(resolved);
   if (info.isDirectory()) return resolved;
@@ -37,7 +38,7 @@ export async function resolveInstallationPath(input, label = '安装') {
 
 export async function readApp(input, kind) {
   if (process.platform !== 'darwin') throw new LaunchError('installation', '当前接入模块支持 macOS');
-  if (typeof input !== 'string' || !isAbsolute(input)) throw new LaunchError('installation', '请选择绝对安装路径');
+  if (typeof input !== 'string' || !isAbsolutePath(input, 'darwin')) throw new LaunchError('installation', '请选择绝对安装路径');
   const file = await realpath(input);
   let appPath = file;
   if (extname(file) !== '.app') {
@@ -80,11 +81,76 @@ export function originalProcess(owner, table) {
   return /<defunct>$/.test(current.command) ? null : current;
 }
 
+export async function inspectProductProcesses() {
+  return { processes: await processes(), inaccessible: [] };
+}
+
+export async function inspectOwnedProcess(owner) {
+  if (!owner?.startedAt) throw new LaunchError('creator-identity', '缺少进程启动身份');
+  let table;
+  try {
+    table = await processes();
+  } catch (error) {
+    return {
+      state: 'unknown',
+      reason: '无法查询目标进程状态：' + (error?.message || String(error)),
+      error,
+    };
+  }
+  const current = table.find(entry => entry.pid === owner.pid);
+  if (!current || /<defunct>$/.test(current.command)) return { state: 'exited' };
+  if (current.startedAt !== owner.startedAt || current.command !== owner.command) {
+    return { state: 'changed', reason: '进程身份已变化', replacement: current };
+  }
+  return { state: 'alive', process: current };
+}
+
 export async function ownedProcess(owner) {
-  const current = originalProcess(owner, await processes());
-  if (current && current.command !== owner.command)
-    throw new LaunchError('creator-identity', '进程身份已变化');
-  return current;
+  const result = await inspectOwnedProcess(owner);
+  if (result.state === 'alive') return result.process;
+  if (result.state === 'exited') return null;
+  if (result.state === 'changed') throw new LaunchError('creator-identity', result.reason);
+  throw new LaunchError('process-query', result.reason, { cause: result.error });
+}
+
+export async function inspectControllerProcess(pid) {
+  if (!Number.isInteger(pid) || pid < 1) {
+    return { state: 'unknown', pid, reason: '控制器进程编号无效' };
+  }
+  try {
+    const { stdout } = await exec('/bin/ps', ['-p', String(pid), '-o', 'pid=,ppid=,lstart=,command='], {
+      timeout: 4000,
+      env: { ...process.env, LC_ALL: 'C' },
+    });
+    const line = stdout.split('\n').map(item => item.trim()).find(Boolean);
+    if (!line) return { state: 'exited', pid };
+    const row = line.match(/^(\d+)\s+(\d+)\s+(\S+\s+\S+\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.*)$/);
+    if (!row) return { state: 'unknown', pid, reason: '无法解析控制器进程状态' };
+    if (/<defunct>$/.test(row[4])) return { state: 'exited', pid };
+    return { state: 'alive', pid, startedAt: row[3] };
+  } catch (error) {
+    if (error?.code === 1 && !String(error?.stdout ?? '').trim()) {
+      try {
+        process.kill(pid, 0);
+        return { state: 'alive', pid };
+      } catch (signalError) {
+        if (signalError?.code === 'ESRCH') return { state: 'exited', pid };
+        if (signalError?.code === 'EPERM') return { state: 'alive', pid };
+        return {
+          state: 'unknown',
+          pid,
+          reason: '无法查询控制器进程状态：' + (signalError?.message || String(signalError)),
+          error: signalError,
+        };
+      }
+    }
+    return {
+      state: 'unknown',
+      pid,
+      reason: '无法查询控制器进程状态：' + (error?.message || String(error)),
+      error,
+    };
+  }
 }
 
 export async function stopOwnedProcess(owner, until, stage = 'creator-close') {

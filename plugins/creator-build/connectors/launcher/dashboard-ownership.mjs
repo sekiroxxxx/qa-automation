@@ -9,17 +9,24 @@ import { LaunchError } from './common.mjs';
 
 function refuse(reason) { throw new LaunchError('dashboard-identity', reason); }
 
-// Kernel-owned exclusion disappears even on SIGKILL. No protocol or requests
-// on this socket. A port collision only denies admission, never grants it.
-async function lock(hash) {
+export async function acquireDashboardLock(hash, { platform = process.platform } = {}) {
   const server = createServer(socket => socket.destroy());
+  const options = platform === 'win32'
+    ? { path: `\\\\.\\pipe\\qa-automation-dashboard-${hash.slice(0, 32)}`, exclusive: true }
+    : { host: '127.0.0.1', port: 30000 + parseInt(hash.slice(0, 8), 16) % 16000, exclusive: true };
   await new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen({ host: '127.0.0.1', port: 30000 + parseInt(hash.slice(0, 8), 16) % 16000,
-      exclusive: true }, resolve);
-  }).catch(() => refuse('Dashboard 控制锁不可用，可能由其他工作台持有'));
+    server.listen(options, resolve);
+  });
   server.unref();
   return () => new Promise(resolve => server.close(resolve));
+}
+
+// Kernel-owned exclusion disappears even on SIGKILL. No protocol or requests
+// on this socket. A collision only denies admission, never grants it.
+async function lock(hash) {
+  return acquireDashboardLock(hash).catch(() =>
+    refuse('Dashboard 控制锁不可用，可能由其他工作台持有'));
 }
 
 const digest = text => createHash('sha256').update(text).digest('hex');

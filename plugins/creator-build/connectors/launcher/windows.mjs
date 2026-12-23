@@ -1,7 +1,13 @@
 import { execFile } from 'node:child_process';
 import { realpath, stat } from 'node:fs/promises';
-import { basename, dirname, extname, isAbsolute, join, win32 } from 'node:path';
+import { basename, dirname, extname, join } from 'node:path';
 import { promisify } from 'node:util';
+import {
+  canonicalAppPath as sharedCanonicalAppPath,
+  isAbsolutePath,
+  normalizePathKey,
+  samePath as sharedSamePath,
+} from '../../shared/platform-paths.mjs';
 import { cdpArgs, findCdpEndpoint, LaunchError, remaining, waitFor, withDeadline } from './common.mjs';
 
 const exec = promisify(execFile);
@@ -36,21 +42,19 @@ function parseJson(value) {
 }
 
 export function normalizePath(value) {
-  if (typeof value !== 'string' || !value) return '';
-  return win32.normalize(value).replace(/[\\/]+$/, '').toLowerCase();
+  return normalizePathKey(value, 'win32');
 }
 
 export function samePath(left, right) {
-  return !!left && !!right && normalizePath(left) === normalizePath(right);
+  return sharedSamePath(left, right, 'win32');
 }
 
 export function canonicalAppPath(input) {
-  if (typeof input !== 'string' || !input) return '';
-  return win32.extname(input).toLowerCase() === '.exe' ? win32.dirname(input) : input;
+  return sharedCanonicalAppPath(input, 'win32');
 }
 
 export async function resolveInstallationPath(input, label = '安装') {
-  if (typeof input !== 'string' || !isAbsolute(input)) throw new LaunchError('installation', '请选择' + label + '的完整路径');
+  if (typeof input !== 'string' || !isAbsolutePath(input, 'win32')) throw new LaunchError('installation', '请选择' + label + '的完整路径');
   const resolved = await realpath(input);
   const info = await stat(resolved);
   if (info.isDirectory() || (info.isFile() && extname(resolved).toLowerCase() === '.exe')) return resolved;
@@ -65,6 +69,7 @@ function processRows(value) {
     return [{
       pid: Number(row.pid),
       parent: Number(row.parent),
+      name: typeof row.name === 'string' ? row.name : '',
       startedAt: typeof row.startedAt === 'string' ? row.startedAt : '',
       executablePath: typeof row.executablePath === 'string' ? row.executablePath : '',
       command: typeof row.command === 'string' ? row.command : '',
@@ -74,11 +79,12 @@ function processRows(value) {
 
 async function readProcess(pid) {
   const script = `
-$p = Get-CimInstance Win32_Process -Filter "ProcessId = ${Number(pid)}" -ErrorAction SilentlyContinue | Select-Object -First 1
+$p = Get-CimInstance Win32_Process -Filter "ProcessId = ${Number(pid)}" -ErrorAction Stop | Select-Object -First 1
 $items = @(if ($p) {
   [pscustomobject]@{
     pid = [int]$p.ProcessId
     parent = [int]$p.ParentProcessId
+    name = [string]$p.Name
     startedAt = if ($p.CreationDate) { $p.CreationDate.ToUniversalTime().ToString('o') } else { $null }
     executablePath = [string]$p.ExecutablePath
     command = [string]$p.CommandLine
@@ -92,7 +98,7 @@ ConvertTo-Json -InputObject $items -Compress -Depth 3
 
 export async function readApp(input, kind) {
   if (process.platform !== 'win32') throw new LaunchError('installation', '当前接入模块支持 Windows 和 macOS');
-  if (typeof input !== 'string' || !isAbsolute(input)) throw new LaunchError('installation', '请选择绝对安装路径');
+  if (typeof input !== 'string' || !isAbsolutePath(input, 'win32')) throw new LaunchError('installation', '请选择绝对安装路径');
   const requested = await stat(input).catch(() => null);
   if (!requested) throw new LaunchError('installation', '所选安装路径不存在');
   const expectedName = kind === 'dashboard' ? 'CocosDashboard.exe' : 'CocosCreator.exe';
@@ -129,15 +135,33 @@ $v = (Get-Item -LiteralPath ${powerShellString(file)}).VersionInfo
   return { appPath, resourcesPath, executable: file, version };
 }
 
-export async function processes() {
+export function classifyProductProcesses(rows) {
+  const helperPattern = /--type=|--node-ipc|bootstrap-fork|--clientProcessId/i;
+  const inaccessibleNames = new Set();
+  const matched = [];
+  for (const row of rows) {
+    if (!row.command && !row.executablePath) {
+      if (row.name) inaccessibleNames.add(row.name);
+      // Keep the enumerated PID visible so historical recovery never treats an
+      // inaccessible live editor/Dashboard as exited.
+      matched.push(row);
+      continue;
+    }
+    if (helperPattern.test(row.command)) continue;
+    matched.push(row);
+  }
+  return { processes: matched, inaccessible: [...inaccessibleNames] };
+}
+
+export async function inspectProductProcesses() {
   const script = `
 $items = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
-  $_.Name -in @('CocosCreator.exe', 'CocosDashboard.exe') -and
-  $_.CommandLine -notmatch '--type=|--node-ipc|bootstrap-fork|--clientProcessId'
+  $_.Name -like 'CocosCreator*.exe' -or $_.Name -ieq 'CocosDashboard.exe'
 } | ForEach-Object {
   [pscustomobject]@{
     pid = [int]$_.ProcessId
     parent = [int]$_.ParentProcessId
+    name = [string]$_.Name
     startedAt = if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString('o') } else { $null }
     executablePath = [string]$_.ExecutablePath
     command = [string]$_.CommandLine
@@ -145,28 +169,74 @@ $items = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
 })
 ConvertTo-Json -InputObject $items -Compress -Depth 3
 `;
-  return processRows(await runPowerShell(script));
+  return classifyProductProcesses(processRows(await runPowerShell(script)));
 }
 
-function checkOwner(owner, current) {
+export async function processes() {
+  return (await inspectProductProcesses()).processes;
+}
+
+export function originalProcess(owner, table) {
   if (!owner?.startedAt) throw new LaunchError('creator-identity', '缺少进程启动身份');
+  const current = table.find(entry => entry.pid === owner?.pid);
   if (!current) return null;
+  if (
+    current.startedAt !== owner.startedAt ||
+    (current.executablePath && owner.executablePath && !samePath(current.executablePath, owner.executablePath))
+  ) {
+    throw new LaunchError('creator-identity', '进程身份已变化');
+  }
+  return current;
+}
+
+export async function inspectOwnedProcess(owner) {
+  if (!owner?.startedAt) throw new LaunchError('creator-identity', '缺少进程启动身份');
+  let current;
+  try {
+    current = await readProcess(owner.pid);
+  } catch (error) {
+    return {
+      state: 'unknown',
+      reason: '无法查询目标进程状态：' + (error?.message || String(error)),
+      error,
+    };
+  }
+  if (!current) return { state: 'exited' };
   if (
     current.startedAt !== owner.startedAt ||
     !samePath(current.executablePath, owner.executablePath) ||
     current.command !== owner.command
-  )
-    throw new LaunchError('creator-identity', '进程身份已变化');
-  return current;
-}
-
-export function originalProcess(owner, table) {
-  return checkOwner(owner, table.find(entry => entry.pid === owner?.pid));
+  ) {
+    return { state: 'changed', reason: '进程身份已变化', replacement: current };
+  }
+  return { state: 'alive', process: current };
 }
 
 export async function ownedProcess(owner) {
-  if (!owner?.startedAt) throw new LaunchError('creator-identity', '缺少进程启动身份');
-  return checkOwner(owner, await readProcess(owner.pid));
+  const result = await inspectOwnedProcess(owner);
+  if (result.state === 'alive') return result.process;
+  if (result.state === 'exited') return null;
+  if (result.state === 'changed') throw new LaunchError('creator-identity', result.reason);
+  throw new LaunchError('process-query', result.reason, { cause: result.error });
+}
+
+export async function inspectControllerProcess(pid) {
+  if (!Number.isInteger(pid) || pid < 1) {
+    return { state: 'unknown', pid, reason: '控制器进程编号无效' };
+  }
+  try {
+    const row = await readProcess(pid);
+    return row
+      ? { state: 'alive', pid, startedAt: row.startedAt, executablePath: row.executablePath }
+      : { state: 'exited', pid };
+  } catch (error) {
+    return {
+      state: 'unknown',
+      pid,
+      reason: '无法查询控制器进程状态：' + (error?.message || String(error)),
+      error,
+    };
+  }
 }
 
 async function requestClose(pid, until, stage, { allowMissingWindow = false } = {}) {
@@ -197,8 +267,9 @@ export async function stopOwnedProcess(owner, until, stage = 'creator-close') {
   await waitFor(async () => {
     const current = await withDeadline(() => readProcess(owner.pid), until, stage);
     if (!current) return true;
-    if (current.startedAt !== owner.startedAt || !samePath(current.executablePath, owner.executablePath)) return true;
-    if (current.command !== owner.command) throw new LaunchError('creator-identity', '进程身份已变化');
+    if (current.startedAt !== owner.startedAt) return true;
+    if (current.executablePath && !samePath(current.executablePath, owner.executablePath)) return true;
+    if (current.command && current.command !== owner.command) throw new LaunchError('creator-identity', '进程身份已变化');
     // First project import can swallow the first WM_CLOSE while the renderer is busy,
     // whereas a closing Electron app drops MainWindowHandle before its teardown finishes.
     if (Date.now() - lastRequest >= 3000) {
@@ -246,10 +317,12 @@ if (-not $p) { throw '启动目标进程失败' }
   return { pid, parent: Number.isInteger(parent) && parent > 0 ? parent : process.pid };
 }
 
-export async function waitForOwnedCdp(pid, until) {
+export async function waitForOwnedCdp(pid, until, signal) {
   if (!Number.isInteger(pid) || pid < 1) throw new LaunchError('cdp-endpoint', '启动进程身份无效');
   return waitFor(async () => {
-    if (!await readProcess(pid)) throw new LaunchError('startup', '应用在接入前退出');
+    const status = await inspectControllerProcess(pid);
+    if (status.state === 'exited') throw new LaunchError('startup', '应用在接入前退出');
+    if (status.state === 'unknown') throw new LaunchError('process-query', status.reason, { cause: status.error });
     const stdout = await runPowerShell(`
 $ports = @(Get-NetTCPConnection -State Listen -OwningProcess ${Number(pid)} -ErrorAction SilentlyContinue |
   Where-Object { $_.LocalAddress -eq '127.0.0.1' } |
@@ -262,7 +335,7 @@ ConvertTo-Json -InputObject $ports -Compress
     const ports = parseJson(stdout);
     const values = Array.isArray(ports) ? ports : ports === undefined ? [] : [ports];
     return findCdpEndpoint(values.filter(Number.isInteger).map(port => `http://127.0.0.1:${port}`));
-  }, until, 'cdp-endpoint');
+  }, until, 'cdp-endpoint', signal);
 }
 
 export const windowsHelpers = Object.freeze({ sameWindowsPath: samePath, normalizeWindowsPath: normalizePath, quoteWindowsArg });
