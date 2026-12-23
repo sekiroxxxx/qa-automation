@@ -1,4 +1,7 @@
-import { stableOriginSchema } from "../../shared/automationHost.js";
+import {
+  stableOriginSchema,
+  type StableOrigin,
+} from "../../shared/automationHost.js";
 import type { BuildDraft } from "./buildDraft.js";
 import { z } from "zod";
 import {
@@ -14,14 +17,36 @@ import { savedCollectionSchema, type SavedCollection } from "./collections.js";
 import { caseTargetRows, targetFingerprint } from "./targetDrafts.js";
 
 type Target = Record<string, unknown>;
+type Business = Pick<Collection, "pluginId" | "chainId">;
+const creatorBuild = { pluginId: "creator-build", chainId: "build" };
+type StableScope = Business & {
+  revision: string;
+  staticCases?: CaseDefinition[];
+};
 export type StableCase = SavedCollection & {
   stable: NonNullable<SavedCollection["stable"]>;
 };
-export function isStableCase(entry: SavedCollection): entry is StableCase {
+function belongsTo(
+  entry: SavedCollection,
+  scope: Business,
+): entry is StableCase {
   return (
     !!entry.stable &&
-    entry.collection.pluginId === "creator-build" &&
-    entry.collection.chainId === "build"
+    entry.collection.pluginId === scope.pluginId &&
+    entry.collection.chainId === scope.chainId
+  );
+}
+
+// Creator bindings and routes must never accept a different product's snapshot.
+export function isStableCase(entry: SavedCollection): entry is StableCase {
+  return belongsTo(entry, creatorBuild);
+}
+
+export function matchesStableRevision(entry: StableCase, origin: StableOrigin) {
+  return (
+    entry.collection.id === origin.collectionId &&
+    entry.stable.familyId === origin.familyId &&
+    entry.stable.revision === origin.revision
   );
 }
 
@@ -29,24 +54,30 @@ export function isStableCase(entry: SavedCollection): entry is StableCase {
 export function stableRevisions(
   saved: SavedCollection[],
   current?: SavedCollection,
+  scope: Business = creatorBuild,
 ) {
-  const entries = saved.filter(isStableCase);
+  const entries = saved.filter((s) => belongsTo(s, scope));
   if (
     current &&
-    isStableCase(current) &&
+    belongsTo(current, scope) &&
     !entries.some((s) => s.collection.id === current.collection.id)
   )
     entries.push(current);
   return entries.sort((a, b) => b.stable.revision - a.stable.revision);
 }
 
+function familyKey(entry: SavedCollection) {
+  const { pluginId, chainId } = entry.collection;
+  return JSON.stringify([pluginId, chainId, entry.stable?.familyId]);
+}
+
 export function latestStableCases(revisions: StableCase[]) {
   const latest = new Map<string, StableCase>();
   for (const entry of revisions) {
-    const { familyId, revision } = entry.stable;
-    const previous = latest.get(familyId);
-    if (!previous || previous.stable.revision < revision)
-      latest.set(familyId, entry);
+    const key = familyKey(entry);
+    const previous = latest.get(key);
+    if (!previous || previous.stable.revision < entry.stable.revision)
+      latest.set(key, entry);
   }
   return [...latest.values()];
 }
@@ -55,12 +86,8 @@ export function withoutStableFamily(
   saved: SavedCollection[],
   entry: StableCase,
 ) {
-  return saved.filter(
-    (s) =>
-      s.collection.pluginId !== entry.collection.pluginId ||
-      s.collection.chainId !== entry.collection.chainId ||
-      s.stable?.familyId !== entry.stable.familyId,
-  );
+  const key = familyKey(entry);
+  return saved.filter((s) => familyKey(s) !== key);
 }
 
 export const stableBindingSchema = z.object({
@@ -75,6 +102,7 @@ export type StableBinding = z.infer<typeof stableBindingSchema>;
 export const singleSlot = "single";
 export type CaseSource = {
   collection: Collection;
+  scope?: StableScope;
   definitions?: CaseDefinition[];
   targetDefinitions?: TargetDefinitions[];
   target: Target;
@@ -85,10 +113,7 @@ export type CaseSource = {
   current?: string;
   excluded?: string[];
   base?: SavedCollection;
-  sources?: Record<
-    string,
-    import("../../shared/automationHost.js").StableOrigin
-  >;
+  sources?: Record<string, StableOrigin>;
   originalGroups?: Map<string, string>;
 };
 
@@ -109,7 +134,10 @@ export function asCaseGroups(
     })
   );
 }
-export function sourceRows(source: CaseSource) {
+export function sourceRows(
+  source: CaseSource,
+  pluginName = source.collection.pluginId,
+) {
   const rows =
     source.descriptor &&
     Array.isArray(source.target[source.descriptor.itemsKey])
@@ -120,16 +148,18 @@ export function sourceRows(source: CaseSource) {
       ? String(target[source.descriptor.itemIdKey] ?? "") || undefined
       : undefined;
     const definitions =
+      source.scope?.staticCases ??
       (id
         ? source.targetDefinitions?.find((v) => v.targetItemId === id)
             ?.definitions
-        : source.definitions) ?? [];
+        : source.definitions) ??
+      [];
     return {
       id,
       definitions,
       target,
       title: target.version
-        ? (id ? index + 1 + ". " : "") + "Creator " + target.version
+        ? (id ? index + 1 + ". " : "") + pluginName + " " + target.version
         : "当前用例",
       groups: asCaseGroups(source.collection, definitions).filter(
         (g) => g.targetItemId === id,
@@ -167,6 +197,33 @@ export function selectedDefinitions(
   }
   return [...picked.values()];
 }
+
+// Only Creator build accepts prepared snapshots. Static definitions must come
+// from the caller's installed chain, never from the file being imported.
+function checkScope(collection: Collection, scope: StableScope) {
+  if (
+    collection.pluginId !== scope.pluginId ||
+    collection.chainId !== scope.chainId
+  )
+    throw new Error("请选择当前业务和链路的稳定用例。");
+  if (collection.revision !== scope.revision)
+    throw new Error("稳定用例与当前链路修订不一致，请核对来源。");
+  if (scope.pluginId === creatorBuild.pluginId) {
+    if (scope.chainId !== creatorBuild.chainId || scope.staticCases)
+      throw new Error("Creator 构建须使用对应版本的动态用例定义。");
+  } else if (!scope.staticCases) throw new Error("缺少匹配的用例目录。");
+}
+
+export function selectStableCase(entry: SavedCollection, scope: StableScope) {
+  if (!belongsTo(entry, scope)) throw new Error("请选择当前业务的稳定用例。");
+  checkScope(entry.collection, scope);
+  const definitions = selectedDefinitions(
+    entry.collection,
+    scope.staticCases ?? entry.definitions,
+  );
+  return structuredClone({ ...entry, definitions });
+}
+
 export function saveStableCase(
   source: CaseSource,
   ids: ReadonlySet<string>,
@@ -176,16 +233,24 @@ export function saveStableCase(
 ): StableCase {
   if (!title.trim() || !ids.size)
     throw new Error("请填写名称并选择至少一个组合。");
-  if (
-    source.collection.pluginId !== "creator-build" ||
-    source.collection.chainId !== "build"
-  )
-    throw new Error("仅支持 Creator 构建用例。");
+  const scope = source.scope ?? {
+    ...creatorBuild,
+    revision: source.collection.revision,
+  };
+  checkScope(source.collection, scope);
+  if (previous) {
+    checkScope(previous.collection, scope);
+    if (source.base?.stable) {
+      checkScope(source.base.collection, scope);
+      if (familyKey(source.base) !== familyKey(previous))
+        throw new Error("来源与要保存的稳定用例修订不匹配。");
+    }
+  }
   const groups: ExecutionGroup[] = [],
     used = new Map<string, CaseDefinition>(),
     versions = new Set<string>();
   const groupSources: NonNullable<StableCase["stable"]["groupSources"]> = [];
-  for (const row of sourceRows(source)) {
+  for (const row of sourceRows(source, pluginName)) {
     for (const g of row.groups) {
       if (!ids.has(g.groupId)) continue;
       if (
@@ -195,14 +260,23 @@ export function saveStableCase(
         throw new Error(
           "组合「" + g.title + "」缺少选值，请指定字段或选择沿用工程配置。",
         );
-      for (const m of g.members) {
-        if (
-          Object.hasOwn(m.parameters, "packages.huawei-agc.serviceConfigPath")
+      const members = g.members.map((m) => ({
+        ...structuredClone(m),
+        instanceId: crypto.randomUUID(),
+      }));
+      if (source.scope?.staticCases) {
+        for (const m of members)
+          m.caseRevision ??= row.definitions.find(
+            (d) => d.id === m.caseId,
+          )?.revision;
+      } else if (
+        members.some((m) =>
+          Object.hasOwn(m.parameters, "packages.huawei-agc.serviceConfigPath"),
         )
-          throw new Error("请移除组合中的旧 AGC 文件路径，改用本轮材料。");
-      }
+      )
+        throw new Error("请移除组合中的旧 AGC 文件路径，改用本轮材料。");
       const defs = selectedDefinitions(
-        { ...source.collection, cases: [], groups: [g] },
+        { ...source.collection, cases: members, groups: undefined },
         row.definitions,
       );
       for (const d of defs) {
@@ -223,21 +297,20 @@ export function saveStableCase(
         groupId: crypto.randomUUID(),
         title: g.title,
         scopeId: g.scopeId ?? defs[0]?.groupScopes?.[0]?.id,
-        members: g.members.map((m) => ({
-          ...structuredClone(m),
-          instanceId: crypto.randomUUID(),
-        })),
+        members,
       });
     }
   }
   if (groups.length !== ids.size)
     throw new Error("所选组合和来源不匹配，请重新打开。");
+  // Splitting a flat field selection into groups can change the submission count.
+  const flat = source.scope?.staticCases && !source.collection.groups;
   const collection = collectionSchema.parse({
     ...source.collection,
     id: crypto.randomUUID(),
     title: title.trim(),
-    cases: [],
-    groups,
+    cases: flat ? groups.flatMap((g) => g.members) : [],
+    groups: flat ? undefined : groups,
   });
   return {
     collection,
@@ -250,15 +323,53 @@ export function saveStableCase(
       source: source.source,
       ...(previous && {
         parentRevision:
-          source.base?.stable?.familyId === previous.stable.familyId
-            ? source.base.stable.revision
-            : previous.stable.revision,
+          source.base?.stable?.revision ?? previous.stable.revision,
       }),
       taskId: source.taskId,
       versions: [...versions],
       groupSources,
     },
   };
+}
+
+// Library imports and local copies are independent families, never an
+// additional revision of a local entry with coincident IDs.
+export function copyStableCase(
+  value: SavedCollection,
+  scope: StableScope,
+  saved: SavedCollection[],
+  pluginName: string,
+  action: "复制" | "文件导入",
+) {
+  const { collection, definitions, stable } = selectStableCase(value, scope);
+  const names = new Set(
+    saved.filter((s) => belongsTo(s, scope)).map((s) => s.collection.title),
+  );
+  let title = collection.title;
+  for (let n = 1; names.has(title); n++)
+    title = collection.title + " · 副本 " + n;
+  const copy = saveStableCase(
+    {
+      collection,
+      scope,
+      definitions,
+      target: {},
+      source: action + " · " + collection.title + " · 修订 " + stable.revision,
+      sources: {
+        [singleSlot]: {
+          collectionId: collection.id,
+          title: collection.title,
+          familyId: stable.familyId,
+          revision: stable.revision,
+        },
+      },
+    },
+    new Set(asCaseGroups(collection, definitions).map((g) => g.groupId)),
+    title,
+    pluginName,
+  );
+  copy.stable.versions = stable.versions?.slice();
+  return copy;
 }
 
 export function stableVersion(binding: StableBinding, id = singleSlot) {

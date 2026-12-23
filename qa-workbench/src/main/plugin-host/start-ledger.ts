@@ -23,6 +23,8 @@ import {
 import {
   previewContextSchema,
   taskOriginSchema,
+  pluginSourceSchema,
+  type PluginSource,
   type ConfirmedStart,
   type PreviewContext,
   type TaskOrigin,
@@ -40,6 +42,7 @@ const entrySchema = z.object({
   pluginVersion: z.string(),
   output: z.string(),
   entry: z.string(),
+  pluginSource: pluginSourceSchema.optional(),
   explicitReport: z.boolean(),
   requestDigest: z.string(),
   previewDigest: z.string(),
@@ -190,6 +193,7 @@ export class StartLedger {
       entry.contextDigest,
       entry.pluginVersion,
       entry.entry,
+      entry.pluginSource?.codeDigest,
       entry.output,
     ]);
   }
@@ -199,11 +203,13 @@ export class StartLedger {
     entry: string,
     output: string,
     explicitReport: boolean,
+    pluginSource?: PluginSource,
   ) {
     const ref = startRef(snapshot.preview);
     const initial: Entry = {
       ref,
       pluginVersion,
+      pluginSource,
       entry,
       output,
       explicitReport,
@@ -298,6 +304,7 @@ export class StartLedger {
           ...ref,
           taskId: result.taskId,
           pluginVersion: entry.pluginVersion,
+          pluginSource: entry.pluginSource,
           explicitReport: entry.explicitReport,
           requestDigest: entry.requestDigest,
           previewDigest: entry.previewDigest,
@@ -305,8 +312,9 @@ export class StartLedger {
           inputRev: context?.inputRev,
           ...context?.origin,
           executions: (expectedExecutions(preview) ?? []).map(
-            ({ id, targetItemId, groupId, instanceId }) => ({
+            ({ id, targetItemId, groupId, instanceId, platformId }) => ({
               executionItemId: id,
+              platformId,
               targetItemId,
               groupId,
               instanceId,

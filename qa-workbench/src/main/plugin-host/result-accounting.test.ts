@@ -265,6 +265,28 @@ test("only unique passing checks in the confirmed group satisfy its verification
   assert.equal(accountResults(task, scope), task);
 });
 
+test("Creator CLI and host agree on primary and linked native evidence", async () => {
+  const path = new URL(
+    "../../../../plugins/creator-build/tests/cli-native-evidence.json",
+    import.meta.url,
+  );
+  const samples = JSON.parse(await readFile(path, "utf8"));
+  const native = { id: "native-build", title: "原生构建", expected: "success" };
+  for (const sampleRow of samples) {
+    const { request, preview, task } = sample();
+    preview.plannedSubmissions = preview.groups![0].plannedSubmissions = 1;
+    preview.groups![0].verification = { checks: [{ ...native, required: true }] };
+    const group = task.groups![0];
+    const { task: primary, linkedTasks = [], actual = "success", passes, name } = sampleRow;
+    group.nativeTasks = primary ? [primary, ...linkedTasks] : [];
+    group.checks = [{ ...native, status: "passed", actual }];
+    const result = accountResults(task, confirmedScope(request, preview, false));
+    assert.equal(result.outcome === "passed", passes, name);
+    assert.equal(result.groups![0].status === "passed", passes, name);
+    assert.equal(result.groups![1].status, "passed", name);
+  }
+});
+
 test("a verified group must have its own consistent native task records", () => {
   const { request, preview, task } = sample();
   const native = { id: "native-build", title: "原生构建", expected: "success" };

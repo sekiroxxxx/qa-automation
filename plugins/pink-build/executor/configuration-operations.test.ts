@@ -222,6 +222,71 @@ test("partial input failure still leaves a restorable record and invalidates the
   assert.equal(f.values.name, "Original");
 });
 
+test("a later manual value blocks the next input and the recovery write", async () => {
+  const f = fixture();
+  const record = await f.operations.record(["name", "debug"]);
+  await f.operations.set("name", "Changed");
+  f.values.name = "Manually edited";
+  await assert.rejects(f.operations.set("debug", true), stopped("context"));
+  await assert.rejects(f.operations.restore(record), stopped("context"));
+  assert.deepEqual(f.writes, ["name"]);
+  assert.equal(f.values.name, "Manually edited");
+});
+
+test("an edit to the just-written field after the adapter returns cannot become a recovery target", async () => {
+  const f = fixture();
+  const record = await f.operations.record(["name"]);
+  const inspect = f.port.inspect;
+  f.port.inspect = async (field) => {
+    if (field === "name" && f.values.name === "QA") f.values.name = "manual";
+    return inspect(field);
+  };
+  await assert.rejects(f.operations.set("name", "QA"), stopped("context"));
+  await assert.rejects(f.operations.restore(record), stopped("context"));
+  assert.deepEqual(f.writes, ["name"]);
+  assert.equal(f.values.name, "manual");
+});
+
+test("the outer read accepts numeric UI text corresponding to the intended value", async () => {
+  const f = fixture({ count: "1" });
+  const record = await f.operations.record(["count"]);
+  const set = f.port.set;
+  f.port.set = (field, value) => set(field, String(value));
+  await f.operations.set("count", 2);
+  await f.operations.restore(record);
+  assert.equal(f.values.count, "1");
+});
+
+test("input cannot adopt a concurrent edit to another field as its own readback", async () => {
+  const f = fixture();
+  const record = await f.operations.record(["name", "debug"]);
+  const set = f.port.set;
+  f.port.set = async (...args) => {
+    const changed = await set(...args);
+    f.values.debug = true;
+    return changed;
+  };
+  await assert.rejects(f.operations.set("name", "QA"), stopped("context"));
+  await assert.rejects(f.operations.restore(record), stopped("context"));
+  assert.deepEqual(f.writes, ["name"]);
+  assert.equal(f.values.debug, true);
+});
+
+test("a concurrent edit during the first restore prevents the second restore", async () => {
+  const f = fixture();
+  const record = await f.operations.record(["name", "debug"]);
+  await f.operations.set("name", "QA");
+  await f.operations.set("debug", true);
+  const restore = f.port.restoreControl;
+  f.port.restoreControl = async (field, original) => {
+    await restore(field, original);
+    if (field === "debug") f.values.name = "manual";
+  };
+  await assert.rejects(f.operations.restore(record), stopped("context"));
+  assert.deepEqual(f.writes, ["name", "debug", "debug"]);
+  assert.equal(f.values.name, "manual");
+});
+
 test("restore mismatch is a typed stop result and does not count as recovery success", async () => {
   const f = fixture();
   const record = await f.operations.record(["name"]);

@@ -7,6 +7,8 @@ import {
   pluginSchema,
   recordSchema,
   requestSchema,
+  previewSchema,
+  verificationSchema,
 } from "../dist/index.js";
 
 const meta = { pluginId: "sample", chainId: "ui" };
@@ -68,8 +70,34 @@ test("a capability advertises scopes independently of parameter layout", () => {
     chains: [chain],
   });
   assert.deepEqual(p.chains[0], chain);
+  const expanded = { ...chain, supportsPlatformVerification: true };
+  assert.deepEqual(pluginSchema.parse({ ...p, chains: [expanded] }).chains[0], expanded);
+  assert.equal(pluginSchema.safeParse({
+    ...p, chains: [{ ...expanded, supportsGroupVerification: true }],
+  }).success, false);
   const { fieldGroups, groupScopes, ...plain } = definition;
   assert.deepEqual(caseSchema.parse(plain), plain);
+});
+test("platform execution manifests can require configuration proof without changing native manifests", () => {
+  const verification = { checks: [{ id: "readback", required: true, title: "配置回读", expected: true }] };
+  const identity = { id: "first", instanceId: "field", platformId: "web" };
+  const preview = {
+    ...meta, id: "plan", requestId: "req", title: "检查", canStart: true, reason: "",
+    selectedCount: 1, resolvedCount: 1, plannedSubmissions: 0,
+    expectedItems: [{ ...identity, verification }],
+    items: [{ ...identity, title: "值", status: "ready" }],
+  };
+  assert.deepEqual(previewSchema.parse(preview), preview);
+  assert.equal(verificationSchema.safeParse(verification).success, false);
+  assert.equal(previewSchema.safeParse({
+    ...preview, items: [{ ...preview.items[0], verification }],
+  }).success, false);
+  for (const checks of [[], [...verification.checks, ...verification.checks],
+    [{ ...verification.checks[0], required: false }]]) {
+    assert.equal(previewSchema.safeParse({
+      ...preview, expectedItems: [{ ...identity, verification: { checks } }],
+    }).success, false);
+  }
 });
 test("ordered nested groups preserve independent instances and typed values of a shared definition", () => {
   const groups = [group("comparison", true), group("baseline", false)];

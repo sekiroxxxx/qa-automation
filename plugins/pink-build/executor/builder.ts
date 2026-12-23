@@ -3,6 +3,7 @@ import { Cdp } from "./cdp.js";
 import { randomUUID } from "node:crypto";
 import { readHistory, readTaskBatch, readSuccessCard, type HistoryView } from "./history-page.js";
 import { readForm, type FormView } from "./configuration-page.js";
+import { verifyPageUse } from "../connectors/session.js";
 import {
   errorMessage,
   waitFor,
@@ -131,6 +132,7 @@ export class Builder {
     cleanupSignal = signal,
   ): Promise<Builder> {
     // The activity tabs avoid the toolbar menu overlapping editor Webviews.
+    await verifyPageUse(page);
     if (!readOnly) await page.keyboard.press("Escape");
     if (typeof category === "string") {
       const tab = page.getByRole("tab", { name: category, exact: true });
@@ -542,6 +544,7 @@ export class Builder {
           "stop",
         );
     }
+    await verifyPageUse(this.page);
     this.signal.throwIfAborted();
     const clickedAt = Date.now();
     if (point.platform) recordPlatformClick?.({ x, y, ...point.platform, at: clickedAt });

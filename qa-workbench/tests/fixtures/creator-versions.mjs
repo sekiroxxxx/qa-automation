@@ -26,6 +26,7 @@ export async function createPlugin(context) {
         {
           ...build,
           supportsAutomaticBuild: true,
+          supportsGroupVerification: true,
           targetSchema: {
             type: "object",
             properties: {
@@ -191,6 +192,7 @@ export async function createPlugin(context) {
           reason: "",
           items: [],
           automaticPlan: {
+            requiresGroupVerification: true,
             platformScope: "all",
             groupingRevision: "version-studio",
             targets: request.target.versionItems.map((row) => ({
@@ -231,6 +233,9 @@ export async function createPlugin(context) {
           groupId: group.groupId,
           targetItemId: group.targetItemId,
           status: "ready",
+          verification: {
+            checks: [{ id: "native-build", title: "原生构建", required: true }],
+          },
           plannedSubmissions: 1,
           title: group.title,
         })),
@@ -257,6 +262,14 @@ export async function createPlugin(context) {
         targetItemId: group.targetItemId,
         status: "passed",
         nativeTasks: [{ id: "42", state: "success" }],
+        checks: [
+          {
+            id: "native-build",
+            title: "原生构建",
+            status: "passed",
+            actual: "success",
+          },
+        ],
         evidence: [
           { title: "同任务产物", path: group.targetItemId + "/report.txt" },
         ],

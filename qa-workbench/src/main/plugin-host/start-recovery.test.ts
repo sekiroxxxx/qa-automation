@@ -313,6 +313,55 @@ test("R2/S3: only a routed, sealed cancellation can resolve an unpublished inten
   await host.shutdown();
 });
 
+test("a built-in case replaced after preview cannot dispatch with cached provenance", async (t) => {
+  const { host, preview, options, f } = await fixture(t);
+  const p = await preview("replaced");
+  f.cancel = () => ({
+    ...p.ref,
+    status: "not-accepted",
+    sealed: true,
+    reason: "确认未完成",
+  });
+  const cases = join(options.pluginsDirectory, "sample", "builtin-cases");
+  await mkdir(cases);
+  await writeFile(join(cases, "schema.json"), "{}");
+  await assert.rejects(p.start(), /重启工作台/);
+  const resolution = await host.resolveStart(p.ref);
+  assert.equal(resolution.status, "not-accepted");
+  assert.match(resolution.reason, /重启工作台/);
+  assert.equal(f.count, 0);
+  assert.deepEqual(await host.listPendingStarts(), []);
+  await host.shutdown();
+});
+
+test("a pending intent cannot be resolved by a different build with the same entry and version", async (t) => {
+  const { host, preview, options, f } = await fixture(t);
+  const p = await preview("upgraded");
+  f.lost = true;
+  await assert.rejects(p.start(), /reply lost/);
+  await host.shutdown();
+  const dir = join(options.dataDirectory, ".starts-v1");
+  const file = join(
+    dir,
+    (await readdir(dir)).find((n) => n.endsWith(".json"))!,
+  );
+  const intent = JSON.parse(await readFile(file, "utf8"));
+  assert.equal(
+    intent.pluginSource.codeDigest,
+    host.catalog().sources.sample.codeDigest,
+  );
+  // Simulate an intent left by a previous build of the same version.
+  intent.pluginSource.codeDigest = "0".repeat(64);
+  await writeFile(file, JSON.stringify(intent));
+  const next = new PluginHost(options);
+  await next.load();
+  assert.equal((await next.resolveStart(p.ref)).status, "unknown");
+  assert.deepEqual(await next.listPendingStarts(), [p.ref]);
+  assert.equal(f.lookups, undefined);
+  assert.equal(f.count, 1);
+  await next.shutdown();
+});
+
 test("S3: recover both lost replies by original ID across restart, never from a timeout or conflicting receipt", async (t) => {
   const { host, api, preview, options, f } = await fixture(t);
   const p = await preview("lost");

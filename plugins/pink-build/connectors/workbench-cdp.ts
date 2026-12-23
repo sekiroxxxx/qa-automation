@@ -33,6 +33,8 @@ export async function connectWorkbench(endpoint: string, timeout = 15_000) {
   const transport: ConnectOverCDPTransport = {
     send(message) {
       const command = message as { method?: string; params?: { filter?: object[] } };
+      if (command.method === "Page.handleJavaScriptDialog" || command.method === "Browser.close")
+        throw new Error("PinK 连接不能代答对话框或关闭产品");
       if (command.method === "Target.setAutoAttach") {
         message = {
           ...message,
@@ -54,9 +56,10 @@ export async function connectWorkbench(endpoint: string, timeout = 15_000) {
     },
     close: () => socket.close(),
   };
-  socket.addEventListener("message", (event) =>
-    transport.onmessage?.(JSON.parse(String(event.data))),
-  );
+  socket.addEventListener("message", (event) => {
+    const message = JSON.parse(String(event.data));
+    if (message.method !== "Page.javascriptDialogOpening") transport.onmessage?.(message);
+  });
   socket.addEventListener("close", () => transport.onclose?.());
   socket.addEventListener("error", () => transport.onclose?.("工作台调试连接发生错误"));
   try {

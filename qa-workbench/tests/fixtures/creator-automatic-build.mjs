@@ -70,6 +70,7 @@ function planFor(request, mode) {
       .reverse(),
     automaticPlan: {
       ...preview.automaticPlan,
+      requiresGroupVerification: true,
       targets: rows.map((row) => ({
         targetItemId: row.versionItemId,
         project: row.projectPath
@@ -210,6 +211,17 @@ function resultFor(request, preview, mode) {
   }
   if (task.counts.total != null)
     task.counts = { total: task.items.length, completed: task.items.length };
+  const check = { id: "native-build", title: "原生构建" };
+  for (const discovery of task.discoveries)
+    for (const platform of discovery.platforms)
+      for (const group of platform.groups)
+        group.verification = { checks: [{ ...check, required: true }] };
+  for (const group of task.groups)
+    if (group.status === "passed")
+      group.checks = [
+        ...(group.checks ?? []),
+        { ...check, status: "passed", actual: "passed" },
+      ];
   const artifactPaths = new Set(
     task.groups.flatMap((group) => group.evidence.map((e) => e.path)),
   );
@@ -325,6 +337,7 @@ export async function createPlugin(context) {
             ...chain,
             supportsPrepareCases: true,
             supportsExecutionGroups: true,
+            supportsGroupVerification: true,
             targetSchema: {
               type: "object",
               properties: {

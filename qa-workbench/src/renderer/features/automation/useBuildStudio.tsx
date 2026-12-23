@@ -195,9 +195,23 @@ export function metaFor(d: CaseDefinition) {
         .join(" · ")
     : "";
 }
-function startupTarget(creator: boolean, defaults: BuildTarget): BuildTarget {
-  if (!creator) return { ...defaults };
+function startupTarget(
+  creatorBuild: boolean,
+  defaults: BuildTarget,
+): BuildTarget {
+  if (!creatorBuild) return { ...defaults };
   return withEnvironment(defaults, environmentValues(rememberedEnvironment()));
+}
+function creatorSetup(
+  target: BuildTarget,
+  envPath: string,
+  dashboard: boolean,
+) {
+  if (!envPath || (!dashboard && target.launchMode !== "direct"))
+    return "environment";
+  if (!target.version || !target.creatorPath)
+    return dashboard ? "dashboard-version" : "direct-version";
+  if (!target.projectPath) return "project";
 }
 export function useBuildStudio({
   standalone = false,
@@ -221,8 +235,12 @@ export function useBuildStudio({
   tasksLoading,
   historyId,
 }: StudioProps) {
-  const creator = !!chain.supportsPrepareCases;
+  const dynamicCases = !!chain.supportsPrepareCases;
   const creatorBuild = isCreatorBuild(plugin.id, chain.id);
+  // Prepared definitions are useful across products. Only the Creator build
+  // workflow interprets case targets as editor versions and owns their queue.
+  const caseTargets =
+    creatorBuild && dynamicCases ? chain.caseTargets : undefined;
   const unresolved = useSyncExternalStore(
     taskStarts.subscribe,
     taskStarts.snapshot,
@@ -268,7 +286,7 @@ export function useBuildStudio({
     }),
     target: base
       ? freshMaterialTarget(base.target)
-      : startupTarget(creator, chain.targetDefaults),
+      : startupTarget(creatorBuild, chain.targetDefaults),
     collection: base?.collection ?? {
       id: collectionId,
       title: chain.title,
@@ -277,7 +295,7 @@ export function useBuildStudio({
       revision: chain.revision,
       cases: [],
     },
-    ...(base && creator && { definitions: base.definitions }),
+    ...(base && dynamicCases && { definitions: base.definitions }),
     ...(base?.caseTargets && {
       caseTargets: base.caseTargets,
       targetDrafts: base.targetDrafts,
@@ -297,24 +315,20 @@ export function useBuildStudio({
     buildDraftSchema,
     undefined,
     {
-      followStoredValue: creator && !!chain.caseTargets,
+      followStoredValue: !!caseTargets,
     },
   );
   const automaticAvailable =
-    round &&
-    creatorBuild &&
-    !!chain.caseTargets &&
-    chain.supportsAutomaticBuild === true;
+    round && !!caseTargets && chain.supportsAutomaticBuild === true;
   function workspace(value: BuildDraft) {
     if (
       !round ||
-      !creatorBuild ||
-      !chain.caseTargets ||
+      !caseTargets ||
       creatorMode(value, automaticAvailable) === "all-platforms" ||
       value.creatorSettings?.previewScope === "all-platforms"
     )
       return value;
-    return explicitWorkspace(value, chain.caseTargets);
+    return explicitWorkspace(value, caseTargets);
   }
   const draft = {
     ...stored,
@@ -324,13 +338,8 @@ export function useBuildStudio({
         const updated = workspace(
           typeof next === "function" ? next(workspace(previous)) : next,
         );
-        return creatorBuild && chain.caseTargets && round
-          ? advanceDraft(
-              previous,
-              updated,
-              chain.caseTargets,
-              automaticAvailable,
-            )
+        return caseTargets && round
+          ? advanceDraft(previous, updated, caseTargets, automaticAvailable)
           : updated;
       });
     },
@@ -343,7 +352,6 @@ export function useBuildStudio({
   const [creationRecovery, setCreationRecovery] =
     useState<ProjectCreationAttempt>();
   const roundDraft = draft.draft;
-  const caseTargets = chain.caseTargets;
   const versionRows = caseTargets
     ? buildVersionRows(roundDraft.target, caseTargets)
     : [];
@@ -452,7 +460,7 @@ export function useBuildStudio({
   const [deleteGroup, setDeleteGroup] = useState<BuildUnit>();
   const [clearFields, setClearFields] = useState(false);
   const c = data.collection;
-  const defs = creator ? (data.definitions ?? chain.cases) : chain.cases;
+  const defs = dynamicCases ? (data.definitions ?? chain.cases) : chain.cases;
   const editor = useRef<HTMLElement>(null);
   const {
     changePlanPosition,
@@ -470,7 +478,9 @@ export function useBuildStudio({
   );
   const target =
     (preview?.versioned || preview?.automatic ? undefined : preview?.target) ??
-    (creator && !version ? { ...data.target, platformIds: [] } : data.target);
+    (creatorBuild && !version
+      ? { ...data.target, platformIds: [] }
+      : data.target);
   const units = studioUnits(c, defs),
     scoped = selectedCollection(data),
     selected = studioUnits(scoped, defs);
@@ -488,7 +498,7 @@ export function useBuildStudio({
     chain.supportsSessionRefs &&
     properties.retainAfterBuild?.type === "boolean"
   );
-  const platforms = creator
+  const platforms = dynamicCases
     ? defs.map((d) => ({
         id: scopeOf(d) ?? d.id,
         title: d.title,
@@ -524,7 +534,7 @@ export function useBuildStudio({
     platforms[0];
   const platformDef = defs.find((d) => (scopeOf(d) ?? d.id) === platform?.id);
   const onPlatform = (u: BuildUnit) =>
-    !creator ||
+    !dynamicCases ||
     !platform ||
     u.scopeId === platform.id ||
     u.members.some((m) => m.caseId === platformDef?.id);
@@ -685,6 +695,7 @@ export function useBuildStudio({
     };
   }, []);
   useEffect(() => {
+    if (!creatorBuild) return;
     projectCreations.supersede((attempt) =>
       creationIsStale(
         roundDraft,
@@ -695,9 +706,9 @@ export function useBuildStudio({
           matchesCreatedReceipt(attempt, original),
       ),
     );
-  }, [roundDraft, caseTargets, projectCreations.attempts]);
+  }, [creatorBuild, roundDraft, caseTargets, projectCreations.attempts]);
   const envPath = String(
-    creator
+    creatorBuild
       ? target.launchMode === "dashboard"
         ? (target.dashboardPath ?? "")
         : (target.creatorPath ?? "")
@@ -707,7 +718,8 @@ export function useBuildStudio({
   const missing = collectionMembers(scoped).some(
     (m) =>
       !defs.some(
-        (d) => d.id === m.caseId && (!creator || m.caseRevision === d.revision),
+        (d) =>
+          d.id === m.caseId && (!dynamicCases || m.caseRevision === d.revision),
       ),
   );
   const selectedSources = [
@@ -715,7 +727,8 @@ export function useBuildStudio({
       collectionMembers(preview?.collection ?? scoped).flatMap((m) => {
         const d = defs.find(
             (d) =>
-              d.id === m.caseId && (!creator || d.revision === m.caseRevision),
+              d.id === m.caseId &&
+              (!dynamicCases || d.revision === m.caseRevision),
           ),
           ctx = d?.source?.context;
         return d &&
@@ -837,7 +850,12 @@ export function useBuildStudio({
     else open("newBuildVersion");
   }
   function changeTarget(next: BuildTarget) {
-    if (creatorBuild && next.projectPath && next.template) {
+    setPrep(undefined);
+    if (!creatorBuild) {
+      change({ ...rowData, target: next });
+      return;
+    }
+    if (next.projectPath && next.template) {
       next = { ...next };
       delete next.template;
     }
@@ -857,13 +875,10 @@ export function useBuildStudio({
       setScene(false);
       setEditQueue(false);
     }
-    setPrep(undefined);
-    if (creatorBuild) {
-      resetPreview();
-      draft.setDraft((previous) =>
-        changeBuildTarget(previous, caseTargets, version?.id, next),
-      );
-    } else change({ ...rowData, target: next });
+    resetPreview();
+    draft.setDraft((previous) =>
+      changeBuildTarget(previous, caseTargets, version?.id, next),
+    );
   }
   function useCreatedProject(
     attempt: ProjectCreationAttempt,
@@ -962,7 +977,7 @@ export function useBuildStudio({
   function selectUnit(u: BuildUnit) {
     setComparing(false);
     focus.setDraft(u.id);
-    if (creator) {
+    if (dynamicCases) {
       const id =
         u.scopeId ?? scopeOf(defs.find((d) => d.id === u.members[0]?.caseId));
       if (id) view.setDraft(id);
@@ -997,13 +1012,13 @@ export function useBuildStudio({
             {
               groupId: unitId,
               title: interactive ? "组合 1" : (platform?.title ?? "本轮配置"),
-              ...(creator && platform && { scopeId: platform.id }),
+              ...(dynamicCases && platform && { scopeId: platform.id }),
               members,
             },
           ],
         };
       }
-    } else if (!creator) collection = { ...c, cases: members };
+    } else if (!dynamicCases) collection = { ...c, cases: members };
     else
       collection = {
         ...c,
@@ -1035,7 +1050,7 @@ export function useBuildStudio({
     enabled: boolean,
   ) {
     const peers = active?.members ?? [];
-    const m = member ?? newMember(def, creator, false);
+    const m = member ?? newMember(def, dynamicCases, false);
     const parameters = { ...m.parameters };
     if (enabled) parameters[key] = next;
     else delete parameters[key];
@@ -1059,7 +1074,8 @@ export function useBuildStudio({
         : {
             groupId: crypto.randomUUID(),
             title: name.trim(),
-            ...(creator && platform && { scopeId: newPlatform || platform.id }),
+            ...(dynamicCases &&
+              platform && { scopeId: newPlatform || platform.id }),
             members: [],
           };
     const copyOrigins = { ...origins };
@@ -1099,7 +1115,7 @@ export function useBuildStudio({
     change({ ...data, collection: { ...c, cases: [], groups } });
   }
   function setPlatform(id: string, off: boolean, onlyThis = false) {
-    if (!creator) {
+    if (!dynamicCases) {
       changeTarget({
         ...target,
         platforms: onlyThis
@@ -1438,7 +1454,7 @@ export function useBuildStudio({
     });
   }
   function fetchCases() {
-    if (caseTargets && (version || creatorBuild)) {
+    if (caseTargets) {
       resetPreview();
       void prepareBuildVersion(
         storage,
@@ -1493,7 +1509,7 @@ export function useBuildStudio({
       ? ""
       : term;
   const platformDefs = (id: string) =>
-    creator
+    dynamicCases
       ? defs.filter((d) => (scopeOf(d) ?? d.id) === id)
       : defs.filter((d) => !d.platforms || d.platforms.includes(id));
   function matches(d: CaseDefinition) {
@@ -1522,7 +1538,7 @@ export function useBuildStudio({
     return {
       ...row,
       groups,
-      selected: creator
+      selected: dynamicCases
         ? groups.some((unit) => !excluded.has(unit.id))
         : chosenPlatforms.includes(row.id),
       matches:
@@ -1532,7 +1548,7 @@ export function useBuildStudio({
         groups.some((unit) => unit.title.toLowerCase().includes(term)),
       hits: term
         ? definitions.flatMap((definition) =>
-            creator
+            dynamicCases
               ? Object.entries(definition.parameters.properties ?? {})
                   .filter(([key, field]) =>
                     [key, field.title ?? ""].some((value) =>
@@ -1559,7 +1575,11 @@ export function useBuildStudio({
   const configuring =
     creatorWorkflow && page === "work" && !stableEditor && !preview;
   const showComparison =
-    creator && comparing && page === "work" && !preview && !creatorWorkflow;
+    dynamicCases &&
+    comparing &&
+    page === "work" &&
+    !preview &&
+    !creatorWorkflow;
   const showInspector = creatorWorkflow
     ? !!scene
     : !showComparison && (!creatorBuild || (page === "work" && !!envPath));
@@ -1582,7 +1602,7 @@ export function useBuildStudio({
               [
                 "目录",
                 showComparison ? "对照" : "配置",
-                (creator && target.launchMode === "dashboard"
+                (creatorBuild && target.launchMode === "dashboard"
                   ? "启动与本轮 "
                   : "本轮 ") + selected.length,
               ][i]
@@ -1599,23 +1619,17 @@ export function useBuildStudio({
         : missing
           ? "所选成员缺少匹配的定义，请重新获取用例或移出缺项。"
           : "";
-  const showingScene = scene && !preview && creator;
-  const firstRead = creator && round && page === "work" && !defs.length;
-  const dashboard = creator && target.launchMode === "dashboard";
-  const setup =
-    !envPath || (!dashboard && target.launchMode !== "direct")
-      ? "environment"
-      : !target.version || !target.creatorPath
-        ? dashboard
-          ? "dashboard-version"
-          : "direct-version"
-        : !target.projectPath
-          ? "project"
-          : undefined;
-  const installation = projectInstallation(data.target);
+  const showingScene = scene && !preview && creatorBuild;
+  const firstRead = dynamicCases && round && page === "work" && !defs.length;
+  const dashboard = creatorBuild && target.launchMode === "dashboard";
+  const setup = creatorBuild
+    ? creatorSetup(target, envPath, dashboard)
+    : undefined;
+  const installation = creatorBuild
+    ? projectInstallation(data.target)
+    : undefined;
   const canUseProjectCreation =
-    plugin.id === "creator-build" &&
-    chain.id === "build" &&
+    creatorBuild &&
     ["listProjectTemplates", "createProject", "getProjectCreationStatus"].every(
       (id) => chain.setupActions?.some((action) => action.id === id),
     );
@@ -1723,7 +1737,7 @@ export function useBuildStudio({
           next: preview ? "确认后开始构建" : "预览整轮",
         }
       : caseProgress;
-  const fetchButton = creator &&
+  const fetchButton = dynamicCases &&
     (!defs.length || !!version || (creatorWorkflow && !stableMode)) && (
       <button
         className={defs.length ? undefined : "primary"}
@@ -1735,9 +1749,10 @@ export function useBuildStudio({
           : fetchLabel}
       </button>
     );
-  let prepareAction = fetchButton;
+  let prepareAction = creatorBuild && fetchButton;
   if (
-    (firstRead || ((version || creatorWorkflow) && setup)) &&
+    setup &&
+    (firstRead || version || creatorWorkflow) &&
     operation !== "prepare" &&
     !preparingVersion
   ) {
@@ -2224,6 +2239,8 @@ export function useBuildStudio({
       bucket,
       platform,
     },
+    // In the original field and group panels, "creator" means that the
+    // executor supplies definitions with revisions, independent of launch UI.
     legacyFields: {
       creatorWorkflow,
       only,
@@ -2236,7 +2253,7 @@ export function useBuildStudio({
       units,
       add,
       move,
-      creator,
+      creator: dynamicCases,
       platformDef,
       fieldTerm,
       updateParam,
@@ -2259,7 +2276,7 @@ export function useBuildStudio({
       operation,
       open,
       envPath,
-      creator,
+      creator: creatorBuild,
       target,
       version,
       setup,
@@ -2351,7 +2368,7 @@ export function useBuildStudio({
       resetPreview,
       draft,
       selectVersion,
-      creator,
+      creator: creatorBuild,
       changeEnvironment,
       chain,
       installation,
@@ -2412,7 +2429,7 @@ export function useBuildStudio({
       resetPreview,
       draft,
       creatorSettings,
-      creator,
+      creator: dynamicCases,
       caseTargets,
       setScene,
       setEditQueue,
@@ -2430,7 +2447,7 @@ export function useBuildStudio({
       round,
       chain,
       c,
-      creator,
+      creator: dynamicCases,
       localUnits,
       setPlatform,
       version,

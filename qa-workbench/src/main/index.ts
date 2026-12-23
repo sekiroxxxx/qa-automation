@@ -80,9 +80,19 @@ async function boot() {
   } catch (e) {
     settingsError = e instanceof Error ? e.message : String(e);
   }
+  // A missing release label must not prevent reading local archives.
+  const workbenchBuild = app.isPackaged
+    ? z.object({ buildId: z.string() }).safeParse(
+        await readJson(join(app.getAppPath(), "build-info.json")).catch(() => null),
+      ).data?.buildId
+    : undefined;
   const createHost = () =>
     new PluginHost({
       ...preferences,
+      workbenchBuild,
+      bundledDirectory: app.isPackaged
+        ? join(process.resourcesPath, "plugins")
+        : undefined,
       dataDirectory: join(store.root, "plugins"),
     });
   let host = createHost();

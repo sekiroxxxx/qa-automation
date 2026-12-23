@@ -1,0 +1,12 @@
+[
+    { "name": "primary", "passes": true, "task": { "id": "cli-task", "state": "success" } },
+    { "name": "linked", "passes": true, "task": { "id": "cli-task", "state": "success" }, "linkedTasks": [{ "id": "linked", "state": "success" }] },
+    { "name": "missing-primary", "passes": false, "linkedTasks": [{ "id": "linked", "state": "success" }] },
+    { "name": "blank-id", "passes": false, "task": { "id": " ", "state": "success" } },
+    { "name": "failed-primary", "passes": false, "task": { "id": "cli-task", "state": "failed" } },
+    { "name": "failed-linked", "passes": false, "task": { "id": "cli-task", "state": "success" }, "linkedTasks": [{ "id": "linked", "state": "failed" }] },
+    { "name": "pending-linked", "passes": false, "task": { "id": "cli-task", "state": "success" }, "linkedTasks": [{ "id": "linked", "state": "running" }] },
+    { "name": "duplicate-id", "passes": false, "task": { "id": "cli-task", "state": "success" }, "linkedTasks": [{ "id": "cli-task", "state": "success" }] },
+    { "name": "wrong-state", "passes": false, "task": { "id": "cli-task", "state": "success" }, "actual": "failed" },
+    { "name": "absent-value", "passes": false, "task": { "id": "cli-task", "state": "success" }, "actual": null }
+]

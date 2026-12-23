@@ -2,7 +2,7 @@ import { advanceDraft } from "../../../domain/automation/buildPlan";
 import { invalidatePreview } from "./taskRuntime";
 import { draftIdentity } from "../../../domain/automation/buildDraft";
 import { lazy, useState } from "react";
-import { useWorkspace, type WorkspaceProps } from "./useWorkspace";
+import { useBuildWorkspace, type WorkspaceProps } from "./useWorkspace";
 import { PersonalBuildStudio } from "./PersonalBuildStudio";
 import type { SavedCollection } from "../../../domain/automation/collections";
 import { readDraft, replaceStoredDraft } from "../../components/useDraft";
@@ -56,7 +56,7 @@ export function AutomationWorkspace(props: WorkspaceProps) {
     importRecord,
     studioProps,
     studioKey,
-  } = useWorkspace(props, false);
+  } = useBuildWorkspace(props, false);
   const [preparing, setPreparing] = useState<SavedCollection>();
   const [loadChoice, setLoadChoice] = useState<SavedCollection>();
   if (taskView) return taskView;

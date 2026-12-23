@@ -32,7 +32,6 @@ import type { ExecutionState } from "./internal/execution.js";
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const object = (v: unknown): Record<string, unknown> =>
   v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
-const list = (v: unknown): Record<string, unknown>[] => (Array.isArray(v) ? v.map(object) : []);
 const fieldKey = (id: string) => id.slice("field.".length);
 type Metadata = {
   request: TaskRequest;
@@ -126,6 +125,7 @@ export async function createPlugin(context: PluginContext): Promise<AutomationPl
       {
         id: "build",
         supportsExecutionGroups: true,
+        supportsPlatformVerification: true,
         selectionMode: "cases",
         revision: base.revision,
         title: "Builder 字段与构建",
@@ -211,82 +211,14 @@ export async function createPlugin(context: PluginContext): Promise<AutomationPl
     }
     const progress = native.record?.progress || state.progress;
     const rawResult = native.record?.result || {};
-    const outcomes = list(rawResult.cases);
-    const platforms = meta.request.target.platforms as string[];
-    const grouped =
-      meta.request.collection.groups &&
-      projectExecutionGroups(
-        meta.request,
-        meta.preview,
-        new Map(meta.cases.map((c) => [c.id, c])),
-        progress?.cases ?? [],
-        (Array.isArray(rawResult.cases) ? rawResult.cases : []) as ConfigurationStepCaseResult[],
-        ["finished", "interrupted", "error"].includes(state.status) ? "unknown" : "pending",
-      );
-    const entries =
-      grouped?.items ??
-      platforms.flatMap((platform) =>
-        meta.request.collection.cases.map((member) => {
-          const nativeCase = progress?.cases.find((c) => c.caseId === "collection." + platform);
-          const definition = meta.cases.find((c) => c.id === member.caseId)!;
-          const key = fieldKey(member.caseId);
-          const conclusions = outcomes
-            .filter((c) => c.caseId === "collection." + platform)
-            .flatMap((c) => list(c.steps).flatMap((step) => list(step.output)))
-            .filter((check) => check.field === key && typeof check.passed === "boolean");
-          const checks = conclusions.map((c, i) => ({
-            id: `${key}.${i}`,
-            title: String(c.phase || "字段核验"),
-            status: c.passed ? ("passed" as const) : ("failed" as const),
-            expected: c.expected,
-            actual: c.actual,
-          }));
-          const unavailable =
-            nativeCase &&
-            ["blocked", "not-applicable", "stopped", "skipped", "pending", "running"].includes(
-              nativeCase.status,
-            )
-              ? nativeCase.status
-              : undefined;
-          const status =
-            (definition.platforms && !definition.platforms.includes(platform)
-              ? "not-applicable"
-              : unavailable) ||
-            (checks.some((c) => c.status === "failed")
-              ? "failed"
-              : checks.length
-                ? "passed"
-                : "unknown");
-          return {
-            id: member.instanceId + "." + platform,
-            caseId: member.caseId,
-            title: definition.title,
-            target: platform,
-            status: status as AutomationTask["outcome"],
-            reason: nativeCase?.failure?.reason,
-            checks: checks.length
-              ? checks
-              : [
-                  {
-                    id: key,
-                    title: "字段核验",
-                    status: (unavailable || "unknown") as AutomationTask["outcome"],
-                    reason: "执行侧尚未提供此字段的分项结论",
-                  },
-                ],
-            nativeTasks: (nativeCase?.tasks || []).map((t) => ({
-              id: t.taskId,
-              state: t.state || "未上报",
-              progress: t.progress,
-            })),
-            evidence: (nativeCase?.evidence || []).map((e) => ({
-              title: e.stepId,
-              path: e.screenshot || e.scene,
-              error: e.unavailable,
-            })),
-          };
-        }),
-      );
+    const { items: entries, groups } = projectExecutionGroups(
+      meta.request,
+      meta.preview,
+      new Map(meta.cases.map((c) => [c.id, c])),
+      progress?.cases ?? [],
+      (Array.isArray(rawResult.cases) ? rawResult.cases : []) as ConfigurationStepCaseResult[],
+      ["finished", "interrupted", "error"].includes(state.status) ? "unknown" : "pending",
+    );
     const completed = entries.filter(
       (i) => !["pending", "running", "unknown"].includes(i.status),
     ).length;
@@ -333,7 +265,9 @@ export async function createPlugin(context: PluginContext): Promise<AutomationPl
             ? "blocked"
             : progress.outcome === "failed"
               ? "failed"
-              : entries.some((i) => i.status === "unknown")
+              : state.status === "error" || state.error || progress.outcome !== "passed" ||
+                  !entries.some((i) => i.status === "passed") ||
+                  [...entries, ...groups].some((i) => !["passed", "not-applicable"].includes(i.status))
                 ? "unknown"
                 : "passed",
       phase: {
@@ -345,7 +279,7 @@ export async function createPlugin(context: PluginContext): Promise<AutomationPl
       actualTarget: Object.keys(rawResult).length
         ? { project: rawResult.project, software: rawResult.pink }
         : undefined,
-      ...(grouped ? { groups: grouped.groups } : {}),
+      ...(meta.request.collection.groups && { groups }),
       items: entries,
       errors: state.error ? [state.error] : [],
     };
@@ -458,6 +392,8 @@ export async function createPlugin(context: PluginContext): Promise<AutomationPl
         targets: base.targets,
         cases:
           grouped?.cases ??
+          // Keep all flat cases in one scheduling group so the executor records
+          // per-field task comparisons without adding a platform barrier.
           platforms.flatMap((platform) => {
             const applicable = selected.filter(
               (c) => !c.platforms || c.platforms.includes(platform),
@@ -487,7 +423,7 @@ export async function createPlugin(context: PluginContext): Promise<AutomationPl
               ),
               targets: base.targets,
             }).cases;
-          }),
+          }).map((entry) => ({ ...entry, executionGroupId: "collection" })),
       };
       const native = await engine.preview({
         moduleId: descriptor.id,
@@ -502,44 +438,18 @@ export async function createPlugin(context: PluginContext): Promise<AutomationPl
         materialsPath: request.target.materialsPath || "",
         executionMode: request.target.mode,
       });
-      const plannedSubmissions = native.cases.reduce(
-        (n, c) => n + c.operations.filter((op) => op === "build.submit").length,
-        0,
-      );
-      const groupPreview =
-        grouped &&
-        previewExecutionGroups(request, platforms, definitions, native, grouped.memberReasons);
+      const plan = previewExecutionGroups(request, platforms, definitions, native, grouped?.memberReasons ?? new Map());
       const preview: TaskPreview = {
         id: native.id,
         requestId: request.requestId,
         pluginId: descriptor.id,
         chainId: request.chainId,
         title: request.title,
-        canStart: native.canStart,
-        reason:
-          groupPreview &&
-          !groupPreview.canStart &&
-          groupPreview.groups.some((g) => g.status !== "ready")
-            ? "所选组合未全部就绪；请核对原因、调整范围后重新预览。"
-            : "离线计划已生成；运行时将核对实际目标和控件。" + native.reason,
-        selectedCount: selected.length,
-        resolvedCount: selected.length * platforms.length,
-        plannedSubmissions,
-        items: platforms.flatMap((platform) =>
-          request.collection.cases.map((m, i) => {
-            const c = native.cases.find((c) => c.caseId === "collection." + platform);
-            return {
-              id: m.instanceId + "." + platform,
-              title: selected[i].title + " · " + platform,
-              status:
-                selected[i].platforms && !selected[i].platforms!.includes(platform)
-                  ? ("not-applicable" as const)
-                  : c?.status || ("pending" as const),
-              reason: c?.gaps?.map((g) => g.reason).join("；"),
-            };
-          }),
-        ),
-        ...groupPreview,
+        ...plan,
+        groups: grouped ? plan.groups : undefined,
+        reason: !plan.canStart && plan.groups.some((g) => g.status !== "ready")
+          ? "所选组合未全部就绪；请核对原因、调整范围后重新预览。"
+          : "离线计划已生成；运行时将核对实际目标和控件。" + native.reason,
       };
       const caseSnapshots = grouped
         ? [...new Set(collectionMembers(request.collection).map((m) => m.caseId))].flatMap(

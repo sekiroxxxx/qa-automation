@@ -5,12 +5,12 @@ import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import type { Browser, Page } from "playwright-core";
+import type { Page } from "playwright-core";
 import { Builder } from "./builder.js";
 import { errorMessage, waitFor, type Options } from "./common.js";
 import type { FormView } from "./configuration-page.js";
 import { platformCatalog, platformEntry, type PlatformEntry } from "./platform-catalog.js";
-import { findWindow, startSession, engineSelection } from "../connectors/session.js";
+import { startSession, engineSelection } from "../connectors/session.js";
 import { checkOpenpaasConfiguration, OpenpaasBlockedError } from "./openpaas.js";
 
 interface Check {
@@ -146,7 +146,7 @@ async function main() {
     outcome: "not-run",
     checks: [],
   }));
-  let browser: Browser | undefined, page: Page | undefined;
+  let session: Awaited<ReturnType<typeof startSession>> | undefined, page: Page | undefined;
   let launch: unknown, fatal: string | undefined;
   const warnings: string[] = [];
   const integrity: Record<string, unknown> = {};
@@ -217,12 +217,16 @@ async function main() {
     }
   };
   try {
-    const session = await startSession(options, abort.signal, (value) => {
-      launch = value;
-      console.log(`[session] ${value.mode} PID ${value.pid}`);
-    });
-    browser = session.browser;
-    page = await findWindow(browser, options.project, abort.signal, options.pink);
+    session = await startSession(
+      options,
+      abort.signal,
+      (value) => {
+        launch = value;
+        console.log(`[session] ${value.mode} PID ${value.pid}`);
+      },
+      runId,
+    );
+    page = session.page;
     for (const category of new Set(selected.map((platform) => platform.category))) {
       await waitFor(
         `工程${category}就绪`,
@@ -268,6 +272,7 @@ async function main() {
       }
       let builder: Builder | undefined;
       let edited = false;
+      let expected: FormView | undefined;
       let original: boolean | undefined;
       try {
         console.log(`[${platform.id}] 打开配置页`);
@@ -355,6 +360,7 @@ async function main() {
             edited = true;
             await builder!.formCheckbox("mangleProperties", !original);
             const changed = await builder!.configurationPage();
+            expected = changed;
             await builder!.closeConfiguration();
             const reopened = await builder!.openConfigurationPage(platformCardNames(platform));
             assert.equal(
@@ -372,6 +378,11 @@ async function main() {
             };
           });
           await check(result, "UI-C24-restore", async () => {
+            assert.deepEqual(
+              values(await builder!.configurationPage()),
+              values(expected!),
+              "配置已变化，保留现场",
+            );
             await builder!.formCheckbox("mangleProperties", original!);
             await builder!.closeConfiguration();
             const restored = await builder!.openConfigurationPage(platformCardNames(platform));
@@ -397,22 +408,8 @@ async function main() {
         console.error(`[${platform.id}] ${errorMessage(error)}`);
       } finally {
         if (builder) {
-          if (edited && original !== undefined && !abort.signal.aborted) {
-            try {
-              await builder.formCheckbox("mangleProperties", original);
-              assert.deepEqual(
-                values(await builder.configurationPage()),
-                values(result.initial!),
-                "恢复后仍有非目标配置差异",
-              );
-              result.restored = true;
-            } catch (error) {
-              warnings.push(`${platform.id}公共字段恢复失败：${errorMessage(error)}`);
-            }
-          }
-          await builder
-            .closeConfiguration()
-            .catch((error) => warnings.push(`${platform.id}关闭配置失败：${errorMessage(error)}`));
+          if (edited || (args.mode === "openpaas" && result.initial && !result.restored))
+            warnings.push(`${platform.id}配置未确认恢复，已保留现场，请人工核对`);
           await builder.close().catch((error) => warnings.push(errorMessage(error)));
         }
         await save();
@@ -444,7 +441,9 @@ async function main() {
     } catch (error) {
       warnings.push(errorMessage(error));
     }
-    await browser?.close().catch((error) => warnings.push(errorMessage(error)));
+    await session
+      ?.finish(!fatal && !warnings.length)
+      .catch((error) => warnings.push(errorMessage(error)));
     process.removeListener("SIGINT", stop);
     process.removeListener("SIGTERM", stop);
     await save();

@@ -37,6 +37,7 @@ import type {
   SettingsDirectory,
 } from "./settings.js";
 export type PluginCatalog = {
+  sources?: Record<string, import("./automationHost.js").PluginSource>;
   plugins: PluginDescriptor[];
   errors: string[];
   hostId?: string;

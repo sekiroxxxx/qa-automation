@@ -125,6 +125,7 @@ export async function checkOpenpaasConfiguration(
       "当前游戏版本名为空；需要有效的初始版本名才能完成恢复后正向检查",
     );
   let originalGame: string | undefined;
+  let selected: string | undefined;
   let versionEdited = false;
   let gameEdited = false;
   try {
@@ -165,13 +166,13 @@ export async function checkOpenpaasConfiguration(
         source: "UI options matched passive game-list response",
       };
     });
-    const selected = games.ids.find((id) => id !== originalGame) ?? originalGame;
+    selected = games.ids.find((id) => id !== originalGame) ?? originalGame;
     await check("UI-P08-select-existing-game", async () => {
       gameEdited = selected !== originalGame;
-      await builder.selectOpenpaasGame(selected);
+      await builder.selectOpenpaasGame(selected!);
       const readback = await builder.openpaasPage();
       return {
-        selectedId: fieldFingerprint(selected),
+        selectedId: fieldFingerprint(selected!),
         selectionChanged: gameEdited,
         codeVersion: readback.codeVersion,
         expectedCodeVersion: readback.games.find((game) => game.id === selected)!.codeVersion,
@@ -200,6 +201,11 @@ export async function checkOpenpaasConfiguration(
   } finally {
     if (versionEdited || gameEdited) {
       await check("UI-P08-restore-readback", async () => {
+        if (
+          (await builder.openpaasPage()).id !== selected ||
+          version(await builder.configurationPage()) !== (versionEdited ? "" : originalVersion)
+        )
+          throw new Error("游戏或版本名出现外部变化，保留现场，不覆盖配置");
         await builder.setSpecialField({
           key: versionKey,
           type: "string",

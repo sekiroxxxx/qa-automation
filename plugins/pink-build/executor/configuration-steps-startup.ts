@@ -16,8 +16,7 @@ import {
 import { runConfigurationSteps, type ConfigurationStepCaseResult } from "./configuration-steps.js";
 import { resolvePinkInstallation } from "../connectors/pink-installation.js";
 import { sealPlan, valueHash, contentHash } from "./plan-integrity.js";
-import { startSession, findWindow, engineSelection } from "../connectors/session.js";
-import { assertWindowIdentity } from "../connectors/workspace-identity.js";
+import { startSession, engineSelection } from "../connectors/session.js";
 import { type Options } from "./common.js";
 import { readForm, type FormView } from "./configuration-page.js";
 import { createResultCheckpoint, type CheckpointWriteError } from "./result-checkpoint.js";
@@ -287,6 +286,24 @@ export async function runConfigurationStepsFromStartup(
       systemCode: error.systemCode,
     });
   };
+  async function checkProtectedFiles() {
+    const after = await hashes().catch(() => undefined);
+    data.protectedFiles = {
+      before,
+      after,
+      unchanged: !!after && valueHash(before) === valueHash(after),
+    };
+    const engineUnchanged =
+      !!after &&
+      before.globalSettings === after.globalSettings &&
+      before.projectSettings === after.projectSettings;
+    data.engineSettingsUnchanged = engineUnchanged;
+    if (engineUnchanged && ((v2 && data.buildAttempted === true) || before.tasks === after?.tasks))
+      return true;
+    data.outcome = "failed";
+    warnings.push("任务文件存在非预期变化或引擎设置改变，需要核查");
+    return false;
+  }
   const checkpoint = createResultCheckpoint(join(directory, "result.json"), checkpointWarning);
   const outputProgress = createProgressOutput();
   let sequence = 0;
@@ -317,21 +334,28 @@ export async function runConfigurationStepsFromStartup(
     }
     data.phase = "connecting";
     await publish();
-    const connection = await startSession(options, run.workSignal, (info) => {
-      data.launch = info;
-    });
-    run.ownBrowser(connection.browser);
-    const page = await findWindow(
-      connection.browser,
-      options.project,
+    const connection = await startSession(
+      options,
       run.workSignal,
-      options.pink,
+      (info) => {
+        data.launch = info;
+      },
+      directory,
     );
-    const identity = await assertWindowIdentity(page, options.project, options.pink);
+    // Entry discovery is read-only. Once case execution starts, only the
+    // final native task and restoration evidence can authorize handoff.
+    let settled = true;
+    run.ownBrowser({
+      async close() {
+        const intact = await checkProtectedFiles();
+        await connection.finish(
+          settled && intact && run.cleanup.every((entry) => entry.outcome === "passed"),
+        );
+      },
+    });
+    const { page, identity } = connection;
     data.runtimeIdentity = identity;
-    session = new ExecutionContext(identity, () =>
-      assertWindowIdentity(page, options.project, options.pink),
-    );
+    session = new ExecutionContext(identity, connection.verify);
     run.ownContext(session);
     const platformDefinitions = new Map(
       plan.platforms.map((definition) => [definition.id, definition]),
@@ -523,6 +547,7 @@ export async function runConfigurationStepsFromStartup(
     }
     data.phase = "executing";
     await publish();
+    settled = false;
     const result = await runConfigurationSteps(loaded, {
       stopSignal: stop.signal,
       onProgress: async (progress) => {
@@ -602,7 +627,7 @@ export async function runConfigurationStepsFromStartup(
       },
       captureFailure: async (caseId, step) => {
         await session!.verify();
-        const identity = await assertWindowIdentity(page, options.project, options.pink);
+        const identity = await connection.verify();
         const view = await builder!.caseDom(readForm);
         const stem = `${caseId}-${step.stepId}-failure`;
         const scene = `${stem}.json`;
@@ -694,6 +719,14 @@ export async function runConfigurationStepsFromStartup(
       if (!result.stopped || cases.some((c) => c.stopReason?.code === "case-policy"))
         await legacyConfiguration.close();
     }
+    settled =
+      safe &&
+      !("taskMayStillBeRunning" in result && result.taskMayStillBeRunning) &&
+      cases.every(
+        (item) =>
+          !item.tasks?.some((task) => task.attempted && !task.collected) &&
+          !["context", "submission", "task"].includes(item.stopReason?.code ?? ""),
+      );
   } catch (error) {
     data.fatal = error instanceof Error ? error.message : "步骤启动或收尾失败";
     data.fatalDiagnostic = configurationErrorDetail(error);
@@ -709,22 +742,7 @@ export async function runConfigurationStepsFromStartup(
           data.outcome = "failed";
         }
       await checkpoint.drain();
-      const after = await hashes().catch(() => undefined);
-      data.protectedFiles = {
-        before,
-        after,
-        unchanged: !!after && valueHash(before) === valueHash(after),
-      };
-      const engineUnchanged =
-        !!after &&
-        before.globalSettings === after.globalSettings &&
-        before.projectSettings === after.projectSettings;
-      data.engineSettingsUnchanged = engineUnchanged;
-      const tasksExpectedToChange = v2 && data.buildAttempted === true;
-      if (!engineUnchanged || (!tasksExpectedToChange && before.tasks !== after?.tasks)) {
-        data.outcome = "failed";
-        warnings.push("任务文件存在非预期变化或引擎设置改变，需要核查");
-      }
+      if (!data.protectedFiles) await checkProtectedFiles();
       if (stop.requestInfo) {
         data.interruption = stop.requestInfo;
         data.outcome = "failed";

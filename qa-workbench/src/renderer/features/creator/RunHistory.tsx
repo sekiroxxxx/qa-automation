@@ -1,8 +1,14 @@
 import { useState, useEffect } from "react";
 import type { AutomationTask, TaskRef } from "@qa/automation-contracts";
 import type { SavedCollection } from "../../../domain/automation/collections";
+import {
+  isStableCase,
+  matchesStableRevision,
+  type StableCase,
+} from "../../../domain/automation/stableCases";
 import { statusLabels } from "../automation/presentation";
 import { isCreatorBuild } from "../automation/buildStudioModel";
+import { checkedDetail, refOf } from "../automation/taskStatus";
 
 export function RunHistory({
   pluginId,
@@ -25,68 +31,80 @@ export function RunHistory({
   openTask: (ref: TaskRef) => void;
   importRecord?: () => void;
 }) {
-  const creatorBuild = isCreatorBuild(pluginId, chainId);
+  const revision =
+    historyId && isCreatorBuild(pluginId, chainId)
+      ? saved.find(
+          (s): s is StableCase =>
+            isStableCase(s) && s.collection.id === historyId,
+        )
+      : undefined;
   const [historyMatches, setHistoryMatches] = useState<{
-    id: string;
-    requests: string[];
+    key: string;
+    taskIds: string[];
     missed: number;
   }>();
   const recordList = tasks.filter(
     (t) => t.pluginId === pluginId && t.chainId === chainId,
   );
-  const records = recordList.filter(
-    (t) =>
-      !historyId ||
-      t.collectionId === historyId ||
-      (historyMatches?.id === historyId &&
-        historyMatches.requests.includes(t.requestId)),
-  );
   // A single round may reference multiple revisions. Resolve only when the
   // user opens that revision's history, without restoring any controls.
-  const taskIds = JSON.stringify(recordList.map((t) => [t.id, t.requestId]));
+  const candidates = revision
+    ? recordList.filter((t) => t.collectionId !== historyId)
+    : [];
+  const key =
+    revision && candidates.length
+      ? JSON.stringify([
+          pluginId,
+          chainId,
+          historyId,
+          revision.stable.familyId,
+          revision.stable.revision,
+          candidates.map((t) => [t.id, t.requestId]),
+        ])
+      : undefined;
   useEffect(() => {
-    if (
-      !creatorBuild ||
-      !historyId ||
-      !saved.some((s) => s.collection.id === historyId && s.stable)
-    )
-      return;
+    if (!revision || !key) return;
     let cancelled = false;
-    setHistoryMatches(undefined);
     void (async () => {
-      const requests: string[] = [];
+      const taskIds: string[] = [];
       let missed = 0;
-      for (const task of recordList) {
+      for (const task of candidates) {
         if (cancelled) return;
-        if (task.collectionId === historyId) continue;
         try {
-          const { host } = await window.qa.taskDetail({
-            pluginId: task.pluginId,
-            taskId: task.id,
-          });
+          const ref = refOf(task);
+          const { host } = checkedDetail(
+            ref,
+            await window.qa.taskDetail(ref),
+            task.requestId,
+          );
           const origin = host?.origin;
           if (
-            origin?.taskId === task.id &&
-            origin.requestId === task.requestId &&
-            origin.targets?.some((t) => t.stable?.collectionId === historyId)
+            origin?.chainId === chainId &&
+            origin.targets?.some(
+              (t) => t.stable && matchesStableRevision(revision, t.stable),
+            )
           )
-            requests.push(task.requestId);
+            taskIds.push(task.id);
         } catch {
           missed++;
         }
       }
-      if (!cancelled) setHistoryMatches({ id: historyId, requests, missed });
+      if (!cancelled) setHistoryMatches({ key, taskIds, missed });
     })();
     return () => {
       cancelled = true;
     };
-  }, [creatorBuild, historyId, taskIds, saved]);
+  }, [key]);
 
-  const loading =
-    tasksLoading ||
-    (historyId &&
-      historyMatches?.id !== historyId &&
-      saved.some((s) => s.collection.id === historyId && s.stable));
+  const matches =
+    key && historyMatches?.key === key ? historyMatches : undefined;
+  const records = recordList.filter(
+    (t) =>
+      !historyId ||
+      t.collectionId === historyId ||
+      matches?.taskIds.includes(t.id),
+  );
+  const loading = tasksLoading || (key && !matches);
   return (
     <section className="studio-editor history-page">
       <div className="section-heading">
@@ -96,11 +114,9 @@ export function RunHistory({
           {importRecord && <button onClick={importRecord}>导入本轮记录</button>}
         </div>
       </div>
-      {historyId &&
-        historyMatches?.id === historyId &&
-        historyMatches.missed > 0 && (
-          <p>有 {historyMatches.missed} 条记录的来源未能核对。</p>
-        )}
+      {matches && matches.missed > 0 && (
+        <p>有 {matches.missed} 条记录的来源未能核对。</p>
+      )}
       {records.length ? (
         <div className="history-table">
           <div className="history-labels">

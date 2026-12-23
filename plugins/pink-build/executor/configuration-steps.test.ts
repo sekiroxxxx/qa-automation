@@ -446,16 +446,17 @@ test("identity loss stops all subsequent inputs including restoration to an unkn
   });
 });
 
-test("external snapshot drift stops the run but restores while identity is still valid", async () => {
+test("external snapshot drift stops the run without overwriting the external edit", async () => {
   const doc = structuredClone(basic);
   doc.cases.push(nextCase("next"));
   await withFile(doc, async (file) => {
     const f = fixture({ externalEditAfterRead: true }),
       r = await runConfigurationSteps(await loadConfigurationSteps(file), f.env);
     assert.equal(r.cases[0].failure?.code, "snapshot");
-    assert.equal(r.cases[0].restoration, "passed");
+    assert.equal(r.cases[0].restoration, "unsafe");
     assert.equal(r.cases[1].outcome, "skipped");
-    assert.equal(f.values.name, "Original name");
+    assert.equal(f.values.name, "external");
+    assert.deepEqual(f.inputs, [["name", "qa_steps_basic"]]);
   });
 });
 

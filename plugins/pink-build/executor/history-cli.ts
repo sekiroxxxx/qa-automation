@@ -4,12 +4,12 @@ import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import type { Browser, Page } from "playwright-core";
+import type { Page } from "playwright-core";
 import { Builder } from "./builder.js";
 import { errorMessage, waitFor, type Options, type Task } from "./common.js";
 import type { HistoryView, HistoryCard } from "./history-page.js";
 import { platforms } from "./profiles.js";
-import { findWindow, startSession } from "../connectors/session.js";
+import { startSession } from "../connectors/session.js";
 
 class Blocked extends Error {}
 interface Reference {
@@ -34,6 +34,25 @@ const cards = (view: HistoryView) =>
   view.months.flatMap((month) => month.batches.flatMap((batch) => batch.cards));
 const matches = (card: HistoryCard, task: Pick<Task, "platform" | "outputName">) =>
   card.platform === task.platform && card.title.endsWith(` - ${task.outputName}`);
+
+const expansion = (view: HistoryView) =>
+  view.months.flatMap((month) => month.batches.map(({ label, expanded }) => ({ label, expanded })));
+
+export function historyCanHandoff(checks: Pick<Check, "caseId" | "outcome">[], warnings: string[]) {
+  const required = [
+    "integrity-task-identity",
+    "integrity-view",
+    "integrity-preferences",
+    "integrity-tasks",
+  ];
+  return (
+    !warnings.length &&
+    required.every((id) => {
+      const evidence = checks.filter((check) => check.caseId === id);
+      return evidence.length === 1 && evidence[0].outcome === "passed";
+    })
+  );
+}
 
 async function main(): Promise<void> {
   const { values } = parseArgs({
@@ -113,7 +132,9 @@ async function main(): Promise<void> {
   const stop = () => abort.abort(new Error("用户停止历史只读检查"));
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
-  let browser: Browser | undefined, page: Page | undefined, builder: Builder | undefined;
+  let session: Awaited<ReturnType<typeof startSession>> | undefined,
+    page: Page | undefined,
+    builder: Builder | undefined;
   let launch: { pid: number; mode: string; endpoint: string } | undefined;
   let initial: HistoryView | undefined;
   let baseline: Task[] = [];
@@ -159,13 +180,21 @@ async function main(): Promise<void> {
       );
     }
   }
+  let expectedQuery: Pick<HistoryView, "search" | "filter"> | undefined;
   async function query(search: string, filter = allLabel) {
+    if (expectedQuery) {
+      const current = await builder!.readHistory();
+      if (current.search !== expectedQuery.search || current.filter !== expectedQuery.filter)
+        throw new Error("历史搜索或筛选已被更改，保留现场");
+    }
     await builder!.filterHistory(filter);
     await builder!.searchHistory(search);
-    return readMatching(
+    const view = await readMatching(
       "搜索与筛选值回读",
       (view) => view.search === search && view.filter === filter,
     );
+    expectedQuery = { search, filter };
+    return view;
   }
   async function expandAll() {
     const view = await builder!.readHistory();
@@ -198,12 +227,16 @@ async function main(): Promise<void> {
   }
   try {
     for (const name of ["preferences", "tasks"]) fingerprints[name] = { before: await hash(name) };
-    const session = await startSession(options, abort.signal, (value) => {
-      launch = value;
-      console.log(`[session] ${value.mode} PID ${value.pid}`);
-    });
-    browser = session.browser;
-    page = await findWindow(browser, options.project, abort.signal, options.pink);
+    session = await startSession(
+      options,
+      abort.signal,
+      (value) => {
+        launch = value;
+        console.log(`[session] ${value.mode} PID ${value.pid}`);
+      },
+      runId,
+    );
+    page = session.page;
     await waitFor(
       "工程构建分类就绪",
       async () =>
@@ -234,9 +267,7 @@ async function main(): Promise<void> {
     }
     initial = originalView ?? (await builder.readHistory());
     await query("");
-    allExpanded = (await builder.readHistory()).months.flatMap((month) =>
-      month.batches.map(({ label, expanded }) => ({ label, expanded })),
-    );
+    allExpanded = expansion(await builder.readHistory());
     for (const batch of initial.months.flatMap((month) => month.batches)) {
       const saved = allExpanded.find((item) => item.label === batch.label);
       if (saved) saved.expanded = batch.expanded;
@@ -302,6 +333,7 @@ async function main(): Promise<void> {
       await expectTasks(categoryTasks(category), "只清空搜索保留分类");
       await query(failure.outputName!, category);
       await builder!.filterHistory(allLabel);
+      expectedQuery = { search: failure.outputName!, filter: allLabel };
       return expectTasks([failure], "只清空分类保留搜索");
     });
     await check("UI-H04", "成功任务批次折叠/展开且计数保持", async () => {
@@ -436,18 +468,30 @@ async function main(): Promise<void> {
         assert.deepEqual(identity(current), identity(baseline));
         return { before: baseline.length, after: current.length, newTaskIds: [] };
       });
-    if (builder && initial) {
-      try {
+    if (builder && initial && allExpanded.length) {
+      const original = initial;
+      await check("integrity-view", "历史搜索、筛选与批次展开状态已恢复", async () => {
         await query("");
-        const view = await builder.readHistory();
-        for (const batch of view.months.flatMap((month) => month.batches)) {
-          const saved = allExpanded.find((item) => item.label === batch.label);
-          if (saved && saved.expanded !== batch.expanded) await builder.click("batch", batch.label);
+        const current = expansion(await builder!.readHistory());
+        assert.equal(
+          new Set(current.map((item) => item.label)).size,
+          current.length,
+          "批次身份不唯一",
+        );
+        assert.deepEqual(
+          current.map((item) => item.label),
+          allExpanded.map((item) => item.label),
+        );
+        for (const [index, batch] of current.entries()) {
+          if (allExpanded[index].expanded !== batch.expanded)
+            await builder!.click("batch", batch.label);
         }
-        await query(initial.search, initial.filter);
-      } catch (error) {
-        warnings.push(`历史视图恢复未完成：${errorMessage(error)}`);
-      }
+        assert.deepEqual(expansion(await builder!.readHistory()), allExpanded);
+        const restored = await query(original.search, original.filter);
+        assert.equal(restored.filterExpanded, original.filterExpanded);
+        assert.deepEqual(expansion(restored), expansion(original));
+        return { batches: allExpanded.length };
+      });
     }
     for (const name of Object.keys(fingerprints))
       await check(`integrity-${name}`, `${name}.json 内容未变`, async () => {
@@ -456,7 +500,9 @@ async function main(): Promise<void> {
         return fingerprints[name];
       });
     await builder?.close().catch((error) => warnings.push(errorMessage(error)));
-    await browser?.close().catch((error) => warnings.push(errorMessage(error)));
+    await session
+      ?.finish(historyCanHandoff(checks, warnings))
+      .catch((error) => warnings.push(errorMessage(error)));
     process.removeListener("SIGINT", stop);
     process.removeListener("SIGTERM", stop);
     const outcome =
@@ -511,7 +557,8 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((error) => {
-  console.error(errorMessage(error));
-  process.exitCode = 2;
-});
+if (import.meta.main)
+  main().catch((error) => {
+    console.error(errorMessage(error));
+    process.exitCode = 2;
+  });

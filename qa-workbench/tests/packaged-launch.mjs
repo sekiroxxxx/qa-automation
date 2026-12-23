@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
-import { cp, mkdir, mkdtemp, realpath, writeFile } from "node:fs/promises";
+import {
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  writeFile,
+} from "node:fs/promises";
 import { join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { _electron } from "playwright-core";
@@ -33,6 +40,11 @@ async function checkCreatorSource(app, catalog, directory, creator) {
     ),
   );
   const root = await realpath(join(directory, creator.id));
+  const source = catalog.sources?.[creator.id];
+  if (source) {
+    assert.equal(source.entry, join(root, creator.entry));
+    assert.match(source.codeDigest, /^[a-f0-9]{64}$/);
+  }
   function loadedModule(...parts) {
     const path = join(...parts);
     const matches = loaded.filter((file) => file.endsWith(sep + path));
@@ -48,6 +60,7 @@ async function checkCreatorSource(app, catalog, directory, creator) {
     ),
     playwright: loadedModule("node_modules", "playwright-core", "index.js"),
     version: creator.version,
+    source,
   };
 }
 
@@ -107,13 +120,20 @@ export async function checkPackagedLaunch({
         pluginsDirectory: settings.pluginsDirectory,
       };
       if (creator) {
-        const source = await checkCreatorSource(
+        const loaded = await checkCreatorSource(
           app,
           catalog,
           directory,
           creator,
         );
-        launches.push({ ...evidence, ...source });
+        if (loaded.source) {
+          assert.equal(loaded.source.bundled, directory === bundled);
+          const release = JSON.parse(
+            await readFile(join(runtime.appPath, "build-info.json"), "utf8"),
+          );
+          assert.equal(loaded.source.workbenchBuild, release.buildId);
+        }
+        launches.push({ ...evidence, ...loaded });
       } else {
         assert.deepEqual(catalog.plugins, []);
         launches.push(evidence);

@@ -404,6 +404,11 @@ test("R2/S1/S3: failed intent to sealed receipt and original preparation release
       q.request.collection.pluginId =
       q.preview.pluginId =
         pluginId;
+    q.descriptor.chains[0].supportsGroupVerification = true;
+    for (const group of q.preview.groups)
+      group.verification = {
+        checks: [{ id: "native-build", title: "原生构建", required: true }],
+      };
     q.descriptor.chains[0].setupActions.push({
       id: "resolvePreparation",
       title: "核对",

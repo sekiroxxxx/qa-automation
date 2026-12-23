@@ -376,6 +376,7 @@ export function CreatorReport({
   const data = reportData(detail, request, origin);
   const { rows, counts } = data;
   const state = reportFacts(detail);
+  const source = detail.host?.origin?.pluginSource;
   const modes = new Set(rows.map((row) => row.mode));
   const mode =
     modes.size < 2
@@ -501,6 +502,12 @@ export function CreatorReport({
             ? "导入记录 · "
             : ""}
         任务 {task.id} · 请求 {task.requestId} · {task.phase.label}
+        <p>
+          执行器 {task.pluginVersion} · {source
+            ? `${source.bundled ? "随包" : "外置"} · 代码摘要 ${source.codeDigest.slice(0, 12)}`
+            : "没有可核实的本机加载来源"}
+        </p>
+        {source?.workbenchBuild && <p>工作台构建 {source.workbenchBuild}</p>}
       </details>
     </article>
   );

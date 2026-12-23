@@ -79,6 +79,7 @@ try {
   await host.detail(ref);
   const { record, host: status } = await host.detail(ref);
   assert.ok(status.archiveVerified, status.issues.join());
+  assert.deepEqual(status.origin.pluginSource, host.catalog().sources[pluginId]);
   assert.equal(record.task.outcome, "failed");
   const source = {
     ...record.request,

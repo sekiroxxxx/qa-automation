@@ -2,11 +2,9 @@ import assert from "node:assert/strict";
 import { cp, mkdir, mkdtemp, readFile, readdir, realpath, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { chromium } from "playwright-core";
 import type { CatalogDocument } from "./case-contract.js";
 import { Builder } from "./builder.js";
-import { findWindow } from "../connectors/session.js";
-import { assertWindowIdentity } from "../connectors/workspace-identity.js";
+import { startSession } from "../connectors/session.js";
 import { waitFor } from "./common.js";
 import { contentHash } from "./plan-integrity.js";
 import { pinkExecutable } from "./offline-plan.js";
@@ -177,12 +175,21 @@ async function reconcile(resultFile: string, executable: string, project: string
   const original = JSON.parse(bytes.toString("utf8"));
   const endpoint = `http://127.0.0.1:${port}`;
   assert.equal(original.launch.endpoint, endpoint);
-  const browser = await chromium.connectOverCDP(endpoint, { timeout: 15_000 });
   let builder: Builder | undefined;
   const signal = new AbortController().signal;
+  const connection = await startSession(
+    { pink: executable, project, port },
+    signal,
+    (launch) => {
+      assert.equal(launch.pid, original.launch.pid);
+      assert.equal(launch.startedAt, original.launch.startedAt);
+    },
+    resultFile,
+    true,
+  );
   try {
-    const page = await findWindow(browser, project, signal, executable);
-    const identity = await assertWindowIdentity(page, project, executable);
+    const { page, identity } = connection;
+    assert.equal(identity.windowId, original.runtimeIdentity.windowId);
     builder = await Builder.open(page, endpoint, signal, "X-Device", 120_000, true);
     await builder.installProbe();
     await builder.historySnapshot(true);
@@ -231,8 +238,11 @@ async function reconcile(resultFile: string, executable: string, project: string
       ) + "\n",
     );
   } finally {
-    await builder?.close();
-    await browser.close();
+    try {
+      await builder?.close();
+    } finally {
+      await connection.finish(true);
+    }
   }
   assert.equal(
     contentHash(await readFile(resultFile)),

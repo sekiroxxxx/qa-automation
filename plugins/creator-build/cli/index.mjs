@@ -12,6 +12,7 @@ import { writeJson } from '../shared/json.mjs';
 import { submissionJournal } from '../executor/storage/submissions.mjs';
 import digest from '../executor/core/content-digest.js';
 import dispatch from '../executor/core/execution/dispatch-order.js';
+import { caseTasks } from '../executor/core/execution/build-receipts.js';
 import { createCaseExecution, prepareCases } from '../executor/index.mjs';
 import { verifyLive } from '../executor/application/task-uses.mjs';
 
@@ -59,13 +60,24 @@ const safeExecution = report => !report.detachOnly && !report.preserveWindow && 
 // The executor resolves generated steps and evaluates the platform rules.
 // A CLI success must include one passing result for every required check.
 function completeCase(row) {
+    const plan = row.verification?.checks;
     if (row.outcome !== 'passed' || row.configuration?.fieldIssues?.length ||
-        !row.verification?.checks?.some(check => check.required && check.id === 'native-build')) return false;
-    return row.verification.checks.every(check => {
+        !plan?.some(check => check.required && check.id === 'native-build') ||
+        new Set(plan.map(check => check.id)).size !== plan.length) return false;
+    return plan.every(check => {
         if (!check.required) return true;
         const results = row.checks?.filter(result => result.id === check.id);
-        return results?.length === 1 && results[0].status === 'passed' && results[0].actual != null &&
-            (check.expected === undefined || isDeepStrictEqual(check.expected, results[0].expected));
+        if (results?.length !== 1) return false;
+        const { status, actual, expected } = results[0];
+        if (status !== 'passed' || actual == null ||
+            (check.expected !== undefined && !isDeepStrictEqual(check.expected, expected))) return false;
+        if (check.id !== 'native-build') return true;
+        // The workbench receives this same primary + linked set as nativeTasks.
+        const tasks = caseTasks(row);
+        return (actual === 'success' || actual === 'passed') &&
+            (check.expected === undefined || actual === check.expected) &&
+            tasks.length > 0 && tasks.every(task => typeof task?.id === 'string' && task.id.trim() && task.state === actual) &&
+            new Set(tasks.map(task => task.id)).size === tasks.length;
     });
 }
 const readCases = async file => JSON.parse(await readFile(file, 'utf8'));

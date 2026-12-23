@@ -253,7 +253,7 @@ async function runCase(
         result.stopFollowingCases = true;
         result.stopReason = out.error;
       }
-      if (out.error.code === "context") unsafe = true;
+      if (out.error.code === "context" || out.error.code === "snapshot") unsafe = true;
       if (step.op === "restore") result.restoration = "failed";
       if (env.captureFailure)
         out.evidence = await env

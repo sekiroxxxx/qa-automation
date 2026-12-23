@@ -65,13 +65,15 @@ import {
 } from "./result-accounting.js";
 
 import { discoveryFileIssues } from "./automatic-accounting.js";
+import { confirmSource, pluginSource } from "./source.js";
+import type { PluginSource } from "../../shared/automationHost.js";
 import { SessionAccess } from "./session-access.js";
 
 export class PluginHost {
   readonly hostId = randomUUID();
   private readonly sessions = new SessionAccess(this.hostId);
   private readonly ledger: StartLedger;
-  private readonly pluginEntries = new Map<string, string>();
+  private readonly sources = new Map<string, PluginSource>();
   private readonly drafts = new Map<
     string,
     { inputRev: number; previewKey?: string }
@@ -121,6 +123,8 @@ export class PluginHost {
   constructor(
     private readonly options: {
       pluginsDirectory: string;
+      bundledDirectory?: string;
+      workbenchBuild?: string;
       outputDirectory: string;
       dataDirectory: string;
       nodePath: string;
@@ -166,6 +170,11 @@ export class PluginHost {
         const rel = relative(root, file);
         if (!rel || rel.startsWith("..") || isAbsolute(rel))
           throw new Error("插件入口必须位于插件包内");
+        const source = await pluginSource(
+          root,
+          file,
+          this.options.bundledDirectory,
+        );
         const module = await import(pathToFileURL(file).href);
         if (typeof module.createPlugin !== "function")
           throw new Error("缺少 createPlugin 入口");
@@ -213,8 +222,17 @@ export class PluginHost {
           throw new Error("插件缺少已声明的准备操作接口");
         if (descriptor.id !== manifest.id || this.plugins.has(descriptor.id))
           throw new Error("插件身份不匹配或重复");
+        const build = descriptor.chains.find((chain) => chain.id === "build");
+        if (descriptor.id === "creator-build" && build && !build.supportsGroupVerification) {
+          await plugin.shutdown();
+          throw new Error(
+            `Creator 执行器 ${descriptor.version} 缺少构建验证清单能力，无法确认本版的验证范围和窗口策略。请选用配套执行器，旧记录仍可回看。`,
+          );
+        }
         this.plugins.set(descriptor.id, plugin);
-        this.pluginEntries.set(descriptor.id, file);
+        this.sources.set(descriptor.id, this.options.workbenchBuild
+          ? { ...source, workbenchBuild: this.options.workbenchBuild }
+          : source);
         this.descriptors.push(descriptor);
       } catch (e) {
         this.errors.push(
@@ -228,6 +246,7 @@ export class PluginHost {
     return {
       hostId: this.hostId,
       plugins: structuredClone(this.descriptors),
+      sources: structuredClone(Object.fromEntries(this.sources)),
       errors: [...this.errors],
     };
   }
@@ -696,7 +715,8 @@ export class PluginHost {
     )
       throw new Error("预览不属于本次请求");
     // Enforce live capabilities only at confirmation. Archives use their frozen plan.
-    validateGroupPlan(request, preview, chain?.caseTargets, chain?.supportsGroupVerification);
+    validateGroupPlan(request, preview, chain?.caseTargets, chain?.supportsGroupVerification,
+      chain?.supportsPlatformVerification === true);
     const key = pluginId + ":" + preview.id;
     if (this.issued.has(key)) {
       this.previews.delete(key);
@@ -767,13 +787,20 @@ export class PluginHost {
       throw new Error("该请求已登记，请按原请求核对，不能重复启动");
     this.attempted.add(requestKey);
     plugin.beginConfirmation?.({ ...ref });
+    let sourceFailure: string | undefined;
     try {
+      const source = this.sources.get(pluginId)!;
+      await confirmSource(source.entry).catch((error) => {
+        sourceFailure = "执行器来源无法确认，未派发：" + String(error);
+        throw new IntentWriteError(sourceFailure);
+      });
       await this.ledger.begin(
         snapshot,
         descriptor.version,
-        this.pluginEntries.get(pluginId)!,
+        source.entry,
         this.options.outputDirectory,
         !!chain?.supportsReportState,
+        source,
       );
     } catch (error) {
       if (!plugin.cancelConfirmation) throw error;
@@ -794,7 +821,10 @@ export class PluginHost {
         try {
           const result = parseStartResolution(ref, reply);
           if (result.status === "not-accepted")
-            this.cancellations.set(key, { plugin, rejection: result });
+            this.cancellations.set(key, {
+              plugin,
+              rejection: sourceFailure ? { ...result, reason: sourceFailure } : result,
+            });
           else if (result.status === "unknown")
             this.cancellations.set(key, { plugin });
         } catch {
@@ -957,7 +987,8 @@ export class PluginHost {
       if (
         !saved.snapshot ||
         saved.pluginVersion !== descriptor?.version ||
-        saved.entry !== this.pluginEntries.get(pluginId) ||
+        saved.entry !== this.sources.get(pluginId)?.entry ||
+        (saved.pluginSource && saved.pluginSource.codeDigest !== this.sources.get(pluginId)?.codeDigest) ||
         saved.output !== this.options.outputDirectory
       )
         return unknownStart(ref, "原执行器或输出位置已变化，请核对原记录");

@@ -4,6 +4,7 @@ import type {
   CaseDefinition,
   TaskPreview,
   TaskRequest,
+  Verification,
 } from "@qa/automation-contracts";
 import type { BuildStepCase } from "../executor/build-steps-contract.js";
 import type { CatalogDocument, InputValues } from "../executor/case-contract.js";
@@ -19,10 +20,12 @@ type Status = AutomationTask["items"][number]["status"];
 type Checks = AutomationTask["items"][number]["checks"];
 type Member = NonNullable<TaskRequest["collection"]["groups"]>[number]["members"][number];
 type Group = NonNullable<TaskRequest["collection"]["groups"]>[number];
-type TargetUnit = { caseId: string; platform: string; group: Group };
+type TargetUnit = { caseId: string; platform: string; group?: Group };
 
 function units(request: TaskRequest, platforms: string[]): TargetUnit[] {
-  return request.collection.groups!.flatMap((group, index) =>
+  if (!request.collection.groups)
+    return platforms.map((platform) => ({ caseId: "collection." + platform, platform }));
+  return request.collection.groups.flatMap((group, index) =>
     platforms.map((platform) => ({
       caseId: `execution-group.${index + 1}.${platform}`,
       platform,
@@ -33,10 +36,12 @@ function units(request: TaskRequest, platforms: string[]): TargetUnit[] {
 
 function itemIdentity(unit: TargetUnit, member: Member, definition?: CaseDefinition) {
   const { group, platform } = unit;
-  const key = JSON.stringify([group.groupId, member.instanceId, platform]);
+  const flatId = member.instanceId + "." + platform;
+  const key = JSON.stringify([group?.groupId, member.instanceId, platform]);
   return {
-    id: "member." + createHash("sha256").update(key).digest("hex"),
-    groupId: group.groupId,
+    id: !group && flatId.length <= 200 ? flatId : "member." + createHash("sha256").update(key).digest("hex"),
+    ...(group && { groupId: group.groupId }),
+    platformId: platform,
     instanceId: member.instanceId,
     title: (definition?.title ?? member.caseId) + " · " + platform,
   };
@@ -53,7 +58,8 @@ export function compileExecutionGroups(
 ) {
   const memberReasons = new Map<string, string>();
   const cases = units(request, platforms).map((unit): BuildStepCase => {
-    const { caseId, group, platform } = unit;
+    const { caseId, platform } = unit;
+    const group = unit.group!;
     const values: InputValues = {};
     const seen = new Map<string, Member>();
     const errors = new Map<Member, string>();
@@ -155,6 +161,23 @@ export function compileExecutionGroups(
   return { cases, memberReasons };
 }
 
+// Field observations deliberately omit private values. Freeze the comparison
+// the executor must perform and report its boolean verdict, never the input.
+function verificationFor(request: TaskRequest): Verification {
+  const checks: Verification["checks"] = [
+    { id: "readback", title: "配置回读", required: true, expected: true },
+  ];
+  if (request.target.mode === "build")
+    checks.push(
+      { id: "task-submission", title: "入队参数", required: true, expected: true },
+      { id: "task-terminal", title: "终态参数", required: true, expected: true },
+      { id: "native-build", title: "原生构建", required: true, expected: "success" },
+    );
+  if (request.collection.groups || request.target.mode === "configuration")
+    checks.push({ id: "restore", title: "配置恢复", required: true, expected: "passed" });
+  return { checks };
+}
+
 export function previewExecutionGroups(
   request: TaskRequest,
   platforms: string[],
@@ -164,7 +187,7 @@ export function previewExecutionGroups(
 ) {
   const byCase = new Map(native.cases.map((item) => [item.caseId, item]));
   const targets = units(request, platforms);
-  const groups: NonNullable<TaskPreview["groups"]> = request.collection.groups!.map((group) => {
+  const groups: NonNullable<TaskPreview["groups"]> = (request.collection.groups ?? []).map((group) => {
     const selections = targets.filter((unit) => unit.group === group);
     const rows = selections.map((unit) => byCase.get(unit.caseId));
     const status = rows.some((row) => row?.status === "blocked")
@@ -199,39 +222,42 @@ export function previewExecutionGroups(
   });
   const byGroup = new Map(groups.map((group) => [group.groupId, group]));
   const items: TaskPreview["items"] = targets.flatMap((unit) =>
-    unit.group.members.map((member) => {
-      const item = itemIdentity(unit, member, definitions.get(member.caseId));
-      const group = byGroup.get(unit.group.groupId)!;
+    (unit.group?.members ?? request.collection.cases).map((member) => {
+      const definition = definitions.get(member.caseId);
+      const item = itemIdentity(unit, member, definition);
+      const group = unit.group && byGroup.get(unit.group.groupId);
       const row = byCase.get(unit.caseId);
       const reason =
         memberReasons.get(item.id) ||
         row?.gaps?.map((gap) => gap.reason).join("；") ||
-        (group.status !== "ready" ? group.reason : undefined);
+        (group?.status !== "ready" ? group?.reason : undefined);
       return {
         ...item,
-        status: group.status === "ready" ? (row?.status ?? "pending") : group.status,
+        status: group && group.status !== "ready" ? group.status :
+          definition?.platforms && !definition.platforms.includes(unit.platform)
+            ? "not-applicable" : (row?.status ?? "pending"),
         ...(reason ? { reason } : {}),
       };
     }),
   );
   const canStart = native.canStart && groups.every((group) => group.status === "ready");
+  const verification = verificationFor(request);
   return {
     groups,
     items,
     canStart,
-    expectedItems: targets.flatMap((unit) =>
-      byGroup.get(unit.group.groupId)?.status === "ready"
-        ? unit.group.members.map((member) =>
-            itemIdentity(unit, member, definitions.get(member.caseId)),
-          )
-        : [],
-    ),
-    selectedCount: request.collection.groups!.reduce(
+    expectedItems: items.filter((item) => !item.groupId || byGroup.get(item.groupId)?.status === "ready")
+      .map(({ id, title, instanceId, groupId, platformId }) => ({
+        id, title, instanceId, ...(groupId && { groupId }), platformId, verification,
+      })),
+    selectedCount: request.collection.groups?.reduce(
       (count, group) => count + group.members.length,
       0,
-    ),
+    ) ?? request.collection.cases.length,
     resolvedCount: items.length,
-    plannedSubmissions: groups.some((group) => group.plannedSubmissions === null)
+    plannedSubmissions: !groups.length
+      ? native.cases.reduce((n, row) => n + row.operations.filter((op) => op === "build.submit").length, 0)
+      : groups.some((group) => group.plannedSubmissions === null)
       ? null
       : groups.reduce((count, group) => count + (group.plannedSubmissions ?? 0), 0),
   };
@@ -242,13 +268,13 @@ function memberChecks(raw: ConfigurationStepCaseResult | undefined, field: strin
   for (const step of raw?.steps ?? []) {
     if (Array.isArray(step.output)) {
       for (const row of step.output) {
-        if (row?.field === field && typeof row.passed === "boolean")
+        if (row?.field === field && row.phase === "readback" && typeof row.passed === "boolean")
           checks.push({
-            id: step.stepId + "." + checks.length,
-            title: row.phase === "readback" ? "配置回读" : String(row.phase),
+            id: "readback",
+            title: "配置回读",
             status: row.passed ? "passed" : "failed",
-            expected: row.expected,
-            actual: row.actual,
+            expected: true,
+            actual: row.passed,
           });
       }
     }
@@ -258,6 +284,8 @@ function memberChecks(raw: ConfigurationStepCaseResult | undefined, field: strin
           id: "task-" + receipt.phase,
           title: receipt.phase === "submission" ? "入队参数" : "终态参数",
           status: receipt.passed ? "passed" : "failed",
+          expected: true,
+          actual: receipt.passed,
         });
     }
     if (step.field === field && step.error) {
@@ -268,6 +296,18 @@ function memberChecks(raw: ConfigurationStepCaseResult | undefined, field: strin
         reason: step.error.reason,
       });
     }
+  }
+  if (raw?.restoration && raw.restoration !== "not-required")
+    checks.push({
+      id: "restore", title: "配置恢复", expected: "passed", actual: raw.restoration,
+      status: raw.restoration === "passed" ? "passed" : raw.restoration === "failed" ? "failed" : "unknown",
+    });
+  for (const task of raw?.tasks ?? []) {
+    if (!task.taskId || !task.collected) continue;
+    checks.push({
+      id: "native-build", title: "原生构建", expected: "success", actual: task.state,
+      status: task.state === "success" ? "passed" : "failed",
+    });
   }
   return checks;
 }
@@ -290,55 +330,69 @@ export function projectExecutionGroups(
   request: TaskRequest,
   preview: Pick<TaskPreview, "expectedItems">,
   definitions: Map<string, CaseDefinition>,
-  progress: readonly Pick<CaseProgress, "caseId" | "status" | "failure" | "tasks" | "evidence">[],
+  progress: readonly Pick<CaseProgress, "caseId" | "platform" | "status" | "failure" | "tasks" | "evidence">[],
   rawResults: readonly ConfigurationStepCaseResult[],
   pending: Status,
 ) {
   const targets = units(request, request.target.platforms as string[]);
   const byCase = new Map(progress.map((row) => [row.caseId, row]));
   const rawByCase = new Map(rawResults.map((row) => [row.caseId, row]));
-  const expectedIds = new Set(preview.expectedItems!.map((item) => item.id));
+  const expected = new Map(preview.expectedItems?.map((item) => [item.id, item]));
+  const nativeIds = progress.flatMap((row) => row.tasks.map((task) => task.taskId));
+  const unique =
+    rawByCase.size === rawResults.length && byCase.size === progress.length &&
+    rawByCase.size <= targets.length && byCase.size <= targets.length &&
+    expected.size === preview.expectedItems?.length && new Set(nativeIds).size === nativeIds.length;
   const items: AutomationTask["items"] = targets.flatMap((unit) => {
     const row = byCase.get(unit.caseId);
-    return unit.group.members.flatMap((member) => {
-      const item = itemIdentity(unit, member, definitions.get(member.caseId));
-      if (!expectedIds.has(item.id)) return [];
-      const checks = memberChecks(rawByCase.get(unit.caseId), fieldKey(member.caseId));
+    const raw = rawByCase.get(unit.caseId);
+    const tasks = row?.tasks ?? [];
+    const verifiedUnit = unique && raw?.platform === unit.platform && row?.platform === unit.platform &&
+      (request.target.mode === "build"
+        ? tasks.length === 1 && raw.tasks?.length === 1 && tasks[0].collected &&
+          tasks[0].taskId === raw.tasks[0].taskId && tasks[0].state === "success"
+        : !tasks.length && !raw.tasks?.length);
+    return (unit.group?.members ?? request.collection.cases).map((member) => {
+      const definition = definitions.get(member.caseId);
+      const item = itemIdentity(unit, member, definition);
+      const plan = expected.get(item.id);
+      const identity = { ...item, caseId: member.caseId, target: unit.platform };
+      if (definition?.platforms && !definition.platforms.includes(unit.platform))
+        return { ...identity, status: "not-applicable" as const, checks: [], nativeTasks: [], evidence: [] };
+      const checks = memberChecks(raw, fieldKey(member.caseId));
       const nativeStatus = row?.status ?? pending;
       const failed = checks.find(
         (check) => check.status === "failed" || check.status === "blocked",
       );
-      const verified =
-        checks.some((check) => check.title === "配置回读" && check.status === "passed") &&
-        (request.target.mode !== "build" ||
-          ["task-submission", "task-terminal"].every((id) =>
-            checks.some((check) => check.id === id && check.status === "passed"),
-          ));
-      const status =
-        failed?.status ??
+      const verified = verifiedUnit && plan?.platformId === item.platformId &&
+        plan.instanceId === item.instanceId && plan.groupId === item.groupId &&
+        plan.verification?.checks.every((check) => {
+          if (!check.required) return true;
+          const results = checks.filter((result) => result.id === check.id);
+          return results.length === 1 && results[0].status === "passed" && results[0].actual === check.expected;
+        });
+      const status = failed?.status ??
         (nativeStatus === "passed" || nativeStatus === "failed"
-          ? verified
-            ? "passed"
-            : "unknown"
+          ? verified ? "passed" : "unknown"
           : nativeStatus);
-      return [
-        {
-          ...item,
-          caseId: member.caseId,
-          target: unit.platform,
-          status,
-          reason:
-            failed?.reason ??
-            (status === "passed" ? undefined : row?.failure?.reason) ??
-            (status === "unknown" ? "缺少该字段的执行或核验凭据" : undefined),
-          checks,
-          nativeTasks: [],
-          evidence: [],
-        },
-      ];
+      return {
+        ...identity,
+        status,
+        reason:
+          failed?.reason ??
+          (status === "passed" ? undefined : row?.failure?.reason) ??
+          (status === "unknown" ? "缺少该字段的执行或核验凭据" : undefined),
+        checks,
+        nativeTasks: unit.group ? [] : tasks.map((task) => ({
+          id: task.taskId, platformId: unit.platform, state: task.state || "未上报", progress: task.progress,
+        })),
+        evidence: unit.group ? [] : (row?.evidence ?? []).map((e) => ({
+          title: e.stepId, path: e.screenshot || e.scene, error: e.unavailable,
+        })),
+      };
     });
   });
-  const groups: NonNullable<AutomationTask["groups"]> = request.collection.groups!.map((group) => {
+  const groups: NonNullable<AutomationTask["groups"]> = (request.collection.groups ?? []).map((group) => {
     const selections = targets.filter((unit) => unit.group === group);
     const rows = selections.map((unit) => byCase.get(unit.caseId));
     const members = items.filter((item) => item.groupId === group.groupId);
@@ -378,13 +432,13 @@ export function projectExecutionGroups(
       ]),
       reason: rows.find((row) => row?.failure)?.failure?.reason,
       checks,
-      nativeTasks: rows
-        .flatMap((row) => row?.tasks ?? [])
-        .map((task) => ({
+      nativeTasks: rows.flatMap((row) =>
+        (row?.tasks ?? []).map((task) => ({
           id: task.taskId,
+          platformId: row?.platform,
           state: task.state || "未上报",
           progress: task.progress,
-        })),
+        }))),
       evidence: rows
         .flatMap((row) => row?.evidence ?? [])
         .map((item) => ({

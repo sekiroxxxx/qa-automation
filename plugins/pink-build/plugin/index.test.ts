@@ -4,6 +4,8 @@ import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createPlugin } from "./index.js";
+import { buildStepGroups } from "../executor/build-step-scheduling.js";
+import { automationProgressSchema } from "./internal/automation.js";
 import type { TaskRequest } from "@qa/automation-contracts";
 test("field members compile to one native build submission; preview never launches the fixture executable", async () => {
   const root = await mkdtemp(join(tmpdir(), "pink-plugin-"));
@@ -25,6 +27,7 @@ test("field members compile to one native build submission; preview never launch
     const chain = descriptor.chains[0];
     assert.ok(chain.cases.find((c) => c.id === "field.debug"));
     assert.equal(chain.supportsExecutionGroups, true);
+    assert.equal(chain.supportsPlatformVerification, true);
     const request: TaskRequest = {
       requestId: "request",
       chainId: chain.id,
@@ -71,6 +74,61 @@ test("field members compile to one native build submission; preview never launch
     const multiPreview = await plugin.preview(multi);
     assert.equal(multiPreview.plannedSubmissions, 2);
     assert.equal(multiPreview.resolvedCount, 4);
+    assert.equal(multiPreview.groups, undefined);
+    assert.equal(new Set(multiPreview.expectedItems?.map((item) => item.id)).size, 4);
+    assert.deepEqual(multiPreview.expectedItems?.map((i) => [i.instanceId, i.platformId]), [
+      ["debug", "web-desktop"], ["md5", "web-desktop"],
+      ["debug", "web-mobile"], ["md5", "web-mobile"],
+    ]);
+    const steps = JSON.parse(await readFile(join(root, "out", multiPreview.id, "cases.json"), "utf8"));
+    assert.equal(buildStepGroups(steps.cases).length, 1);
+    assert.ok(steps.cases.every((entry: { executionGroupId?: string }) => entry.executionGroupId));
+    const configuration = structuredClone(multi);
+    configuration.target.mode = "configuration";
+    const configPreview = await plugin.preview(configuration);
+    assert.equal(configPreview.canStart, true);
+    assert.equal(configPreview.plannedSubmissions, 0);
+    assert.equal(configPreview.expectedItems?.length, 4);
+    for (const item of configPreview.expectedItems!)
+      assert.deepEqual(item.verification?.checks.map((c) => c.id), ["readback", "restore"]);
+    // Replay executor snapshots through the plugin, without starting a worker.
+    for (const [scenario, error, verdict] of [
+      ["clean", undefined, "passed"],
+      ["exit", "执行进程异常退出", "unknown"],
+      ["missing", "最终报告缺失", "unknown"],
+      ["failure", "执行进程异常退出", "failed"],
+    ] as const) {
+      const target = { ...configuration.target, platforms: ["web-desktop"] };
+      const { id } = await plugin.preview({ ...configuration, target, requestId: scenario });
+      const dir = join(root, "out", id);
+      const failed = scenario === "failure";
+      const unit = { caseId: "collection.web-desktop", platform: "web-desktop", tasks: [], evidence: [] };
+      const progress = automationProgressSchema.parse({
+        kind: "pink-build-progress", schemaVersion: 1, runId: id, sequence: 1, updatedAt: "offline",
+        lifecycle: "finished", phase: "finished", outcome: failed ? "failed" : "passed",
+        summary: { total: 1, completed: 1, pending: 0, running: 0, passed: +!failed, failed: +failed,
+          blocked: 0, stopped: 0, skipped: 0, notApplicable: 0 },
+        cases: [{ ...unit, title: "fields", stage: "finished", status: failed ? "failed" : "passed" }],
+        issues: { warnings: [] }, artifacts: { plan: join(dir, "preview.json"), result: join(dir, "result.json"),
+          report: join(dir, "report.html") },
+      });
+      const output = ["debug", "md5Cache"].map((field) => ({ field, phase: "readback", passed: true }));
+      await writeFile(progress.artifacts.result, JSON.stringify({
+        kind: "pink-configuration-steps-result", schemaVersion: 2, runId: id, planSha256: "fixture", progress,
+        cases: [{ ...unit, restoration: "passed", steps: [{ stepId: "values", output }] }],
+      }));
+      if (scenario !== "missing") await writeFile(progress.artifacts.report, "report");
+      await writeFile(join(dir, "session.json"), JSON.stringify({
+        id, startedAt: "offline", finishedAt: "offline", status: error ? "error" : "finished",
+        exitCode: scenario === "exit" ? 1 : 0, error, progress, preview: { title: "fields", planHash: "fixture" },
+      }));
+      const detail = await plugin.detail(id);
+      assert.equal(detail.task.outcome, verdict, scenario);
+      assert.equal(detail.record?.task.outcome, verdict);
+      assert.equal(detail.task.items[0].checks[0].actual, true);
+      if (error) assert.ok(detail.task.errors.includes(error));
+      if (scenario === "missing") assert.ok(detail.record?.artifacts.find((a) => a.id === "report")?.error);
+    }
     const duplicate = structuredClone(request);
     duplicate.collection.cases.push({ ...duplicate.collection.cases[0], instanceId: "duplicate" });
     await assert.rejects(plugin.preview(duplicate), /重复设置字段/);
@@ -155,6 +213,11 @@ test("field members compile to one native build submission; preview never launch
     }
     const expanded = await plugin.preview(acrossPlatforms);
     assert.equal(expanded.canStart, true);
+    assert.equal(expanded.plannedSubmissions, 4);
+    assert.equal(expanded.resolvedCount, 8);
+    assert.ok(expanded.expectedItems?.every((item) => item.verification?.checks.some(
+      (check) => check.id === "native-build" && check.required,
+    )));
     assert.deepEqual(
       expanded.groups?.map((g) => g.plannedSubmissions),
       [2, 2],

@@ -10,7 +10,12 @@ import {
 } from "@qa/automation-contracts";
 import { readDraft, replaceStoredDraft } from "../../components/useDraft";
 import type { SavedCollection } from "../../../domain/automation/collections";
-import type { CaseSource } from "../../../domain/automation/stableCases";
+import {
+  isStableCase,
+  matchesStableRevision,
+  singleSlot,
+  type CaseSource,
+} from "../../../domain/automation/stableCases";
 import type {
   HostTaskDetail,
   ConfirmedStart,
@@ -49,6 +54,15 @@ export function reportSource(
 ): CaseSource | undefined {
   const { task, record } = detail;
   if (task.pluginId !== "creator-build" || task.chainId !== "build") return;
+  const origin = detail.host?.origin ?? confirmed?.origin;
+  if (
+    origin &&
+    (origin.pluginId !== task.pluginId ||
+      origin.chainId !== task.chainId ||
+      origin.taskId !== task.id ||
+      origin.requestId !== task.requestId)
+  )
+    return;
   const plan =
     record?.request ??
     (confirmed?.request.requestId === task.requestId &&
@@ -57,7 +71,13 @@ export function reportSource(
       ? confirmed.request
       : undefined) ??
     planSchema.safeParse(readDraft(key(task))).data;
-  if (!plan || plan.collection.id !== task.collectionId) return;
+  if (
+    !plan ||
+    plan.collection.pluginId !== task.pluginId ||
+    plan.collection.chainId !== task.chainId ||
+    plan.collection.id !== task.collectionId
+  )
+    return;
   const failed = (task.groups ?? [])
     .filter(
       (g) =>
@@ -67,8 +87,13 @@ export function reportSource(
         ),
     )
     .map((g) => g.groupId);
-  const origin = detail.host?.origin ?? confirmed?.origin;
   const sources = recordedSources(origin, !!plan.targetDefinitions);
+  const selected = sources[current ?? singleSlot];
+  const stable = selected ?? origin?.stable;
+  const reference = stable && {
+    ...stable,
+    collectionId: selected?.collectionId ?? task.collectionId,
+  };
   const source: CaseSource = {
     ...plan,
     target: task.requestedTarget,
@@ -84,16 +109,11 @@ export function reportSource(
     source: record ? "运行报告 · " + task.title : "已确认计划 · " + task.title,
     taskId: task.id,
     failed,
-    base: saved.find((v) => {
-      const stable = sources[current ?? "single"] ?? origin?.stable;
-      return (
-        !!stable &&
-        v.stable?.familyId === stable.familyId &&
-        v.stable.revision === stable.revision &&
-        v.collection.id ===
-          (sources[current ?? "single"]?.collectionId ?? task.collectionId)
-      );
-    }),
+    base: reference
+      ? saved.find(
+          (v) => isStableCase(v) && matchesStableRevision(v, reference),
+        )
+      : undefined,
   };
   if (task.requestedTarget.buildMode !== "automatic") return source;
   return discoverySource(

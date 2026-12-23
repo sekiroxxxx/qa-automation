@@ -107,6 +107,40 @@ export function configurationFamilies(
 export const configurationEqual = (a: unknown, b: unknown) =>
   isDeepStrictEqual(Array.isArray(a) ? [...a].sort() : a, Array.isArray(b) ? [...b].sort() : b);
 
+export function matchesConfigurationInput(
+  key: string,
+  actual: CaseValue,
+  target: CaseValue,
+): boolean {
+  if (typeof target === "number" && typeof actual === "string")
+    return actual.trim() !== "" && Number(actual) === target;
+  if (key === "sourceMaps") return actual === target || actual === String(target);
+  if (
+    key.endsWith(".targetLanguageMap") &&
+    actual &&
+    typeof actual === "object" &&
+    !Array.isArray(actual) &&
+    target &&
+    typeof target === "object" &&
+    !Array.isArray(target)
+  ) {
+    return (
+      Object.entries(actual).every(([locale, item]) =>
+        isDeepStrictEqual(item, target[locale] ?? { locale, value: false }),
+      ) && Object.keys(target).every((locale) => locale in actual)
+    );
+  }
+  return configurationEqual(actual, target);
+}
+
+const presetFields = [
+  "engineModulesConfigKey",
+  "overwriteProjectSettings.includeModules.physics",
+  "overwriteProjectSettings.includeModules.physics-2d",
+  "overwriteProjectSettings.includeModules.gfx-webgl2",
+  "overwriteProjectSettings.macroConfig.cleanupImageCache",
+];
+
 /** Raw control values stay in memory. Do not put snapshots/recovery records in public reports. */
 export interface ConfigurationSnapshot {
   readonly context: ConfigurationContext;
@@ -118,6 +152,8 @@ export interface ConfigurationRecord {
   readonly session: ConfigurationContext["session"];
   readonly platform: string;
   readonly initial: Map<string, CaseControl | null>;
+  readonly expected: Map<string, CaseControl | null>;
+  pending?: { field: string; value: CaseValue };
   readonly restore: Map<string, CaseControl>;
   readonly prompts: Map<string, string[]>;
   readonly families: ConfigurationFamily[];
@@ -130,6 +166,54 @@ export interface ConfigurationRecord {
     finishedAt?: string;
     state: "running" | "passed" | "failed";
   }>;
+}
+
+// Only the parent controls documented here can explain changes to another field.
+// A family permits visibility changes, not arbitrary values in visible siblings.
+function linkedChange(
+  record: ConfigurationRecord,
+  written: string,
+  field: string,
+  before: CaseControl | null,
+  after: CaseControl | null,
+) {
+  const visibilityChanged = (before === null) !== (after === null);
+  if (record.families.some((f) => f.parent === written && f.children.includes(field)))
+    return (
+      visibilityChanged ||
+      (written.endsWith(".useDebugKeystore") &&
+        record.pending?.value === true &&
+        after?.value === "")
+    );
+  switch (written) {
+    case "engineModulesConfigKey":
+      return presetFields.includes(field);
+    case "overwriteProjectSettings.includeModules.physics":
+      return (
+        visibilityChanged && (field === "nativeCodeBundleMode" || field === "wasmCompressionMode")
+      );
+    case "startScene": {
+      const oldScenes = before?.value,
+        scenes = after?.value;
+      return (
+        field === "scenes" &&
+        Array.isArray(oldScenes) &&
+        Array.isArray(scenes) &&
+        scenes.length === oldScenes.length + 1 &&
+        oldScenes.every((scene) => scenes.includes(scene))
+      );
+    }
+    case "mainBundleCompressionType":
+      return field === "mainBundleIsRemote" && after?.value === true && after.disabled;
+    case "packages.localization-editor.targetLanguageMap":
+      return (
+        before?.disabled !== after?.disabled &&
+        (field === "packages.localization-editor.defaultLanguage" ||
+          field === "packages.localization-editor.fallbackLanguage")
+      );
+    default:
+      return false;
+  }
 }
 
 /** Independently callable operations over a verified modal, without a case/profile dependency. */
@@ -145,7 +229,7 @@ export class ConfigurationOperations implements ConfigurationPort {
     this.stages = new ConfigurationStages(
       () => this.context,
       port,
-      (action) => this.mutate(action, false, false),
+      (action) => this.mutate(action),
     );
   }
 
@@ -194,6 +278,14 @@ export class ConfigurationOperations implements ConfigurationPort {
     await this.context.verify();
     await this.port.ready();
     await this.context.verify();
+    // Dependent controls can disappear while a preset is being applied.
+    for (const record of this.records) {
+      if (record.pending?.field !== "engineModulesConfigKey") continue;
+      for (const field of presetFields.slice(1))
+        if (record.expected.get(field) === null)
+          record.expected.set(field, await this.inspect(field));
+      record.pending = undefined;
+    }
   }
 
   async expandSection(label: string): Promise<void> {
@@ -213,7 +305,7 @@ export class ConfigurationOperations implements ConfigurationPort {
       );
     // Capture the exposed original file before the existing adapter replaces it.
     await this.set("packages.google-play.customIcon", "custom");
-    await this.mutate(() => this.port.googleIcon!(file));
+    await this.mutate(() => this.port.googleIcon!(file), "packages.google-play.customIconFile");
   }
 
   async openpaasPage(): Promise<OpenpaasPageState> {
@@ -236,7 +328,7 @@ export class ConfigurationOperations implements ConfigurationPort {
         "缺少 OpenPaaS 已有游戏选择适配",
         "blocked",
       );
-    await this.mutate(() => this.port.selectOpenpaasGame!(id));
+    await this.mutate(() => this.port.selectOpenpaasGame!(id), "packages.openpaas.appid", id);
   }
 
   async assertOpenpaasReady() {
@@ -401,6 +493,7 @@ export class ConfigurationOperations implements ConfigurationPort {
       session: this.context.session,
       platform: this.platform,
       initial,
+      expected: new Map(initial),
       restore,
       prompts,
       families: structuredClone(families),
@@ -421,32 +514,86 @@ export class ConfigurationOperations implements ConfigurationPort {
     }
   }
 
+  // Identity alone does not entitle us to overwrite a later edit. Compare
+  // the current controls with the last readback, including before recovery.
+  private async verifyValues(record: ConfigurationRecord, written?: string, restoring = false) {
+    this.assertRecord(record);
+    for (const [field, expected] of record.expected) {
+      const actual = await this.inspect(field);
+      if (
+        field === written &&
+        record.pending?.field === field &&
+        (!actual || !matchesConfigurationInput(field, actual.value, record.pending.value))
+      ) {
+        this.context.invalidate();
+        throw new ConfigurationOperationError(
+          restoring ? "restore" : "context",
+          "写入后字段值与本轮目标不符，保留现场：" + field,
+          "stop",
+        );
+      }
+      if (
+        field === written ||
+        (written && linkedChange(record, written, field, expected, actual))
+      ) {
+        record.expected.set(field, actual);
+        continue;
+      }
+      if (
+        actual?.kind === expected?.kind &&
+        actual?.protocol === expected?.protocol &&
+        (configurationEqual(actual?.value, expected?.value) ||
+          (record.pending?.field === field &&
+            configurationEqual(actual?.value, record.pending.value)))
+      ) {
+        if (record.pending?.field === field) record.expected.set(field, actual);
+        continue;
+      }
+      throw new ConfigurationOperationError(
+        "context",
+        "配置已被本轮以外的操作改变，禁止覆盖或恢复：" + field,
+        "stop",
+      );
+    }
+  }
+
   /** Runs one existing UI mutation. An attempted write invalidates snapshots even if it throws. */
   protected async mutate<T>(
     action: () => Promise<T>,
-    rebindAfter = false,
-    tracksFields = true,
+    field?: string,
+    value?: CaseValue,
+    mode: "input" | "rebind" | "restore" = "input",
   ): Promise<T> {
-    if (tracksFields) for (const record of this.records) await this.captureExposed(record);
+    if (field)
+      for (const record of this.records) {
+        await this.verifyValues(record);
+        await this.captureExposed(record);
+        record.pending = value === undefined ? undefined : { field, value };
+      }
     const context = this.context;
     await context.verify();
     context.beginMutation();
-    if (tracksFields) for (const record of this.records) record.mutated = true;
+    if (field) for (const record of this.records) record.mutated = true;
     let result: T;
     try {
       result = await action();
     } finally {
       context.endMutation();
     }
-    if (rebindAfter) this.contextValue = await this.rebind();
+    if (mode === "rebind") this.contextValue = await this.rebind();
     await this.context.verify();
-    if (tracksFields) for (const record of this.records) await this.captureExposed(record);
+    if (field)
+      for (const record of this.records) {
+        await this.verifyValues(record, mode === "rebind" ? undefined : field, mode === "restore");
+        await this.captureExposed(record);
+        if (field !== "engineModulesConfigKey") record.pending = undefined;
+      }
     return result;
   }
 
   async set(field: string, value: CaseValue, input?: string, enumLabel?: string): Promise<boolean> {
     this.field(field);
-    return this.mutate(() => this.port.set(field, value, input, enumLabel));
+    return this.mutate(() => this.port.set(field, value, input, enumLabel), field, value);
   }
 
   async probe(field: string): Promise<TargetObservation> {
@@ -471,24 +618,29 @@ export class ConfigurationOperations implements ConfigurationPort {
     this.field(field);
     if (!this.port.selectCandidate)
       throw new ConfigurationOperationError("precondition", "缺少标准候选选择适配", "blocked");
-    return this.mutate(() => this.port.selectCandidate!(field, match));
+    return this.mutate(() => this.port.selectCandidate!(field, match), field);
   }
 
   async restoreControl(field: string, original: CaseControl): Promise<void> {
     this.field(field);
-    await this.mutate(() => this.port.restoreControl(field, structuredClone(original)));
+    await this.mutate(
+      () => this.port.restoreControl(field, structuredClone(original)),
+      field,
+      original.value,
+      "restore",
+    );
   }
 
   async cancelFileChoice(field: string): Promise<void> {
     this.field(field);
     // The existing file adapter may reopen the modal to regain focus.
-    await this.mutate(() => this.port.cancelFileChoice(field), true);
+    await this.mutate(() => this.port.cancelFileChoice(field), field, undefined, "rebind");
   }
 
   async clearAllScenes(): Promise<void> {
     if (!this.port.clearAllScenes)
       throw new ConfigurationOperationError("precondition", "场景全不选操作未适配", "blocked");
-    await this.mutate(() => this.port.clearAllScenes!());
+    await this.mutate(() => this.port.clearAllScenes!(), "scenes");
   }
 
   async reopen(): Promise<void> {
@@ -511,6 +663,10 @@ export class ConfigurationOperations implements ConfigurationPort {
   async continueRecord(record: ConfigurationRecord): Promise<void> {
     this.assertRecord(record);
     await this.context.verify();
+    // PinK generates a new displayed output name on reopen. Its persisted
+    // preference is verified separately; later edits still block recovery.
+    if (record.expected.has("outputName"))
+      record.expected.set("outputName", await this.inspect("outputName"));
     this.records.add(record);
   }
 
@@ -552,7 +708,7 @@ export class ConfigurationOperations implements ConfigurationPort {
     try {
       this.assertRecord(record);
       await stage("verify-context", undefined, () => this.context.verify());
-      this.records.delete(record);
+      await this.verifyValues(record);
       const restored = new Set<string>();
       // A fresh modal may display a generated output name different from its saved preference.
       if (restoreSavedOutputName) restored.add("outputName");
@@ -583,13 +739,6 @@ export class ConfigurationOperations implements ConfigurationPort {
         }
       }
       if (record.mutated && record.restore.has("engineModulesConfigKey")) {
-        const presetFields = [
-          "engineModulesConfigKey",
-          "overwriteProjectSettings.includeModules.physics",
-          "overwriteProjectSettings.includeModules.physics-2d",
-          "overwriteProjectSettings.includeModules.gfx-webgl2",
-          "overwriteProjectSettings.macroConfig.cleanupImageCache",
-        ];
         for (const key of presetFields.slice(1))
           if (record.initial.get(key) === null && record.restore.has(key)) {
             await restoreField(key);
@@ -691,6 +840,7 @@ export class ConfigurationOperations implements ConfigurationPort {
         );
       if (restoreSavedOutputName)
         await stage("restore-saved-output-name", "outputName", restoreSavedOutputName);
+      this.records.delete(record);
     } catch (error) {
       if (error instanceof ConfigurationOperationError && error.disposition === "stop") {
         error.recovery = { phase, field };

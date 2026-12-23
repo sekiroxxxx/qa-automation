@@ -1,4 +1,5 @@
 import type { Page } from "playwright-core";
+import { verifyPageUse } from "../connectors/session.js";
 import { ConfigurationOperationError } from "./configuration-context.js";
 import { waitFor } from "./common.js";
 
@@ -67,7 +68,10 @@ export async function activateBuilderEntry(page: Page, entry: BuilderEntry, sign
     throw new ConfigurationOperationError("context", "已发现的构建入口失效或不唯一", "stop", {
       diagnostic: { phase: "entry-discovery", observations: { entry } },
     });
-  if ((await tab.getAttribute("aria-expanded")) !== "true") await tab.click({ timeout: 15_000 });
+  if ((await tab.getAttribute("aria-expanded")) !== "true") {
+    await verifyPageUse(page);
+    await tab.click({ timeout: 15_000 });
+  }
   await waitFor(
     "已识别的构建入口激活",
     async () => ((await tab.getAttribute("aria-expanded")) === "true" ? true : undefined),

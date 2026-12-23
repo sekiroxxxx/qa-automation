@@ -20,7 +20,7 @@ import type { StageView } from "./configuration-stages.js";
 import { builderUiLabels } from "./builder-ui-labels.js";
 import { platformCardNames, platformConfigurationTitles } from "./platform-ui-names.js";
 import { StandardFields, type CandidateMatch } from "./standard-fields.js";
-import { configurationFamilies } from "./configuration-operations.js";
+import { configurationFamilies, matchesConfigurationInput } from "./configuration-operations.js";
 import { supportedFieldTypes } from "./supported-field-types.js";
 import type { StandardFieldTarget } from "./configuration-targets.js";
 import type { BuildStep } from "./build-steps-contract.js";
@@ -894,29 +894,7 @@ export class CaseForm {
       await this.pathProtocol(target.startsWith("project://") ? "project" : "file");
       current = await this.read(key);
     }
-    const matches = (actual: CaseValue) => {
-      if (typeof target === "number" && typeof actual === "string")
-        return Number(actual) === target;
-      if (key === "sourceMaps") return actual === target || actual === String(target);
-      if (
-        key.endsWith(".targetLanguageMap") &&
-        actual &&
-        typeof actual === "object" &&
-        !Array.isArray(actual) &&
-        target &&
-        typeof target === "object" &&
-        !Array.isArray(target)
-      ) {
-        return (
-          Object.entries(actual).every(([locale, item]) =>
-            isDeepStrictEqual(item, target[locale] ?? { locale, value: false }),
-          ) && Object.keys(target).every((locale) => locale in actual)
-        );
-      }
-      if (Array.isArray(actual) && Array.isArray(target))
-        return isDeepStrictEqual([...actual].sort(), [...target].sort());
-      return isDeepStrictEqual(actual, target);
-    };
+    const matches = (actual: CaseValue) => matchesConfigurationInput(key, actual, target);
     const initiallyMatched = matches(current.value);
     if (
       key.endsWith(".apiLevel") &&

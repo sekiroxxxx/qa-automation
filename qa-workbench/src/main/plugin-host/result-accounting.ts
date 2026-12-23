@@ -6,6 +6,7 @@ import {
   collectionMembers,
   caseTargetIds,
   queueDescriptorSchema,
+  executionVerificationSchema,
   verificationSchema,
   type CaseTargets,
   type AutomationTask,
@@ -28,8 +29,12 @@ const expectationSchema = z.object({
   groupId: z.string().optional(),
   instanceId: z.string().optional(),
   caseId: z.string().optional(),
-  verification: verificationSchema.optional(),
-});
+  verification: executionVerificationSchema.optional(),
+  disposition: z.enum(["blocked", "not-applicable"]).optional(),
+}).refine(
+  (item) => item.platformId || !item.verification || verificationSchema.safeParse(item.verification).success,
+  "单目标验证缺少原生构建检查",
+);
 const scopeSchema = z.object({
   legacy: z.boolean(),
   caseTargets: queueDescriptorSchema.optional(),
@@ -93,12 +98,55 @@ function groupsInPlanOrder(request: TaskRequest, descriptor?: CaseTargets) {
   return ids.flatMap((id) => groups.filter((g) => g.targetItemId === id));
 }
 
+// A platform plan expands each selected instance once per platform. The
+// execution id is opaque and must never be split to recover its owner.
+function validatePlatformPlan(request: TaskRequest, preview: TaskPreview) {
+  const { mode, platforms } = request.target;
+  if ((mode !== "configuration" && mode !== "build") ||
+      !Array.isArray(platforms) || !platforms.length ||
+      platforms.some((id) => typeof id !== "string" || !id) ||
+      new Set(platforms).size !== platforms.length)
+    throw new Error("按平台验证需要明确的执行模式和唯一的平台清单");
+  const members = collectionMembers(request.collection);
+  const groups = request.collection.groups;
+  const owners = new Map(groups?.flatMap((g) =>
+    g.members.map((m) => [m.instanceId, g.groupId] as const)));
+  const count = members.length * platforms.length;
+  const items = new Map(preview.items.map((row) => [row.id, row]));
+  const expected = preview.expectedItems;
+  if (!count || preview.selectedCount !== members.length || preview.resolvedCount !== count ||
+      expected?.length !== count || preview.items.length !== count || items.size !== count ||
+      (!groups && preview.groups?.length) || preview.groups?.some((g) => g.verification))
+    throw new Error("按平台展开的执行清单数量或分组不一致");
+  const remaining = new Map(members.map((m) => [m.instanceId, new Set(platforms)]));
+  const submissions = new Set<string>();
+  for (const item of expected) {
+    const { instanceId, groupId, platformId, verification } = item;
+    const row = items.get(item.id);
+    if (!instanceId || !platformId || !remaining.get(instanceId)?.delete(platformId) ||
+        groupId !== owners.get(instanceId) || item.targetItemId !== undefined ||
+        !row || row.instanceId !== instanceId || row.groupId !== groupId ||
+        row.platformId !== platformId || row.targetItemId !== undefined || row.verification ||
+        row.status === "pending" || (groups && row.status !== "ready"))
+      throw new Error("执行项重复或与成员、组合、平台的归属不一致：" + item.id);
+    const native = verification?.checks.find((check) => check.id === "native-build");
+    if (!verification || (mode === "build" ? !native?.required : !!native))
+      throw new Error("执行项缺少与执行模式一致的验证清单：" + item.id);
+    if (mode === "build" && row.status === "ready")
+      submissions.add(JSON.stringify([groupId, platformId]));
+  }
+  if (preview.plannedSubmissions !== submissions.size ||
+      preview.groups?.some((g) => g.plannedSubmissions !== (mode === "build" ? platforms.length : 0)))
+    throw new Error("预计提交次数与平台及执行模式不一致");
+}
+
 /** A startable grouped preview must account for every selected group and member. */
 export function validateGroupPlan(
   request: TaskRequest,
   preview: TaskPreview,
   descriptor?: CaseTargets,
   supportsGroupVerification = false,
+  supportsPlatformVerification?: boolean,
 ) {
   if (request.target.buildMode === "automatic") {
     if (preview.canStart && supportsGroupVerification && !preview.automaticPlan?.requiresGroupVerification)
@@ -111,6 +159,14 @@ export function validateGroupPlan(
   const expected = preview.expectedItems;
   if (expected && new Set(expected.map((i) => i.id)).size !== expected.length)
     throw new Error("预期执行项清单编号重复");
+  // An offline archive uses the frozen expansion. A live chain must opt in.
+  if (supportsPlatformVerification || preview.items.some((item) => item.platformId) ||
+      expected?.some((item) => item.platformId || item.verification)) {
+    if (supportsPlatformVerification === false || supportsGroupVerification || descriptor || request.targetDefinitions)
+      throw new Error("链路未声明独立的按平台验证能力");
+    validatePlatformPlan(request, preview);
+    if (!groups) return;
+  }
   if (!groups) {
     if (preview.groups?.some((group) => group.verification))
       throw new Error("验证清单缺少对应的执行组合");
@@ -213,7 +269,7 @@ export function validateGroupPlan(
 // legacy previews, its item identities are binding even without expectedItems.
 export function expectedExecutions(
   preview: TaskPreview,
-): (ExpectedItem & { verification?: Verification })[] | undefined {
+): ExpectedItem[] | undefined {
   if (preview.groups?.length || !preview.items.some((item) => item.verification))
     return preview.expectedItems;
   return preview.items.map(({ id, title, verification }) => ({
@@ -254,9 +310,12 @@ export function confirmedScope(
   }));
   const executions = expectedExecutions(preview);
   if (executions !== undefined) {
+    const expanded = executions.some((item) => item.platformId);
+    const dispositions = new Map(preview.items.flatMap(({ platformId, id, status }) =>
+      platformId && (status === "blocked" || status === "not-applicable") ? [[id, status] as const] : []));
     return {
       legacy: false,
-      ...(request.targetDefinitions && {
+      ...((request.targetDefinitions || expanded) && {
         caseTargets: descriptor,
         requestDigest: requestDigest(request),
         target: structuredClone(request.target),
@@ -266,6 +325,8 @@ export function confirmedScope(
         id: item.id,
         title: item.title ?? item.id,
         targetItemId: item.targetItemId,
+        platformId: item.platformId,
+        disposition: dispositions.get(item.id),
         groupId: item.groupId,
         instanceId: item.instanceId,
         caseId: item.instanceId ? byId.get(item.instanceId)?.caseId : undefined,
@@ -334,6 +395,8 @@ export function sameConfirmedScope(
         other &&
         i.groupId === other.groupId &&
         i.targetItemId === other.targetItemId &&
+        i.platformId === other.platformId &&
+        i.disposition === other.disposition &&
         i.instanceId === other.instanceId &&
         isDeepStrictEqual(i.verification, other.verification) &&
         i.caseId === other.caseId
@@ -351,7 +414,7 @@ function accountLiveOwnership(
   task: AutomationTask,
   scope?: ConfirmedScope,
 ): AutomationTask {
-  if (!scope?.caseTargets) return task;
+  if (!scope?.target) return task;
   const expected = new Map(scope.items.map((i) => [i.id, i]));
   const groups = new Map(scope.groups.map((g) => [g.id, g]));
   const errors: string[] = [];
@@ -359,7 +422,7 @@ function accountLiveOwnership(
     seenGroups = new Set<string>();
   for (const group of task.groups ?? []) {
     if (
-      !group.targetItemId ||
+      !groups.has(group.groupId) ||
       groups.get(group.groupId)?.targetItemId !== group.targetItemId ||
       (scope.automaticPlan &&
         groups.get(group.groupId)?.platformId !== group.platformId) ||
@@ -373,7 +436,7 @@ function accountLiveOwnership(
     if (
       !ref ||
       ref.groupId !== item.groupId ||
-      (scope.automaticPlan && ref.platformId !== item.platformId) ||
+      (ref.platformId !== undefined && ref.platformId !== item.platformId) ||
       ref.targetItemId !== item.targetItemId ||
       ref.instanceId !== item.instanceId ||
       ref.caseId !== item.caseId ||
@@ -387,13 +450,14 @@ function accountLiveOwnership(
     : task;
 }
 
-// The executor judges business values. The host requires one passing result
-// at this scope and checks that native-build agrees with its task records.
+// Platform executions freeze comparison verdicts. Other manifests may describe
+// an expectation in words, so their business values stay executor-owned.
 function verificationIssues(
   label: string,
   verification: Verification,
   results: AutomationTask["items"][number]["checks"] = [],
   nativeTasks: AutomationTask["items"][number]["nativeTasks"] = [],
+  compareVerdicts = false,
 ) {
   const issues: string[] = [];
   for (const check of verification.checks) {
@@ -424,7 +488,10 @@ function verificationIssues(
       )
         reason = "原生任务状态与通过结论不一致";
       else continue;
-    } else continue;
+    } else if (compareVerdicts && check.expected !== undefined &&
+               !isDeepStrictEqual(matches[0].actual, check.expected))
+      reason = "实测结论与确认的预期不一致";
+    else continue;
     issues.push(`${label}必需检查「${check.title}」${reason}（${check.id}）`);
   }
   return issues;
@@ -457,6 +524,24 @@ export function accountResults(
       : live;
   }
   if (scope) {
+    const expanded = !scope.automaticPlan && scope.items.some((item) => item.platformId);
+    const groupResults = new Map(task.groups?.map((row) => [row.groupId, row]));
+    const nativeOwners = new Map<string, string>();
+    const submissions = new Map<string, string>();
+    if (expanded) {
+      if (task.caseTargets || task.targetQueue || !isDeepStrictEqual(task.requestedTarget, scope.target))
+        problems.push("执行模式或平台与确认计划不一致");
+      if (task.outcome === "passed" && !scope.items.some((item) => !item.disposition))
+        problems.push("没有可执行的平台项却报告整轮通过");
+      for (const group of task.groups ?? []) {
+        if (group.platformId !== undefined ||
+            group.nativeTasks?.some((native) => scope.target?.mode !== "build" ||
+              !scope.items.some((item) => item.groupId === group.groupId && item.platformId === native.platformId))) {
+          affected.add(group.groupId);
+          problems.push("组合回报了未确认的平台或原生任务：" + group.groupId);
+        }
+      }
+    }
     if (scope.caseTargets && scope.target) {
       if (
         !isDeepStrictEqual(task.caseTargets, scope.caseTargets) ||
@@ -477,7 +562,6 @@ export function accountResults(
       } catch {
         problems.push("缺少唯一的目标项回报");
       }
-      const nativeOwners = new Map<string, string>();
       for (const row of [...(task.groups ?? []), ...task.items]) {
         if (!row.targetItemId || !row.groupId) continue;
         for (const native of row.nativeTasks ?? []) {
@@ -515,7 +599,7 @@ export function accountResults(
             "）",
         );
       } else if (
-        group.verification &&
+        (group.verification || expanded) &&
         (rows[0].status === "passed" || task.outcome === "passed")
       ) {
         const row = rows[0];
@@ -528,6 +612,7 @@ export function accountResults(
           affected.add(group.id);
           problems.push("组合「" + group.title + "」与成员或整轮的通过结论不一致");
         }
+        if (!group.verification) continue;
         const issues = verificationIssues(
           `组合「${group.title}」（${group.id}）`,
           group.verification,
@@ -589,7 +674,8 @@ export function accountResults(
           rows.length === 1 &&
           terminal(row.status) &&
           row.targetItemId === item.targetItemId &&
-          (!scope.automaticPlan || row.platformId === item.platformId) &&
+          (item.platformId === undefined || row.platformId === item.platformId) &&
+          (!expanded || (row.target === item.platformId && !row.targetItemId)) &&
           ((item.groupId === undefined && !item.verification) || row.groupId === item.groupId) &&
           (item.instanceId === undefined ||
             row.instanceId === item.instanceId ||
@@ -598,17 +684,48 @@ export function accountResults(
               row.id === item.id)) &&
           (item.caseId === undefined || row.caseId === item.caseId)
         ) {
+          if (expanded && item.disposition) {
+            if (row.status !== item.disposition || row.nativeTasks.length ||
+                (item.disposition === "blocked" && task.outcome === "passed")) {
+              affectedItems.add(item.id);
+              problems.push("执行项与预检结论不一致：" + item.id);
+            }
+            continue;
+          }
           if (item.verification && (row.status === "passed" || task.outcome === "passed")) {
             const label = `执行项「${item.title}」（${item.id}）`;
+            // A group owns one native submission per platform. Flat fields
+            // share the same platform task and must report the same identity.
+            const native = expanded && item.groupId
+              ? groupResults.get(item.groupId)?.nativeTasks?.filter((t) => t.platformId === item.platformId) ?? []
+              : row.nativeTasks;
             const issues = verificationIssues(
               label,
               item.verification,
               row.checks,
-              row.nativeTasks,
+              native,
+              expanded,
             );
+            if (expanded) {
+              const building = scope.target?.mode === "build";
+              if ((!building && row.checks.some((check) => check.id === "native-build")) ||
+                  (item.groupId && row.nativeTasks.length) || native.length !== (building ? 1 : 0) ||
+                  native.some((t) => t.platformId !== item.platformId)) {
+                issues.push(label + "原生任务数量或平台归属不一致");
+              } else if (building) {
+                const key = JSON.stringify([item.groupId, item.platformId]);
+                const id = native[0].id;
+                if ((nativeOwners.has(id) && nativeOwners.get(id) !== key) ||
+                    (submissions.has(key) && submissions.get(key) !== id))
+                  issues.push(label + "同一平台执行单元与原生任务未一一对应");
+                nativeOwners.set(id, key);
+                submissions.set(key, id);
+              }
+            }
             if (row.status !== "passed") issues.push(label + "未通过却报告整轮通过");
             if (issues.length) {
               affectedItems.add(item.id);
+              if (item.groupId) affected.add(item.groupId);
               problems.push(...issues);
             }
           }

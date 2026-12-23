@@ -337,7 +337,7 @@ async function observe(
   };
 }
 
-test("retained observations feed UI, queued and terminal checks; missing controls remain unobserved and failures recover", async () => {
+test("retained observations protect external UI edits and allow recovery after task mismatches", async () => {
   const w = await workspace();
   try {
     const doc = document(
@@ -372,10 +372,17 @@ test("retained observations feed UI, queued and terminal checks; missing control
       );
       try {
         const result = await runConfigurationSteps(loaded, f.env);
+        if (mismatch === "ui") {
+          assert.equal(result.cases[0].outcome, "stopped");
+          assert.equal(result.cases[0].restoration, "unsafe");
+          assert.equal(f.values.server, "unexpected");
+          assert.equal(f.tasks.length, 0);
+          continue;
+        }
         assert.equal(result.cases[0].outcome, mismatch ? "failed" : "passed");
         assert.equal(result.cases[0].restoration, "passed");
         assert.deepEqual(f.values, f.original);
-        assert.equal(f.tasks.length, mismatch === "ui" ? 0 : 1);
+        assert.equal(f.tasks.length, 1);
         if (!mismatch) {
           const proof = result.cases[0].steps.find((s) => s.stepId === "unchanged")!.output;
           assert.deepEqual(proof, [

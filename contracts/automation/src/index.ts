@@ -258,6 +258,8 @@ export const pluginSchema = z.object({
         supportsPrepareCases: z.boolean().optional(),
         supportsExecutionGroups: z.boolean().optional(),
         supportsGroupVerification: z.boolean().optional(),
+        // Each selected instance expands once per target.platforms entry.
+        supportsPlatformVerification: z.boolean().optional(),
         supportsAutomaticBuild: z.boolean().optional(),
         supportsDiagnostics: z.boolean().optional(),
         supportsDraftScope: z.boolean().optional(),
@@ -281,6 +283,12 @@ export const pluginSchema = z.object({
           !chain.caseTargets ||
           (chain.selectionMode === "cases" && !chain.targetQueue),
         "按项用例与仅接入队列须分别声明",
+      )
+      .refine(
+        (chain) => !chain.supportsPlatformVerification ||
+          (chain.selectionMode === "cases" && !chain.supportsGroupVerification &&
+            !chain.caseTargets && !chain.targetQueue && !chain.supportsAutomaticBuild),
+        "按平台展开的验证链路不能混用目标队列或组级验证",
       ),
   ),
 });
@@ -364,8 +372,25 @@ export const requestSchema = z
 export type TaskRequest = z.infer<typeof requestSchema>;
 const previewStatus = z.enum(["ready", "blocked", "not-applicable", "pending"]);
 const submissionCount = z.number().int().nonnegative().nullable();
+// The platform plan validates build vs configuration against the requested
+// mode. Creator's group and single-item manifests always require native proof.
+export const executionVerificationSchema = z.object({
+  checks: z.array(z.object({
+    id: text.regex(/\S/),
+    title: text.regex(/\S/),
+    required: z.boolean(),
+    expected: z.unknown().optional(),
+  })).refine(
+    (rows) => new Set(rows.map((row) => row.id)).size === rows.length &&
+      rows.some((row) => row.required),
+    "验证清单须包含必需检查，且检查编号不能重复",
+  ),
+  uncovered: z.array(text.min(1)).optional(),
+});
 const expectedItemSchema = z.object({
   id,
+  platformId: id.optional(),
+  verification: executionVerificationSchema.optional(),
   targetItemId: id.optional(),
   groupId: id.optional(),
   instanceId: id.optional(),
@@ -404,19 +429,10 @@ export const discoveryReuseSchema = z.strictObject({
 });
 export type DiscoveryReuse = z.infer<typeof discoveryReuseSchema>;
 // Frozen before dispatch, either in the confirmed preview or at platform discovery.
-export const verificationSchema = z.object({
-  checks: z.array(z.object({
-    id: text.regex(/\S/),
-    title: text.regex(/\S/),
-    required: z.boolean(),
-    expected: z.unknown().optional(),
-  })).refine(
-    (rows) => new Set(rows.map((row) => row.id)).size === rows.length &&
-      rows.some((row) => row.id === "native-build" && row.required),
-    "验证清单须包含必需的原生构建检查，且检查编号不能重复",
-  ),
-  uncovered: z.array(text.min(1)).optional(),
-});
+export const verificationSchema = executionVerificationSchema.refine(
+  ({ checks }) => checks.some((row) => row.id === "native-build" && row.required),
+  "验证清单须包含必需的原生构建检查",
+);
 export type Verification = z.infer<typeof verificationSchema>;
 export const discoverySchema = z.object({
   targetItemId: id,
@@ -529,6 +545,7 @@ export const previewSchema = z.object({
       id,
       title: text,
       targetItemId: id.optional(),
+      platformId: id.optional(),
       groupId: id.optional(),
       instanceId: id.optional(),
       verification: verificationSchema.optional(),
@@ -564,6 +581,7 @@ const checks = z.array(
 const nativeTasks = z.array(
   z.object({
     id: text,
+    platformId: id.optional(),
     state: text,
     progress: z.number().min(0).max(1).optional(),
   }),

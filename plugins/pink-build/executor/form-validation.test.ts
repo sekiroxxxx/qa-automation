@@ -248,7 +248,7 @@ test("an input operation that mutates and then throws still triggers restoration
   assert.equal(fixture.value(), "Original QA name");
 });
 
-test("AGC cancellation detects an unintended package-name change and restores both fields", async () => {
+test("AGC cancellation cannot claim or overwrite an unexpected package-name change", async () => {
   const execution = structuredClone(
     forms.cases.find((c) => c.id === "FORM-A01")!.samples[0].execution!,
   );
@@ -275,14 +275,11 @@ test("AGC cancellation detects an unintended package-name change and restores bo
     },
     reopen: async () => assert.fail("not required"),
   };
-  await assert.rejects(
-    runFormSample(port, { ...sample, execution }),
-    (error: unknown) =>
-      error instanceof FormSampleError &&
-      error.evidence.restoration === "passed" &&
-      error.evidence.assertions.some((a) => a.phase === "preserves-linked-field" && !a.passed),
-  );
-  assert.deepEqual(values, initial);
+  await assert.rejects(runFormSample(port, { ...sample, execution }), {
+    code: "context",
+    disposition: "stop",
+  });
+  assert.deepEqual(values, { ...initial, [packageField]: "unexpected-package-change" });
 });
 
 test("returning to debug signing checks cleared children and disabled state separately", async () => {

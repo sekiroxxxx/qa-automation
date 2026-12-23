@@ -107,6 +107,30 @@ test("stable revisions and family removal are scoped to Creator build, including
   assert.deepEqual(library, [...foreign, first, other, latest]);
 });
 
+test("a matching family ID cannot join revisions across plugins or chains", () => {
+  const first = saved();
+  const pink = {
+    ...first,
+    collection: { ...first.collection, pluginId: "pink-build" },
+    stable: { ...first.stable, revision: 9 },
+  };
+  const connect = {
+    ...pink,
+    collection: { ...first.collection, chainId: "connect" },
+  };
+  assert.deepEqual(latestStableCases([pink, first, connect]), [
+    pink,
+    first,
+    connect,
+  ]);
+  for (const foreign of [pink, connect]) {
+    const ids = new Set(["g0"]);
+    assert.throws(() => saveStableCase(input, ids, "回归", "Creator", foreign));
+    const source = { ...input, base: foreign };
+    assert.throws(() => saveStableCase(source, ids, "回归", "Creator", first));
+  }
+});
+
 test("portable snapshots retain order, explicit false and source without project, grants or installations", () => {
   const snapshot = savedCollectionSchema.parse(
     JSON.parse(JSON.stringify(saved())),

@@ -129,7 +129,10 @@ export function PersonalBuildStudio(props: StudioProps & PersonalProps) {
               <StudioPreview {...parts.studioPreview} />
             ) : (
               <>
-                <CatalogStatus {...parts.catalogStatus} />{" "}
+                {!creatorBuild &&
+                  parts.catalogStatus.prep?.result.status !== "failed" &&
+                  parts.catalogStatus.fetchButton}
+                <CatalogStatus {...parts.catalogStatus} />
                 <LegacyFields {...parts.legacyFields} />
               </>
             )}{" "}
@@ -193,7 +196,7 @@ export function PersonalBuildStudio(props: StudioProps & PersonalProps) {
       )}
       <GroupDialogs {...parts.groupDialogs} />
       <EnvironmentDialogs {...parts.environmentDialogs} />
-      <CollectionDialogs {...parts.collectionDialogs} />{" "}
+      <CollectionDialogs {...parts.collectionDialogs} creator={creatorBuild} />
       <PersonalDialogs parts={parts} />
     </section>
   );

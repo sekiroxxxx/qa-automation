@@ -5,8 +5,9 @@ import {
   type SavedCollection,
 } from "../../../domain/automation/collections";
 import {
-  isStableCase,
+  copyStableCase,
   latestStableCases,
+  selectStableCase,
   stableRevisions,
   withoutStableFamily,
   sourceRows,
@@ -110,9 +111,9 @@ export function SaveStableDialog({
   editing?: boolean;
   failuresOnly?: boolean;
 }) {
-  const rows = sourceRows(source),
+  const rows = sourceRows(source, pluginName),
     base = source.base,
-    all = stableRevisions(saved),
+    all = stableRevisions(saved, undefined, source.collection),
     latest = all.find((s) => s.stable.familyId === base?.stable?.familyId);
   const [rev, setRev] = useState(!!latest && editing),
     [title, setTitle] = useState(
@@ -328,7 +329,7 @@ export function StableLibrary({
   const [remove, setRemove] = useState<StableCase>();
   const [name, setName] = useState(""),
     [catalog, setCatalog] = useState(0);
-  const all = stableRevisions(saved),
+  const all = stableRevisions(saved, undefined, collection),
     newestEntries = latestStableCases(all);
   const options = [
     ...catalogs,
@@ -368,34 +369,29 @@ export function StableLibrary({
   async function copyOrImport(item?: StableCase) {
     setError("");
     try {
-      let value = item;
+      let value: SavedCollection | undefined = item;
       if (!value) {
         const file = await chooseFile();
         if (!file) return;
-        const parsed = savedCollectionSchema.parse(
-          JSON.parse(await file.text()),
-        );
-        if (
-          !isStableCase(parsed) ||
-          parsed.collection.revision !== collection.revision
-        )
-          throw new Error("请选择同一链路修订导出的 Creator 稳定用例。");
-        value = parsed;
+        value = savedCollectionSchema.parse(JSON.parse(await file.text()));
       }
-      const source = {
-        collection: value.collection,
-        target: {},
-        definitions: value.definitions,
-        source: item ? "复制 · " + value.collection.title : "文件导入",
-      };
-      const ids = new Set(value.collection.groups?.map((g) => g.groupId));
-      let title = value.collection.title,
-        n = 1;
-      while (all.some((x) => x.collection.title === title))
-        title = value.collection.title + " · 副本 " + n++;
-      const entry = saveStableCase(source, ids, title, pluginName);
+      const entry = copyStableCase(
+        value,
+        collection,
+        saved,
+        pluginName,
+        item ? "复制" : "文件导入",
+      );
       if (!(await save([...saved, entry]))) throw new Error("保存失败");
       setFilter("");
+    } catch (e) {
+      setError(message(e));
+    }
+  }
+  function applyRevision(item: StableCase) {
+    setError("");
+    try {
+      apply(selectStableCase(item, collection));
     } catch (e) {
       setError(message(e));
     }
@@ -516,7 +512,9 @@ export function StableLibrary({
                   </td>
                   <td>
                     <div className="toolbar">
-                      <button onClick={() => apply(item)}>用于当前版本</button>
+                      <button onClick={() => applyRevision(item)}>
+                        用于当前版本
+                      </button>
                       <button onClick={() => open(c.id)}>编辑</button>
                       <details className="more-menu">
                         <summary aria-label={"管理 " + c.title}>•••</summary>

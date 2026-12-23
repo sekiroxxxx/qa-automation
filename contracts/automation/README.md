@@ -103,11 +103,19 @@ npm run build
 
 ## 验证范围与兼容
 
-链路通过 `supportsGroupVerification` 声明对验证清单的支持。旧链路与旧归档可以没有该字段。新增平台缺少专项判据时，应如实列出未覆盖项，仍可执行可靠的通用检查。
+按执行组或单例核验的链路通过 `supportsGroupVerification` 声明对验证清单的支持。旧链路与旧归档可以没有该字段。新增平台缺少专项判据时，应如实列出未覆盖项，仍可执行可靠的通用检查。
 
 - 对可启动的显式组合，清单在 `preview.groups[].verification`。无编组单目标在 `preview.items[].verification`，用例实例与预览项逐一对应。
 - 自动构建在 `automaticPlan` 中冻结 `requiresGroupVerification`。实际平台发现后，每组的 `verification` 随发现检查点写入，先于原生提交。宿主按检查点核对，离线回看继续使用当轮清单。
 - 清单内 `checks` 的编号在同一范围内唯一。每项声明标题、是否必需及适用的独立预期。当前构建链路必须包含 `native-build`。可用 `uncovered` 说明尚未覆盖的内容。
 - 执行器负责业务比较，回报 `checks` 和相应的 `evidence`。宿主核对所属目标、组合或实例、清单、预期和必要项的实测值，保留有效的 `false` 和 `0`。必要结果缺失、重复、错配或未通过时不能全通过。原归档保留，不能据历史数据取得现场控制权。
+
+### 按平台展开
+
+`supportsPlatformVerification` 适用于按所选平台展开的静态用例，与组级验证能力、自动发现和目标队列分开声明。显式组合和未分组都使用 `preview.expectedItems` 保存每个成员在每个平台上的执行项 ID、成员 ID、平台、可选组及验证清单。宿主按冻结的归属核对，不拆解执行项 ID 推断身份。两个字段和两个适用平台展开为四项，每增加一个相同结构的组合再增加四项。
+
+- 配置模式必须使用 `configuration`，回读并核对恢复结果，不能产生提交或伪造原生证据。受阻报告和无适用项不等于配置验证通过。
+- 构建模式使用 `build`，同组同平台共享一次原生任务。检查保留原生状态、参数入队和终态证据，不能跨组或跨平台借用。配置比较可用布尔结论避免复制敏感材料。
+- 新宿主对 Creator 构建要求验证清单，保留旧记录读取。跨版本交付先验证实际宿主、执行器及其声明的能力，不能仅靠协议主版本号判断。
 
 修改时同步验证 [契约样例](tests/automatic-build.test.mjs)、[宿主结果对账](../../qa-workbench/src/main/plugin-host/result-accounting.test.ts)、[自动发现](../../qa-workbench/src/main/plugin-host/automatic-accounting.test.ts) 和 [Creator 判据](../../plugins/creator-build/tests/artifact-verification.test.cjs)。

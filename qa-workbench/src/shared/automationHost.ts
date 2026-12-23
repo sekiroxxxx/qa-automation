@@ -70,11 +70,19 @@ export const controlContextSchema = z.strictObject({
   hostId: id,
   requestId: id,
 });
+export const pluginSourceSchema = z.object({
+  entry: z.string(),
+  codeDigest: z.string(),
+  workbenchBuild: z.string().optional(),
+  bundled: z.boolean(),
+});
+export type PluginSource = z.infer<typeof pluginSourceSchema>;
 export const taskOriginSchema = startRefSchema.extend({
   taskId: id,
   requestDigest: key,
   previewDigest: key,
   pluginVersion: z.string(),
+  pluginSource: pluginSourceSchema.optional(),
   explicitReport: z.boolean().optional(),
   draftId: key.optional(),
   inputRev: revision.optional(),
@@ -82,6 +90,7 @@ export const taskOriginSchema = startRefSchema.extend({
   executions: z.array(
     z.object({
       executionItemId: id,
+      platformId: id.optional(),
       targetItemId: id.optional(),
       groupId: id.optional(),
       instanceId: id.optional(),

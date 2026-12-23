@@ -1,4 +1,5 @@
 import { useState } from "react";
+import type { PluginSource } from "../../../shared/automationHost";
 import { hasHostAccess } from "../../browserBridge";
 import type { SavedCollection } from "../../../domain/automation/collections";
 import type {
@@ -69,6 +70,7 @@ export function ExecutorRecovery({
           ? "补齐插件文件后，重新加载当前目录。若插件已移动，请选择新的执行器目录。"
           : "请使用桌面版或连接本机服务。"}
       </p>
+      {errors.length > 0 && <p role="alert">{errors[0]}</p>}
       <div className="toolbar">
         {hasHostAccess ? (
           <>
@@ -101,7 +103,7 @@ export function ExecutorRecovery({
       >
         <summary>技术详情</summary>
         {path && <p>{path}</p>}
-        {errors.map((e) => (
+        {errors.slice(1).map((e) => (
           <p key={e}>{e}</p>
         ))}
       </details>
@@ -134,15 +136,16 @@ export function ExecutorRecovery({
 }
 
 export function ExecutorInfo({ plugin }: { plugin: PluginDescriptor }) {
-  const [directory, setDirectory] = useState("");
+  const [source, setSource] = useState<PluginSource>();
+  const [error, setError] = useState("");
   return (
     <details
       className="executor-info"
       onToggle={(e) => {
         if (e.currentTarget.open && hasHostAccess)
-          void window.qa.getSettings().then(
-            (settings) => setDirectory(settings.pluginsDirectory),
-            (e) => setDirectory(message(e)),
+          void window.qa.plugins().then(
+            (catalog) => setSource(catalog.sources?.[plugin.id]),
+            (e) => setError(message(e)),
           );
       }}
     >
@@ -150,7 +153,18 @@ export function ExecutorInfo({ plugin }: { plugin: PluginDescriptor }) {
       <p>
         {plugin.name} · {plugin.version}
       </p>
-      {directory && <code>{directory}</code>}
+      {source && (
+        <>
+          <p>
+            {source.bundled ? "随包加载" : "外置目录"} · 协议{" "}
+            {plugin.protocolVersion} · 代码摘要 {source.codeDigest.slice(0, 12)}
+          </p>
+          {source.workbenchBuild && <p>工作台构建 {source.workbenchBuild}</p>}
+          <code>{source.entry}</code>
+          <p>原目录更新后请重启工作台。</p>
+        </>
+      )}
+      {error && <p role="alert">{error}</p>}
     </details>
   );
 }

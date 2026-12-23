@@ -253,3 +253,39 @@ test("a version-2 round trip must retain stable provenance as well as explicit f
     [entry],
   );
 });
+
+test("source evidence is tied to the loaded code, not a directory label or semver", async (t) => {
+  const options = await isolated(t);
+  const dir = join(options.pluginsDirectory, "sample");
+  await mkdir(dir, { recursive: true });
+  await writeFile(
+    join(dir, "qa-plugin.json"),
+    JSON.stringify({ id: "sample", entry: "index.mjs" }),
+  );
+  const code = `export function createPlugin() {
+    return { describe:()=>({kind:"qa-automation-plugin",protocolVersion:1,id:"sample",name:"Sample",version:"1",chains:[{id:"build",title:"Build",description:"",revision:"1",selectionMode:"cases",targetSchema:{type:"object"},targetDefaults:{},cases:[],presets:[]}]}),
+    preview(){},start(){},list(){return []},detail(){},stop(){},shutdown(){}};
+  }`;
+  await writeFile(join(dir, "index.mjs"), code);
+  const external = new PluginHost(options);
+  const catalog = await external.load();
+  assert.deepEqual(catalog.errors, []);
+  assert.equal(catalog.sources.sample.bundled, false);
+  assert.match(catalog.sources.sample.codeDigest, /^[a-f0-9]{64}$/);
+  await external.shutdown();
+  const bundled = new PluginHost({
+    ...options,
+    bundledDirectory: options.pluginsDirectory,
+  });
+  assert.deepEqual((await bundled.load()).sources.sample, {
+    ...catalog.sources.sample,
+    bundled: true,
+  });
+  await bundled.shutdown();
+  await writeFile(join(dir, "index.mjs"), code + "\n// replaced");
+  const changed = new PluginHost(options);
+  const blocked = await changed.load();
+  assert.equal(blocked.plugins.length, 0);
+  assert.match(blocked.errors.join(" "), /重启工作台/);
+  await changed.shutdown();
+});

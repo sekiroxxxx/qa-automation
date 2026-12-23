@@ -44,7 +44,7 @@ import {
   replayRound,
 } from "../../../domain/automation/buildReplay";
 import { collectionDraftKey } from "./collectionDrafts";
-import { useTasks } from "./useTasks";
+import { useTaskWorkspace } from "./useTaskWorkspace";
 
 export type WorkspaceProps = {
   back: () => void;
@@ -77,7 +77,7 @@ export function creatorBuildChain(plugins: PluginDescriptor[]) {
     : undefined;
 }
 
-export function useWorkspace(
+export function useBuildWorkspace(
   {
     back,
     backLabel,
@@ -95,41 +95,17 @@ export function useWorkspace(
   }: WorkspaceProps,
   creatorOnly: boolean,
 ) {
-  const [hostId, setHostId] = useState<string>();
-  const [plugins, setPlugins] = useState<PluginDescriptor[]>([]);
-  const [catalogErrors, setCatalogErrors] = useState<string[]>([]);
-  const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState("");
-
-  const { tasks, errors, loading: tasksLoading } = useTasks(visible);
+  const {
+    hostId,
+    plugins,
+    loaded,
+    catalogErrors,
+    tasks,
+    errors,
+    tasksLoading,
+  } = useTaskWorkspace(visible, creatorOnly ? "creator-build" : undefined);
   useDraftRevision();
-  useEffect(() => {
-    let live = true;
-    void window.qa
-      .plugins()
-      .then(
-        (c) => {
-          if (live) {
-            setPlugins(
-              creatorOnly
-                ? c.plugins.filter((p) => p.id === "creator-build")
-                : c.plugins,
-            );
-            setHostId(c.hostId);
-            setCatalogErrors(c.errors);
-          }
-        },
-        (e) => {
-          if (live) setError(message(e));
-        },
-      )
-      .finally(() => {
-        if (live) setLoaded(true);
-      });
-    return () => {
-      live = false;
-    };
-  }, [creatorOnly]);
   const creatorChain = creatorBuildChain(plugins);
   useEffect(() => {
     if (
@@ -210,7 +186,7 @@ export function useWorkspace(
       }
       backLabel={backLabel}
       showHistory={showHistory}
-      stableStore={{ saved, save }}
+      stableStore={retryChain ? { saved, save } : undefined}
       initialVersionId={initialVersionId}
       visible={visible}
       studioNavigate={

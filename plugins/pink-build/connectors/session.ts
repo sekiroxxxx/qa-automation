@@ -7,6 +7,7 @@ import { type Browser, type Page } from "playwright-core";
 import { macAppForExecutable, resolvePinkInstallation } from "./pink-installation.js";
 import { connectWorkbench } from "./workbench-cdp.js";
 import { waitFor } from "./wait.js";
+import { claimInstallation } from "./installation-use.js";
 import {
   assertWindowIdentity,
   readWorkspaceObservation,
@@ -147,10 +148,33 @@ async function canLaunchAlongsideMacProcesses(executable: string, processes: Pin
   return true;
 }
 
-export async function startSession(
+async function processStamp(pid: number, port?: number) {
+  const { stdout } =
+    process.platform === "darwin"
+      ? await run("/bin/ps", ["-p", String(pid), "-o", "lstart="], {
+          timeout: 5000,
+          env: { ...process.env, LC_ALL: "C" },
+        })
+      : await run(
+          "powershell.exe",
+          [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`,
+          ],
+          { windowsHide: true, timeout: 15000 },
+        );
+  if (!stdout.trim() || (port !== undefined && (await portOwner(port)) !== pid))
+    throw new Error("PinK 进程或端口归属已变化");
+  return stdout.trim();
+}
+
+async function connectProcess(
   options: ConnectionOptions,
   signal: AbortSignal,
-  onLaunch: (launch: { pid: number; mode: string; endpoint: string }) => void,
+  onLaunch: (pid: number, mode: "started" | "attached") => void,
+  attachOnly: boolean,
 ) {
   const endpoint = `http://127.0.0.1:${options.port}`;
   if (process.platform === "darwin" && !macAppForExecutable(options.pink))
@@ -167,6 +191,7 @@ export async function startSession(
     pid = owner;
     mode = "attached";
   } else {
+    if (attachOnly) throw new Error("原 PinK 实例不存在，核对时不能启动新实例");
     if (processes.some(sameExecutable)) {
       throw new Error(
         "指定 PinK 已运行但未开放所选调试端口。请保存并正常退出后重试；工具不会强制关闭实例。",
@@ -199,7 +224,8 @@ export async function startSession(
     child.unref();
     mode = "started";
   }
-  onLaunch({ pid, mode, endpoint });
+  onLaunch(pid, mode);
+  const startedAt = await processStamp(pid);
   await waitFor(
     "PinK Chromium 调试端口",
     async () => {
@@ -219,7 +245,7 @@ export async function startSession(
     60_000,
     signal,
   );
-  if ((await portOwner(options.port)) !== pid)
+  if ((await processStamp(pid, options.port)) !== startedAt)
     throw new Error("启动后调试端口归属发生变化，停止连接");
   if (process.platform !== "darwin")
     await waitFor(
@@ -255,7 +281,7 @@ if ($wasMinimized) { [void][PinkBuildWindow]::ShowWindowAsync($pinkProcess.MainW
       signal,
     );
   const browser = await connectWorkbench(endpoint);
-  return { browser, endpoint, pid, mode };
+  return { browser, endpoint, pid, mode, startedAt };
 }
 
 export async function findWindow(
@@ -289,11 +315,158 @@ export async function findWindow(
         throw new Error("存在多个相同工程和程序路径的工作台，无法唯一选择");
       if (!candidates.length && !pending && mismatches.length)
         throw new Error(`没有匹配完整工程身份的窗口：${mismatches.join("；")}`);
-      return candidates[0];
+      return pending ? undefined : candidates[0];
     },
     60_000,
     signal,
   );
+}
+
+// Only the workbench document is watched here. Builder edits are verified
+// against the case-owned form values, independently of editor input.
+function observeWorkbench({ id, action }: { id: string; action: "install" | "verify" | "remove" }) {
+  const key = Symbol.for("pink-qa-" + id);
+  const host = window as unknown as Record<
+    symbol,
+    { edited: boolean; controller: AbortController }
+  >;
+  if (action === "install") {
+    const marker = { edited: false, controller: new AbortController() };
+    host[key] = marker;
+    for (const name of ["beforeinput", "input", "change", "paste", "drop"]) {
+      window.addEventListener(
+        name,
+        (event) => {
+          if (event.isTrusted) marker.edited = true;
+        },
+        { capture: true, signal: marker.controller.signal },
+      );
+    }
+  }
+  if (action === "remove") {
+    host[key]?.controller.abort();
+    delete host[key];
+    return;
+  }
+  if (!host[key] || host[key].edited) return "原窗口已重载或检测到人工编辑";
+  if (document.querySelector(".tab.dirty, .editor-dirty, [data-dirty=true], [data-modified=true]"))
+    return "PinK 存在未保存的修改";
+  if (
+    [
+      ...document.querySelectorAll(
+        "dialog[open], [aria-modal=true], .monaco-dialog-box, .quick-input-widget",
+      ),
+    ].some((node) => node.getClientRects().length)
+  )
+    return "PinK 有待处理的对话框";
+}
+
+const guards = new WeakMap<Page, () => Promise<unknown>>();
+export async function verifyPageUse(page: Page) {
+  await guards.get(page)?.();
+}
+
+export async function startSession(
+  input: ConnectionOptions,
+  signal: AbortSignal,
+  onLaunch: (launch: {
+    pid: number;
+    mode: string;
+    endpoint: string;
+    startedAt: string;
+    useId: string;
+  }) => void,
+  taskId: string,
+  attachOnly = false,
+  host = { connectProcess, processStamp },
+) {
+  const options = {
+    ...input,
+    pink: await realpath(input.pink),
+    project: await realpath(input.project),
+  };
+  const use = await claimInstallation(options.pink, taskId);
+  let browser: Browser | undefined;
+  let started = false;
+  try {
+    signal.throwIfAborted();
+    const connection = await host.connectProcess(
+      options,
+      signal,
+      (_, mode) => {
+        started = mode === "started";
+      },
+      attachOnly,
+    );
+    browser = connection.browser;
+    const { pid, mode, startedAt, endpoint } = connection;
+    onLaunch({ pid, mode, startedAt, endpoint, useId: use.useId });
+    const page = await findWindow(browser, options.project, signal, options.pink);
+    const identity = await assertWindowIdentity(page, options.project, options.pink);
+    if (!Number.isInteger(identity.windowId)) throw new Error("缺少唯一 PinK 窗口标识");
+    const instance = { pid, startedAt, project: options.project, windowId: identity.windowId! };
+    const checkProcess = async () => {
+      if ((await host.processStamp(pid, options.port)) !== startedAt)
+        throw new Error("原 PinK 进程身份已变化");
+    };
+    await checkProcess();
+    await use.bind(instance, mode === "attached");
+    const observe = (action: "install" | "verify" | "remove") =>
+      page.evaluate(observeWorkbench, { id: use.useId, action });
+    const problem = await observe("install");
+    if (problem) {
+      await observe("remove");
+      throw new Error(problem + "，请人工处理后重新预览");
+    }
+    let closing: Promise<void> | undefined;
+    let invalid = false;
+    const verify = async (beforeInput = false) => {
+      if (closing || invalid) throw new Error("本轮 PinK 连接已释放或失效");
+      try {
+        if (beforeInput) await checkProcess();
+        await use.verify();
+        const current = await assertWindowIdentity(page, options.project, options.pink);
+        const problem = await observe("verify");
+        if (problem || current.windowId !== instance.windowId || closing || invalid)
+          throw new Error(problem || "原 PinK 窗口身份已变化");
+        return current;
+      } catch (error) {
+        invalid = true;
+        throw error;
+      }
+    };
+    guards.set(page, () => verify(true));
+    const finish = async (settled: boolean) => {
+      try {
+        await checkProcess();
+        const current = await assertWindowIdentity(page, options.project, options.pink);
+        if (invalid || current.windowId !== instance.windowId || (await observe("verify")))
+          throw new Error("PinK 收尾时窗口或人工操作状态发生变化");
+      } finally {
+        try {
+          await observe("remove");
+        } finally {
+          await connection.browser.close();
+        }
+      }
+      await use.release(settled ? "settled" : "unresolved");
+    };
+    return {
+      pid,
+      mode,
+      endpoint,
+      page,
+      identity,
+      verify,
+      finish(settled: boolean) {
+        return (closing ??= finish(settled));
+      },
+    };
+  } catch (error) {
+    await browser?.close();
+    await use.release(started && !browser ? "unresolved" : "unused");
+    throw error;
+  }
 }
 
 /** Prepare the same editor session the executor will attach to when a run starts. */
@@ -308,12 +481,8 @@ export async function launchPinkForAutomation(app: string, projectPath: string) 
     { pink: executable, project, port: defaultPinkDebugPort },
     signal,
     () => {},
+    "launch",
   );
-  try {
-    const page = await findWindow(session.browser, project, signal, executable);
-    await assertWindowIdentity(page, project, executable);
-    return { pid: session.pid, mode: session.mode };
-  } finally {
-    await session.browser.close();
-  }
+  await session.finish(true);
+  return { pid: session.pid, mode: session.mode };
 }

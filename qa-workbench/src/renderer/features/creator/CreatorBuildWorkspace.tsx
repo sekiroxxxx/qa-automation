@@ -3,7 +3,10 @@ import { ExecutorRecovery } from "./ExecutorRecovery";
 import { BuildStudio } from "../automation/BuildStudio";
 import { isCreatorBuild } from "../automation/buildStudioModel";
 import { HistoricalReport } from "../automation/useTasks";
-import { useWorkspace, type WorkspaceProps } from "../automation/useWorkspace";
+import {
+  useBuildWorkspace,
+  type WorkspaceProps,
+} from "../automation/useWorkspace";
 
 export function CreatorBuildWorkspace(
   props: WorkspaceProps & { historical: boolean },
@@ -32,7 +35,7 @@ function Workspace(
     plugins,
     studioProps,
     studioKey,
-  } = useWorkspace(props, true);
+  } = useBuildWorkspace(props, true);
   if (taskView)
     return (
       <HistoricalReport.Provider value={props.historical || !creatorChain}>
