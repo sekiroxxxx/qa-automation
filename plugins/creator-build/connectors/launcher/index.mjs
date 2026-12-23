@@ -223,11 +223,24 @@ export async function connectDashboard({ dashboardPath, timeoutMs, dataDirectory
         return driver.serial(async () => {
           const until = deadline(10000);
           let present;
-          try { present = await withDeadline(() => host.ownedProcess(owner), until, 'dashboard-identity'); }
-          catch (error) {
-            // Only a different, verifiable start time proves PID reuse.
-            const replacement = (await withDeadline(host.processes, until, 'dashboard-identity')).find(p => p.pid === pid);
-            if (!replacement?.startedAt || replacement.startedAt === owner.startedAt) throw error;
+          if (typeof host.inspectOwnedProcess === 'function') {
+            const inspected = await withDeadline(() => host.inspectOwnedProcess(owner), until, 'dashboard-identity');
+            if (inspected.state === 'alive') present = inspected.process;
+            else if (inspected.state === 'exited') present = null;
+            else if (inspected.state === 'changed') {
+              // Only a different, verifiable start time proves PID reuse.
+              if (inspected.replacement?.startedAt && inspected.replacement.startedAt !== owner.startedAt) present = null;
+              else throw new LaunchError('dashboard-identity', inspected.reason, { cause: inspected.error });
+            } else {
+              throw new LaunchError('dashboard-identity', inspected.reason, { cause: inspected.error });
+            }
+          } else {
+            try { present = await withDeadline(() => host.ownedProcess(owner), until, 'dashboard-identity'); }
+            catch (error) {
+              // Only a different, verifiable start time proves PID reuse.
+              const replacement = (await withDeadline(host.processes, until, 'dashboard-identity')).find(p => p.pid === pid);
+              if (!replacement?.startedAt || replacement.startedAt === owner.startedAt) throw error;
+            }
           }
           if (!present) {
             await detach(until);

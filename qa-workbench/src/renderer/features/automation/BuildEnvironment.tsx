@@ -5,6 +5,14 @@ import type { PluginDescriptor } from "@qa/automation-contracts";
 import { Dialog } from "../../components/Dialog";
 import type { BuildTarget } from "./buildStudioModel";
 import { message } from "./presentation";
+import { normalizePathKey } from "../../../shared/platformPaths.js";
+
+const pathPlatform = (value: string) =>
+  value.includes("\\") || /^[A-Za-z]:/.test(value.trim()) ? "win32" : "posix";
+const reportKey = (value: string) => {
+  const trimmed = value.trim();
+  return normalizePathKey(trimmed, pathPlatform(trimmed));
+};
 
 const key = "qa.creator.launch-environment.v1";
 const installSchema = z.object({
@@ -76,7 +84,10 @@ function initial(target: BuildTarget): Memory {
   if (target.launchMode === "dashboard") {
     memory.mode = "dashboard";
     const path = String(target.dashboardPath ?? "");
-    const cached = memory.dashboard.path === path ? memory.dashboard.items : [];
+    const cached =
+      reportKey(memory.dashboard.path) === reportKey(path)
+        ? memory.dashboard.items
+        : [];
     memory.dashboard = {
       path,
       selected: item,
@@ -168,7 +179,9 @@ export function BuildEnvironment({
   function confirm(versions?: BuildTarget[]) {
     try {
       if (remember) {
-        const items = dashboardReports.get(draft.dashboard.path)?.items;
+        const items = dashboardReports.get(
+          reportKey(draft.dashboard.path),
+        )?.items;
         const preferences = items
           ? { ...draft, dashboard: { ...draft.dashboard, items } }
           : draft;
@@ -329,12 +342,13 @@ function subscribeDashboardReports(listener: () => void) {
   };
 }
 function useDashboardReport(path: string) {
+  const key = reportKey(path);
   return useSyncExternalStore(subscribeDashboardReports, () =>
-    dashboardReports.get(path),
+    dashboardReports.get(key),
   );
 }
 function reportDashboard(path: string, read: DashboardRead) {
-  dashboardReports.set(path, read);
+  dashboardReports.set(reportKey(path), read);
   reportListeners.forEach((listener) => listener());
 }
 
@@ -357,7 +371,7 @@ export function DashboardReadButton({
   if (!chain) return <small>当前执行器未提供 Dashboard 版本列表。</small>;
   const chainId = chain.id;
   async function readInstallations() {
-    const previous = dashboardReports.get(path);
+    const previous = dashboardReports.get(reportKey(path));
     if (previous?.busy) return;
     reportDashboard(path, { ...previous, busy: true, error: undefined });
     onRead?.();
@@ -402,7 +416,9 @@ export function DashboardReadButton({
 
 function rememberedDashboardItems(path: string) {
   const dashboard = rememberedEnvironment()?.dashboard;
-  return dashboard?.path === path ? dashboard.items : undefined;
+  return dashboard && reportKey(dashboard.path) === reportKey(path)
+    ? dashboard.items
+    : undefined;
 }
 
 export function DashboardReadStatus({ path }: { path: string }) {

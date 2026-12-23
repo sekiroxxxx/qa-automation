@@ -74,11 +74,14 @@ export async function treeDigest(directory, omitDependencies = false) {
       files.push(file);
   }
   const hash = createHash("sha256");
-  for (const file of files.sort()) {
+  const normalized = files
+    .map((file) => [file, file.split(sep).join("/")])
+    .sort(([, a], [, b]) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const [file, posixPath] of normalized) {
     const digest = createHash("sha256")
       .update(await readFile(join(directory, file)))
       .digest("hex");
-    hash.update(JSON.stringify([file.split(sep).join("/"), digest]));
+    hash.update(JSON.stringify([posixPath, digest]));
   }
   return hash.digest("hex");
 }

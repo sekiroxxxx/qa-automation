@@ -16,7 +16,7 @@
     "dev:web:live": "node scripts/build.mjs --host-only && node scripts/dev-web-live.mjs",
     "package:trial": "node scripts/package-trial.mjs",
     "package:trial:bundled": "node scripts/package-trial.mjs --bundle-plugins creator-build --bundle-node",
-    "test": "node scripts/build.mjs --host-only && node --test dist-electron/main/plugin-host/*.test.js dist-electron/domain/*/*.test.js tests/creator-draft-lifecycle.mjs tests/creator-feedback.mjs tests/creator-plan-ui.mjs tests/creator-workspace.mjs tests/creator-stable-history.mjs tests/renderer-browser-backup.mjs tests/renderer-task-runtime.mjs && npm run test:queue && node tests/creator-automatic-build.mjs && node tests/creator-round-trip.mjs",
+    "test": "node scripts/build.mjs --host-only && node --test dist-electron/main/plugin-host/*.test.js dist-electron/domain/*/*.test.js tests/platform-foundation.test.mjs tests/creator-draft-lifecycle.mjs tests/creator-feedback.mjs tests/creator-plan-ui.mjs tests/creator-workspace.mjs tests/creator-stable-history.mjs tests/renderer-browser-backup.mjs tests/renderer-task-runtime.mjs && npm run test:queue && node tests/creator-automatic-build.mjs && node tests/creator-round-trip.mjs",
     "test:desktop": "npm run build && npm run test:smoke && npm run test:studio",
     "test:smoke": "node tests/smoke.mjs",
     "test:platforms": "node --test src/main/plugin-host/pink-platform.test.mjs",

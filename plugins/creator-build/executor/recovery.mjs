@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import fields from './core/configuration/case-fields.js';
-import { processes } from '../connectors/launcher/host.mjs';
+import { inspectControllerProcess, processes } from '../connectors/launcher/host.mjs';
 import { projectIdentity } from '../connectors/launcher/project.mjs';
 import digest from './core/content-digest.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -156,8 +156,13 @@ export async function checkHistorical(row, current, outputDirectory, list = proc
         current.controller !== operation.controller) return 'unknown';
     if (current.status === 'settled') return 'safe';
     const live = await list();
-    if (!Number.isSafeInteger(operation.controller) || live.some(p => p.pid === operation.controller))
+    if (!Number.isSafeInteger(operation.controller)) return 'unknown';
+    if (list === processes) {
+        const controller = await inspectControllerProcess(operation.controller);
+        if (controller.state !== 'exited') return 'unknown';
+    } else if (live.some(p => p.pid === operation.controller)) {
         return 'unknown';
+    }
     if (current.stage !== operation.stage || current.status !== operation.status) return 'unknown';
     const { pid, startedAt, stage, projectPath, version, directoryIdentity } = source;
     if (current.status === 'running' && stage === 'preparing') return 'safe';

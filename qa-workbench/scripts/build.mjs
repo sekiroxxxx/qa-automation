@@ -1,4 +1,4 @@
-import { rm } from "node:fs/promises";
+import { copyFile, mkdir, rm } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
@@ -16,6 +16,11 @@ function run(script, args) {
   if (result.status !== 0) process.exit(result.status || 1);
 }
 run("typescript/bin/tsc", ["-p", "tsconfig.node.json"]);
+await mkdir(resolve(root, "dist-electron/shared"), { recursive: true });
+await copyFile(
+  resolve(root, "src/shared/platformPaths.js"),
+  resolve(root, "dist-electron/shared/platformPaths.js"),
+);
 if (!process.argv.includes("--host-only")) {
   const result = spawnSync(
     process.execPath,

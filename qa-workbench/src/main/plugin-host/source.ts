@@ -1,6 +1,11 @@
 import { createHash } from "node:crypto";
 import { readFile, readdir, realpath } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
+import {
+  normalizePathKey,
+  sortRelativePaths,
+  toPosixRelativePath,
+} from "../../shared/platformPaths.js";
 
 // Imports (including transitive imports) are cached for this process. Never
 // label cached code with a digest read from a replacement at the same path.
@@ -59,11 +64,11 @@ async function fingerprint(root: string, entry: string) {
     await collect(join(contract, "dist"));
   }
   const hash = createHash("sha256");
-  for (const file of [...files].sort()) {
+  for (const file of sortRelativePaths([...files])) {
     const digest = createHash("sha256")
       .update(await readFile(join(root, file)))
       .digest("hex");
-    hash.update(JSON.stringify([file.split(sep).join("/"), digest]));
+    hash.update(JSON.stringify([toPosixRelativePath(file), digest]));
   }
   return hash.digest("hex");
 }
@@ -89,9 +94,16 @@ export async function pluginSource(
   const bundled =
     bundledDirectory &&
     (await realpath(bundledDirectory).catch(() => undefined));
+  const normRoot = normalizePathKey(root);
+  const normBundled = bundled ? normalizePathKey(bundled) : "";
+  const bundledPrefix = normBundled
+    ? normBundled.endsWith(sep)
+      ? normBundled
+      : normBundled + sep
+    : "";
   return {
     entry,
     codeDigest,
-    bundled: !!bundled && root.startsWith(bundled + sep),
+    bundled: Boolean(bundledPrefix) && normRoot.startsWith(bundledPrefix),
   };
 }
