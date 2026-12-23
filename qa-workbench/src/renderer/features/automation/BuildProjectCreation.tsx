@@ -10,6 +10,10 @@ import {
   type ProjectTemplate,
 } from "./projectCreation";
 import { message } from "./presentation";
+import { sameInstallation } from "../../../shared/platformPaths.js";
+
+const pathPlatform = (value: string) =>
+  value.includes("\\") || /^[A-Za-z]:/.test(value.trim()) ? "win32" : "darwin";
 
 const templates = [
   { id: "hello-world", title: "Hello World" },
@@ -87,7 +91,7 @@ export function BuildProjectCreation({
   const originalVersion = attempt?.input.version ?? version;
   const parentDirectory = parent.trim();
   const projectName = name.trim();
-  const pathSep = parentDirectory.includes("\\") ? "\\" : "/";
+  const pathSep = pathPlatform(parentDirectory) === "win32" ? "\\" : "/";
   const expectedPath =
     parentDirectory && projectName
       ? parentDirectory.replace(/[\\/]+$/, "") + pathSep + projectName
@@ -134,7 +138,12 @@ export function BuildProjectCreation({
         const items = (response.items ?? []).flatMap(({ values }) => {
           const item = projectTemplateOptionSchema.safeParse(values);
           return item.success &&
-            item.data.creatorPath === creatorPath &&
+            item.data.creatorPath !== undefined &&
+            sameInstallation(
+              item.data.creatorPath,
+              creatorPath,
+              pathPlatform(creatorPath),
+            ) &&
             item.data.version === version
             ? [item.data]
             : [];

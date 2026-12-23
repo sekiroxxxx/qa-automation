@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { CreatorSessions } from '../executor/session.mjs';
-import { writeJson } from '../shared/json.mjs';
+import { readJsonFile, writeJson } from '../shared/json.mjs';
 import { submissionJournal } from '../executor/storage/submissions.mjs';
 import digest from '../executor/core/content-digest.js';
 import dispatch from '../executor/core/execution/dispatch-order.js';
@@ -80,7 +80,7 @@ function completeCase(row) {
             new Set(tasks.map(task => task.id)).size === tasks.length;
     });
 }
-const readCases = async file => JSON.parse(await readFile(file, 'utf8'));
+const readCases = file => readJsonFile(file);
 
 async function assertNewCaseFile(file) {
     try { await lstat(file); }

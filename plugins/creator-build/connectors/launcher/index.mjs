@@ -137,7 +137,15 @@ export async function connectDashboard({ dashboardPath, timeoutMs, dataDirectory
       checkStop(signal, 'startup');
       const launched = spawnedProcess(await host.spawnWithCdp(app.executable, []));
       pid = launched.pid;
-      owner = await readDashboardOwner(host, pid, launched.parent, app, until);
+      owner = await waitFor(
+        () => readDashboardOwner(host, pid, launched.parent, app, until),
+        Math.min(until, deadline(5000)),
+        'startup',
+        signal,
+      ).catch(error => {
+        if (error.code === 'LAUNCH_TIMEOUT') return null;
+        throw error;
+      });
     }
     if (!owner) throw new LaunchError('startup', 'Dashboard 在接入前退出');
     await control.bind(owner);

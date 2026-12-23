@@ -1,5 +1,4 @@
-import { randomUUID } from "node:crypto";
-import { link, mkdir, readdir, unlink, writeFile } from "node:fs/promises";
+import { lstat, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
@@ -29,8 +28,16 @@ import {
   type PreviewContext,
   type TaskOrigin,
 } from "../../shared/automationHost.js";
-import { atomicWrite, hash, json, readJson, Serial } from "../files.js";
+import {
+  atomicWrite,
+  hash,
+  json,
+  publishImmutable,
+  readJson,
+  Serial,
+} from "../files.js";
 import { expectedExecutions } from "./result-accounting.js";
+import { samePath } from "../../shared/platformPaths.js";
 
 const snapshotSchema = z.object({
   request: requestSchema,
@@ -137,6 +144,21 @@ async function optionalRead(file: string) {
     return await readJson(file);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+    if (process.platform === "win32") {
+      try {
+        const parent = await lstat(dirname(file));
+        if (!parent.isDirectory()) {
+          throw Object.assign(
+            new Error(`ENOTDIR: not a directory, open '${file}'`),
+            { code: "ENOTDIR", path: file },
+          );
+        }
+      } catch (statError) {
+        if ((statError as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw statError;
+        }
+      }
+    }
   }
 }
 
@@ -146,14 +168,7 @@ async function publish(file: string, data: unknown) {
   const content = json(data);
   if (Buffer.byteLength(content) > 32 * 1024 * 1024)
     throw new Error("启动记录超过读取限制");
-  await mkdir(dirname(file), { recursive: true });
-  const tmp = file + "." + randomUUID() + ".tmp";
-  await writeFile(tmp, content, { flag: "wx", mode: 0o600 });
-  try {
-    await link(tmp, file);
-  } finally {
-    await unlink(tmp).catch(() => {});
-  }
+  await publishImmutable(file, content);
 }
 
 export function matchesRecord(
@@ -223,9 +238,12 @@ export class StartLedger {
       await publish(this.file(ref), initial);
     } catch (e) {
       this.failed.set(digest(ref), this.identity(initial));
+      const target =
+        (e as { dest?: string }).dest ?? (e as NodeJS.ErrnoException).path;
       if (
         (e as NodeJS.ErrnoException).code === "EEXIST" &&
-        (e as { dest?: string }).dest === this.file(ref)
+        target &&
+        samePath(target, this.file(ref))
       )
         throw new Error("该请求已登记，请按原请求核对，不能重复启动");
       throw new IntentWriteError("启动意图写入失败，未派发：" + String(e));

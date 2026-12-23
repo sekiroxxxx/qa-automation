@@ -363,7 +363,8 @@ test("a failed Creator preparation preserves only management request metadata an
 });
 
 test("R2/S1/S3: failed intent to sealed receipt and original preparation release, including a late reply", async (t) => {
-  const { mkdtemp, mkdir, writeFile, rm } = await import("node:fs/promises");
+  const { mkdtemp, mkdir, realpath, writeFile, rm } =
+    await import("node:fs/promises");
   const { join } = await import("node:path");
   const { pathToFileURL } = await import("node:url");
   const { tmpdir } = await import("node:os");
@@ -384,7 +385,9 @@ test("R2/S1/S3: failed intent to sealed receipt and original preparation release
     window.qa = previous;
   });
   for (const late of [false, true]) {
-    const root = await mkdtemp(join(tmpdir(), "qa-cancellation-"));
+    const root = await realpath(
+      await mkdtemp(join(tmpdir(), "qa-cancellation-")),
+    );
     const dir = join(root, "plugins", "creator");
     await mkdir(dir, { recursive: true });
     const pluginId = "creator-build";

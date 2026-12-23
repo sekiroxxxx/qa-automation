@@ -17,7 +17,13 @@ export function visibleLoginPrompt() {
 export function observeDocument({ key, action, entries, childFrames }) {
   const slot = Symbol.for(key);
   if (action === 'init') {
-    const local = href => entries.includes(href.split('#')[0].split('?')[0]);
+    const win = /win/i.test(navigator.platform || navigator.userAgent || '');
+    const normalizeEntry = href => {
+      const clean = href.split('#')[0].split('?')[0];
+      return win && /^file:/i.test(clean) ? clean.toLowerCase() : clean;
+    };
+    const normalized = entries.map(normalizeEntry);
+    const local = href => normalized.includes(normalizeEntry(href));
     // Creator 3's Builder lives in the editor or sub-window document.
     // Creator 2 can host its web form inside that window in a child frame.
     if (!local(location.href)) {

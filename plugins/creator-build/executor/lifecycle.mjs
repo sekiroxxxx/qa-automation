@@ -1,7 +1,26 @@
 import { randomUUID, createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join } from 'node:path';
+import { canonicalAppPath, normalizePathKey, pathsSeparate } from '../shared/platform-paths.mjs';
 import { loginInstructions } from '../connectors/launcher/observed-controls.mjs';
+
+const sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
+const realpathNative = realpathSync.native ?? realpathSync;
+const retryCodes = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+function retrySync(action, maxAttempts = 6) {
+    for (let attempt = 0; ; attempt++) {
+        try { return action(); }
+        catch (error) {
+            if (process.platform !== 'win32' || !retryCodes.has(error?.code) || attempt >= maxAttempts - 1) throw error;
+            Atomics.wait(sleepBuffer, 0, 0, 20 * (attempt + 1));
+        }
+    }
+}
+
+function readJsonSync(file) {
+    return JSON.parse(retrySync(() => readFileSync(file, 'utf8')).replace(/^\uFEFF/, ''));
+}
 
 const probes = new WeakMap();
 export function observeStage(session, stage, write) { probes.get(session)?.(stage, write); }
@@ -9,18 +28,18 @@ export function observeStage(session, stage, write) { probes.get(session)?.(stag
 export function pathKey(path) {
     if (!path) return;
     let normalized;
-    try { normalized = realpathSync(path); }
+    try { normalized = realpathNative(path); }
     catch (error) {
         if (error.code !== 'ENOENT') return;
-        try { normalized = join(realpathSync(dirname(path)), basename(path)); }
+        try { normalized = join(realpathNative(dirname(path)), basename(path)); }
         catch { return; }
     }
-    return resolve(normalized).normalize().toLowerCase();
+    return normalizePathKey(normalized);
 }
 export function separate(a, b) {
     if (!a || !b || !isAbsolute(a) || !isAbsolute(b)) return false;
     const x = pathKey(a), y = pathKey(b);
-    return x && y && x !== sep && y !== sep && x !== y && !x.startsWith(y + sep) && !y.startsWith(x + sep);
+    return Boolean(x && y && pathsSeparate(x, y));
 }
 // The connector checks the actual editor and Builder. Disposal permission
 // never participates in an interaction decision.
@@ -105,7 +124,7 @@ export class Lifecycle {
         for (const name of readdirSync(this.directory).filter(name => name.endsWith('.json'))) {
             let operation;
             try {
-                operation = JSON.parse(readFileSync(join(this.directory, name), 'utf8'));
+                operation = readJsonSync(join(this.directory, name));
                 if (name !== key(operation.operationId) + '.json' ||
                     !['settled','running','unknown'].includes(operation.status)) throw new Error('记录身份不符');
             } catch {
@@ -144,7 +163,7 @@ export class Lifecycle {
     read(id) {
         if (!this.directory) return;
         try {
-            const record = JSON.parse(readFileSync(join(this.directory, key(id) + '.json'), 'utf8'));
+            const record = readJsonSync(join(this.directory, key(id) + '.json'));
             if (record.operationId !== id) throw new Error('操作凭据身份不匹配');
             if (record.status === 'settled') return record;
             const pending = this.unresolved(record);
@@ -157,7 +176,13 @@ export class Lifecycle {
         const file = join(this.directory, key(row.operationId) + '.json');
         const path = first ? file : file + '.' + randomUUID() + '.tmp';
         writeFileSync(path, JSON.stringify(row), { flag: 'wx', mode: 0o600, flush: true });
-        if (!first) renameSync(path, file);
+        if (!first) {
+            try { retrySync(() => renameSync(path, file)); }
+            catch (error) {
+                try { rmSync(path, { force: true }); } catch {}
+                throw error;
+            }
+        }
     }
     facts(operation) {
         return [...this.holds.values()].filter(row => row.operation === operation)
@@ -200,7 +225,7 @@ export class Lifecycle {
             // Never accumulate completed per-read snapshots. Only remove a
             // checkpoint claimed by this run. Business receipts stay intact.
             if (!pending.length && !operation.receipt) {
-                if (this.directory) unlinkSync(join(this.directory, key(operation.operationId) + '.json'));
+                if (this.directory) retrySync(() => unlinkSync(join(this.directory, key(operation.operationId) + '.json')));
                 this.#recorded.delete(operation);
                 return;
             }
@@ -306,7 +331,11 @@ export class Lifecycle {
             const file = this.acknowledgement(operation, fact);
             const tmp = file + '.' + randomUUID() + '.tmp';
             writeFileSync(tmp, row.id, { flag: 'wx', mode: 0o600, flush: true });
-            renameSync(tmp, file);
+            try { retrySync(() => renameSync(tmp, file)); }
+            catch (error) {
+                try { rmSync(tmp, { force: true }); } catch {}
+                throw error;
+            }
         }
         this.holds.delete(row.id);
         this.touch(row.session?.project ?? row.source?.projectPath, row.source?.dashboardPath);
@@ -324,7 +353,7 @@ export class Lifecycle {
         return targets.some(target => {
             if (!separate(target.projectPath, row.session?.project ?? row.source?.projectPath)) return true;
             if (operation === 'create' || (row.audit?.stage ?? row.source?.stage) === 'close') return false;
-            const installation = pathKey(target.creatorPath), original = pathKey(row.source?.creatorPath);
+            const installation = pathKey(canonicalAppPath(target.creatorPath)), original = pathKey(canonicalAppPath(row.source?.creatorPath));
             return !installation || !original || installation === original;
         });
     }

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { Lifecycle, separate, assertInteractive, localConfiguration, windowEffect } from './lifecycle.mjs';
 import { dashboardReceipt } from '../connectors/launcher/dashboard-ownership.mjs';
 import { startCreator, startDashboard } from '../connectors/launcher/index.mjs';
-import { processes, readApp, canonicalAppPath, normalizePath, sameInstallation } from '../connectors/launcher/host.mjs';
+import { processes, readApp, canonicalAppPath, normalizePath, sameInstallation, samePath } from '../connectors/launcher/host.mjs';
 import { assertBuilderIdle } from './index.mjs';
 import { checkRecovery, checkHistorical } from './recovery.mjs';
 import { SessionRegistry } from './session-registry.mjs';
@@ -109,7 +109,7 @@ export class CreatorSessions {
             if (entry.requestId !== requestId || entry.targetItemId !== targetItemId || entry.installationKey !== key) continue;
             const status = entry.session.status();
             if (status.processState === 'closed' || ['closed', 'handed-off', 'unbound'].includes(status.state) ||
-                !Number.isSafeInteger(status.pid) || status.pid <= 0 || status.projectPath !== target.projectPath ||
+                !Number.isSafeInteger(status.pid) || status.pid <= 0 || !samePath(status.projectPath, target.projectPath) ||
                 (status.actualVersion && status.actualVersion !== target.version)) return;
             return entry.session;
         }
@@ -313,7 +313,7 @@ export class CreatorSessions {
                 const proof = pending.proof ?? await this.dashboardProof(source.dashboardPath, audit?.id ?? source.launchId);
                 if (!proof || proof.stage !== (audit?.stage ?? 'dashboard')) return;
                 if (proof.stage === 'dashboard') {
-                    if (proof.target.taskId !== source.taskId || proof.target.project !== source.projectPath ||
+                    if (proof.target.taskId !== source.taskId || !samePath(proof.target.project, source.projectPath) ||
                         proof.target.version !== source.version) return;
                     if (proof.receipt.accepted === true) {
                         // Proving that Dashboard opened an editor grants no new
@@ -374,11 +374,11 @@ export class CreatorSessions {
             }
             const { state, processState, actualVersion, projectPath } = session.status();
             const closed = state === 'closed' && processState === 'closed';
-            if (!closed && (state !== 'connected' || actualVersion !== session.version || projectPath !== session.project)) return;
+            if (!closed && (state !== 'connected' || actualVersion !== session.version || !samePath(projectPath, session.project))) return;
             if ((audit.stage === 'idle' && !audit.native) || audit.stage === 'connection') {
                 if (closed && audit.stage !== 'connection') return;
                 if (!closed) {
-                    if (audit.identity && (audit.identity.creatorVersion !== actualVersion || audit.identity.projectPath !== projectPath)) return;
+                    if (audit.identity && (audit.identity.creatorVersion !== actualVersion || !samePath(audit.identity.projectPath, projectPath))) return;
                     await this.assertIdle(session);
                 }
                 result = 'safe';

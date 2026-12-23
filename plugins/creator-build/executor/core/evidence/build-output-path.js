@@ -5,19 +5,52 @@ const path = require('path');
 const { createHash } = require('node:crypto');
 const { artifactEntry, readContent } = require('./artifact-verification');
 
+const realpathNative = fs.realpathSync.native || fs.realpathSync;
+const pathKey = value => process.platform === 'win32'
+    ? path.win32.normalize(value).replace(/[\\/]+$/, '').toLowerCase()
+    : path.posix.normalize(value).replace(/\/+$/, '');
+const nameKey = value => process.platform === 'win32' ? value.toLowerCase() : value;
+
 function lstatIfExists(file) {
-    try { return fs.lstatSync(file); }
+    try { return fs.lstatSync(file, { bigint: true }); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
 }
 
+function relativePartsInsideProject(projectPath, output) {
+    const root = realpathNative(projectPath);
+    if (process.platform !== 'win32') {
+        const relative = path.relative(root, output);
+        if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
+            return null;
+        }
+        return { root, parts: relative.split(path.sep) };
+    }
+    const rootKey = pathKey(root);
+    const rootStat = fs.lstatSync(root, { bigint: true });
+    const tail = [];
+    let current = path.resolve(output);
+    for (;;) {
+        if (pathKey(current) === rootKey) {
+            return tail.length ? { root, parts: tail.reverse() } : null;
+        }
+        const stat = lstatIfExists(current);
+        if (stat && !stat.isSymbolicLink() && stat.dev === rootStat.dev && stat.ino === rootStat.ino) {
+            return tail.length ? { root, parts: tail.reverse() } : null;
+        }
+        const parent = path.dirname(current);
+        if (parent === current) return null;
+        tail.push(path.basename(current));
+        current = parent;
+    }
+}
+
 function assertProjectOutput(projectPath, output, { mustExist = false } = {}) {
-    const root = fs.realpathSync(projectPath);
-    const relative = path.relative(root, output);
-    if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
+    const inside = relativePartsInsideProject(projectPath, output);
+    if (!inside) {
         throw new Error('BUILD_OUTPUT_OUTSIDE_PROJECT');
     }
-    let current = root;
-    for (const part of relative.split(path.sep)) {
+    let current = inside.root;
+    for (const part of inside.parts) {
         current = path.join(current, part);
         const stat = lstatIfExists(current);
         if (!stat) {
@@ -29,7 +62,17 @@ function assertProjectOutput(projectPath, output, { mustExist = false } = {}) {
 }
 
 function assertTaskOutput(projectPath, output, preparedOutput) {
-    if (path.relative(path.dirname(preparedOutput), path.dirname(output)) !== '') {
+    if (process.platform === 'win32') {
+        const outInfo = relativePartsInsideProject(projectPath, output);
+        const prepInfo = relativePartsInsideProject(projectPath, preparedOutput);
+        if (outInfo && prepInfo) {
+            if (pathKey(path.win32.dirname(outInfo.parts.join('\\'))) !== pathKey(path.win32.dirname(prepInfo.parts.join('\\')))) {
+                throw new Error('BUILD_TASK_SCOPE_MISMATCH');
+            }
+        } else if (pathKey(path.dirname(path.resolve(preparedOutput))) !== pathKey(path.dirname(path.resolve(output)))) {
+            throw new Error('BUILD_TASK_SCOPE_MISMATCH');
+        }
+    } else if (path.relative(path.dirname(preparedOutput), path.dirname(output)) !== '') {
         throw new Error('BUILD_TASK_SCOPE_MISMATCH');
     }
     assertProjectOutput(projectPath, output);
@@ -46,7 +89,7 @@ function fileIdentity(stat) {
 
 function fingerprint(stat) {
     // chmod alone changes ctime without rewriting any bytes.
-    return fileIdentity(stat) + '/' + stat.mtimeMs;
+    return fileIdentity(stat) + '/' + (stat.mtimeNs ?? stat.mtimeMs);
 }
 
 // Builder may choose a sibling of the prepared directory. Only compare the
@@ -74,15 +117,15 @@ function* outputFiles(projectPath, root, budget) {
                 const file = path.join(dir, item.name);
                 if (item.isDirectory()) pending.push(file);
                 if (!item.isFile()) continue;
-                const stat = fs.lstatSync(file);
-                if (stat.isFile() && stat.size) yield { file, stat };
+                const stat = fs.lstatSync(file, { bigint: true });
+                if (stat.isFile() && stat.size > 0n) yield { file, stat };
             }
         } finally { handle.closeSync(); }
     }
 }
 
 function directoryId(root) {
-    const stat = fs.lstatSync(root);
+    const stat = fs.lstatSync(root, { bigint: true });
     if (!stat.isDirectory()) throw new Error('BUILD_OUTPUT_UNSAFE');
     return stat.dev + '/' + stat.ino;
 }
@@ -90,11 +133,16 @@ function directoryId(root) {
 // An old file with a touched timestamp is still the same object. For
 // same-size in-place writes keep a bounded set of small-file digests.
 function fileDigest(file, stat) {
-    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
     try {
-        const data = Buffer.allocUnsafe(stat.size);
+        const opened = fs.fstatSync(fd, { bigint: true });
+        const linked = fs.lstatSync(file, { bigint: true });
+        if (linked.isSymbolicLink() || linked.dev !== opened.dev || linked.ino !== opened.ino ||
+            fingerprint(opened) !== fingerprint(stat)) throw new Error('BUILD_ARTIFACT_CHANGED');
+        const size = Number(stat.size);
+        const data = Buffer.allocUnsafe(size);
         if (fs.readSync(fd, data, 0, data.length, 0) !== data.length ||
-            fingerprint(fs.fstatSync(fd)) !== fingerprint(stat)) throw new Error('BUILD_ARTIFACT_CHANGED');
+            fingerprint(fs.fstatSync(fd, { bigint: true })) !== fingerprint(stat)) throw new Error('BUILD_ARTIFACT_CHANGED');
         return createHash('sha256').update(data).digest('hex');
     } finally { fs.closeSync(fd); }
 }
@@ -105,12 +153,14 @@ function captureGeneric(projectPath, prepared, roots, remember) {
     // Creator may allocate a numbered sibling. Do not walk unrelated output
     // trees (or the rest of the project if the build root is the project).
     const base = path.basename(prepared).replace(/-\d+$/, '');
+    const preparedKey = pathKey(prepared);
+    const baseKey = nameKey(base);
     const candidates = [];
     for (const root of roots) {
         const name = path.basename(root);
         const id = directoryId(root);
-        if (root === prepared) candidates.unshift({ root, id });
-        else if (name === base || (name.startsWith(base) && /^-\d+$/.test(name.slice(base.length))))
+        if (pathKey(root) === preparedKey) candidates.unshift({ root, id });
+        else if (nameKey(name) === baseKey || (nameKey(name).startsWith(baseKey) && /^-\d+$/.test(name.slice(base.length))))
             candidates.push({ root, id });
         else unscanned.add(id);
     }
@@ -132,9 +182,10 @@ function captureArtifacts(projectPath, prepared, version) {
         const key = fileIdentity(stat);
         if (previous.has(key)) return;
         let digest;
-        if (digestFiles && stat.size <= digestBytes) {
+        const size = Number(stat.size);
+        if (digestFiles && size <= digestBytes) {
             digest = fileDigest(file, stat);
-            digestBytes -= stat.size;
+            digestBytes -= size;
             digestFiles--;
         }
         previous.set(key, digest);
@@ -157,7 +208,7 @@ function captureArtifacts(projectPath, prepared, version) {
         } catch (error) {
             // An unreadable neighbouring project must not block submission.
             // If the task actually chooses it, ownership cannot be proved.
-            unreadable.set(root, error.code || error.message);
+            unreadable.set(pathKey(root), error.code || error.message);
         }
     }
     return baseline;
@@ -169,25 +220,30 @@ function verifyFile(projectPath, task, relative, { previous, unreadable }, verif
     if (entry.status !== 'passed') return entry;
     let fd;
     try {
-        fd = fs.openSync(entry.path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-        const stat = fs.fstatSync(fd);
+        fd = fs.openSync(entry.path, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+        const stat = fs.fstatSync(fd, { bigint: true });
+        const size = Number(stat.size);
         const stamp = fingerprint(stat);
-        if (unreadable.has(task.outputPath)) throw new Error(unreadable.get(task.outputPath));
+        const outputKey = pathKey(task.outputPath);
+        if (unreadable.has(outputKey)) throw new Error(unreadable.get(outputKey));
         const key = fileIdentity(stat);
         const priorDigest = previous.get(key);
         if (!priorDigest && previous.has(key)) throw new Error('BUILD_ARTIFACT_UNCHANGED');
-        if (!stat.isFile() || !stat.size || stat.size !== entry.size) throw new Error('BUILD_ARTIFACT_CHANGED');
+        if (!stat.isFile() || size <= 0 || size !== entry.size) throw new Error('BUILD_ARTIFACT_CHANGED');
         const hash = createHash('sha256');
         const chunk = Buffer.alloc(65536);
-        const contents = verification && stat.size <= 8 * 1024 * 1024 ? [] : undefined;
-        for (let remaining = stat.size; remaining > 0;) {
+        const contents = verification && size <= 8 * 1024 * 1024 ? [] : undefined;
+        for (let remaining = size; remaining > 0;) {
             const count = fs.readSync(fd, chunk, 0, Math.min(chunk.length, remaining), null);
             if (!count) throw new Error('BUILD_ARTIFACT_CHANGED');
             hash.update(chunk.subarray(0, count));
             contents?.push(Buffer.from(chunk.subarray(0, count)));
             remaining -= count;
         }
-        if (fingerprint(fs.lstatSync(entry.path)) !== stamp) throw new Error('BUILD_ARTIFACT_CHANGED');
+        const after = fs.lstatSync(entry.path, { bigint: true });
+        if (after.isSymbolicLink() || after.dev !== stat.dev || after.ino !== stat.ino || fingerprint(after) !== stamp) {
+            throw new Error('BUILD_ARTIFACT_CHANGED');
+        }
         const sha256 = hash.digest('hex');
         if (priorDigest === sha256) throw new Error('BUILD_ARTIFACT_UNCHANGED');
         return { ...entry, sha256,
@@ -212,7 +268,7 @@ function genericOutput(projectPath, task, { previous, unscanned }) {
         if (!prior && previous.has(stamp)) continue;
         const digest = prior && fileDigest(file, stat);
         if (prior && digest === prior) continue;
-        return { status: 'passed', nativeTaskId: task.id, path: file, size: stat.size, fingerprint: stamp,
+        return { status: 'passed', nativeTaskId: task.id, path: file, size: Number(stat.size), fingerprint: stamp,
             ...(prior && { previousSha256: prior, sha256: digest }) };
     }
     return { status: 'unknown', nativeTaskId: task.id, reason: '未发现本轮写入的非空产物，无法确认归属' };
@@ -263,7 +319,7 @@ function inspectArtifact(projectPath, task, relative) {
         if (!stat) throw new Error('BUILD_ARTIFACT_MISSING');
         if (!stat.isFile()) throw new Error('BUILD_ARTIFACT_NOT_FILE');
         if (!stat.size) throw new Error('BUILD_ARTIFACT_EMPTY');
-        return { status: 'passed', path: file, size: stat.size };
+        return { status: 'passed', path: file, size: Number(stat.size) };
     } catch (error) {
         return { status: 'failed', path: file, reason: error.code || error.message };
     }

@@ -1,7 +1,9 @@
 import { realpath, stat } from 'node:fs/promises';
-import { isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { deadline, waitFor, withDeadline } from '../../../connectors/launcher/common.mjs';
+import { isAbsolutePath, normalizePathKey, sameInstallation, samePath } from '../../../shared/platform-paths.mjs';
+
+const sameOptionalPath = (left, right) => (!left && !right) || samePath(left, right);
 
 const tools = [
     { field: 'sdkPath', preference: 'androidSDK', title: 'Android SDK' },
@@ -26,7 +28,7 @@ export function androidToolsResult(items) {
 }
 
 async function verifiedDirectory(path) {
-    if (typeof path !== 'string' || !isAbsolute(path)) return;
+    if (typeof path !== 'string' || !isAbsolutePath(path)) return;
     const resolved = await realpath(path).catch(() => undefined);
     if (resolved && (await stat(resolved).catch(() => undefined))?.isDirectory()) return resolved;
 }
@@ -45,7 +47,7 @@ export async function inspectAndroidToolPaths(input) {
     if (!fields.length) throw new Error('请至少提供一个 Android SDK 或 NDK 目录');
     const requested = [], rejected = [];
     for (const field of fields) {
-        if (typeof field.path !== 'string' || !isAbsolute(field.path)) {
+        if (typeof field.path !== 'string' || !isAbsolutePath(field.path)) {
             rejected.push(toolResult(field, 'failed', '', '需要完整目录路径'));
             continue;
         }
@@ -99,7 +101,7 @@ function preferenceResult(tool, status, preference, error) {
 // The launcher verifies the editor page inside the selected installation.
 // Keep its exact file, excluding transient URL parameters, across a restart.
 function editorFile(page) {
-    try { return fileURLToPath(page.url()); } catch { return undefined; }
+    try { return normalizePathKey(fileURLToPath(page.url())); } catch { return undefined; }
 }
 
 // Pin the page for the whole operation. A reconnect may retain the same
@@ -110,13 +112,13 @@ function toolConnection(session, target = {}) {
     const identity = { pid, actualVersion, projectPath, creatorPath: creatorPath ?? session.creatorPath ?? target.creatorPath,
         file: editorFile(page) };
     if ((target.version && target.version !== session.version) || (actualVersion && actualVersion !== session.version) ||
-        (target.projectPath && projectPath && target.projectPath !== projectPath))
+        (target.projectPath && projectPath && !samePath(target.projectPath, projectPath)))
         throw new Error('Android 工具设置与当前 Creator 版本或工程不匹配');
     function check() {
         const now = session.status();
         if (now.state !== 'connected' || session.page !== page || page?.isClosed?.() || now.pid !== pid ||
-            now.connectionGeneration !== connectionGeneration || now.actualVersion !== actualVersion || now.projectPath !== projectPath ||
-            now.creatorPath !== creatorPath || editorFile(page) !== identity.file)
+            now.connectionGeneration !== connectionGeneration || now.actualVersion !== actualVersion || !sameOptionalPath(now.projectPath, projectPath) ||
+            (now.creatorPath || creatorPath ? !sameInstallation(now.creatorPath, creatorPath) : false) || editorFile(page) !== identity.file)
             throw new Error('读取或应用工具路径期间 Creator 会话已变化，请重新核对');
     }
     return { page, check, identity, identified: Boolean(actualVersion && projectPath) };
@@ -161,14 +163,14 @@ export async function queryAndroidTools(session) {
 
 function recordChange(tool, operation, readback) {
     const path = readback.config?.path ?? '';
-    if (tool.field !== 'sdkPath' || path === operation.previous) return;
+    if (tool.field !== 'sdkPath' || sameOptionalPath(path, operation.previous)) return;
     const revision = (sdkChanges.get(readback.owner)?.revision ?? 0) + 1;
     sdkChanges.set(readback.owner, { path, revision });
 }
 
 function settle(tool, operation, readback) {
     if (!readback || readback.owner !== operation.profileOwner ||
-        (!operation.acknowledged && readback.config?.path !== operation.expected)) return false;
+        (!operation.acknowledged && !samePath(readback.config?.path, operation.expected))) return false;
     if (pending.get(tool.field) === operation) {
         pending.delete(tool.field);
         recordChange(tool, operation, readback);
@@ -184,10 +186,10 @@ function replacesExitedWriter(operation, session, connection) {
     if (old?.state !== 'closed' || old.processState !== 'closed' || old.pid !== prior.pid ||
         now.state !== 'connected' || now.processState !== 'running' || !connection.page || connection.page.isClosed?.() ||
         !Number.isSafeInteger(prior.pid) || prior.pid <= 0 || !Number.isSafeInteger(next.pid) || next.pid <= 0 || prior.pid === next.pid ||
-        !connection.identified || prior.projectPath !== next.projectPath || prior.actualVersion !== next.actualVersion) return false;
-    if (prior.creatorPath && next.creatorPath && prior.creatorPath !== next.creatorPath) return false;
+        !connection.identified || !samePath(prior.projectPath, next.projectPath) || prior.actualVersion !== next.actualVersion) return false;
+    if (prior.creatorPath && next.creatorPath && !sameInstallation(prior.creatorPath, next.creatorPath)) return false;
     return prior.file || next.file ? prior.file === next.file
-        : Boolean(prior.creatorPath && isAbsolute(prior.creatorPath) && prior.creatorPath === next.creatorPath);
+        : Boolean(prior.creatorPath && isAbsolutePath(prior.creatorPath) && sameInstallation(prior.creatorPath, next.creatorPath));
 }
 
 async function settlePending(session, target) {
@@ -205,7 +207,7 @@ async function settlePending(session, target) {
         // This establishes the new baseline only. Never acknowledge the old
         // operation from the new process, even when its path matches.
         const config = readback?.config;
-        if (config !== null && (Array.isArray(config) || typeof config?.path !== 'string' || (config.path && !isAbsolute(config.path)))) return;
+        if (config !== null && (Array.isArray(config) || typeof config?.path !== 'string' || (config.path && !isAbsolutePath(config.path)))) return;
         if (pending.get(tool.field) !== operation || !replacesExitedWriter(operation, session, connection)) return;
         pending.delete(tool.field);
         recordChange(tool, operation, readback);
@@ -223,7 +225,7 @@ export async function readAndroidToolState(session, target) {
     const change = sdkChanges.get(profile?.owner);
     if (!change) return state;
     state.sdkRevision = change.revision;
-    if (change.path !== (profile.config?.path ?? '')) return state;
+    if (!sameOptionalPath(change.path, profile.config?.path ?? '')) return state;
     if (profile.localPath) {
         const runtime = await runtimeReading(connection.page, sdk, change.path, profile.localPath);
         connection.check();
@@ -273,7 +275,7 @@ async function writeToolPath(session, connection, tool) {
     const saved = await readConfig(connection, tool.preference).catch(() => undefined);
     connection.check();
     const confirmed = settle(tool, operation, saved);
-    const error = operation.error || (saved?.config?.path !== tool.path ? 'Creator 未保存所选路径' : undefined);
+    const error = operation.error || (!samePath(saved?.config?.path, tool.path) ? 'Creator 未保存所选路径' : undefined);
     const item = confirmed ? preferenceResult(tool, error ? 'failed' : 'saved', saved, error)
         : toolResult(tool, 'unknown', '', '写入已发起，尚无法确认 Creator 保存的路径');
     if (tool.field === 'sdkPath') Object.assign(item.values, { profileOwner: before.owner, previousPath: operation.previous });
@@ -319,7 +321,7 @@ export async function configureAndroidTools(session, input, inspected) {
             connection.check();
             // A failed write may still have changed Creator's cached SDK.
             const changed = item.values.status === 'failed' && item.values.previousPath !== undefined &&
-                item.values.path !== item.values.previousPath;
+                !sameOptionalPath(item.values.path, item.values.previousPath);
             if (!connection.identified || (!changed && !['saved', 'read'].includes(item.values.status))) continue;
             const runtime = await runtimeReading(connection.page, field, item.values.path, localPath);
             connection.check();
