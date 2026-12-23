@@ -11,7 +11,7 @@ import {
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { copyFile, mkdir, readFile, stat } from "node:fs/promises";
+import { access, copyFile, mkdir, readFile, stat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { recordSchema, taskRefSchema } from "@qa/automation-contracts";
@@ -65,13 +65,26 @@ const openDialog = async (options: Electron.OpenDialogOptions) => {
 async function boot() {
   await app.whenReady();
   const store = new StateStore(app.getPath("userData"));
+  const bundledNode = join(
+    process.resourcesPath,
+    "runtime",
+    process.platform === "win32" ? "node.exe" : "node",
+  );
+  const defaultNodePath =
+    process.env.QA_AUTOMATION_NODE ||
+    (app.isPackaged &&
+    (await access(bundledNode)
+      .then(() => true)
+      .catch(() => false))
+      ? bundledNode
+      : "");
   const settings = new SettingsStore(store.root, {
     pluginsDirectory:
       process.env.QA_PLUGINS_DIR ||
       (app.isPackaged
         ? join(process.resourcesPath, "plugins")
         : resolve(app.getAppPath(), "../plugins")),
-    nodePath: process.env.QA_AUTOMATION_NODE || "",
+    nodePath: defaultNodePath,
   });
   let preferences = settings.defaultValues(),
     settingsError = "";

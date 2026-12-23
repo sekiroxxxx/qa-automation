@@ -401,7 +401,7 @@ for (const scenario of ['oldest', 'middle', 'changed retained', 'API disagrees',
         }))) });
         let reconnects = 0, readsAfterClick = 0;
         const report = await observation.observeBuilder({
-            host: { version: '2.4.12', os: 'darwin', projectPath: project,
+            host: { version: '2.4.12', os: process.platform, projectPath: project,
                 builderUiVersion: 'fixture', builderWebVersion: 'fixture' }, builder,
             view: { root, page: { frames: () => [{ evaluate: async () => ({ invalid: [] }) }] } },
             readCatalog: async () => ({ catalog: { categories: [{ id: platform.categoryId }],

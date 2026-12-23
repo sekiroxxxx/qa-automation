@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
 export const hash = (bytes: string | Uint8Array) =>
@@ -27,7 +27,25 @@ export async function atomicWrite(path: string, bytes: string | Uint8Array) {
   await mkdir(dirname(path), { recursive: true });
   const temp = path + "." + randomUUID() + ".tmp";
   await writeFile(temp, bytes, { flag: "wx" });
-  await rename(temp, path);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(temp, path);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (
+        process.platform === "win32" &&
+        code &&
+        ["EPERM", "EBUSY", "EACCES"].includes(code) &&
+        attempt < 6
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 15 * (attempt + 1)));
+        continue;
+      }
+      await rm(temp, { force: true }).catch(() => {});
+      throw error;
+    }
+  }
 }
 
 export class Serial {

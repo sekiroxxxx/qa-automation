@@ -1,11 +1,39 @@
 import { execFile, spawn } from 'node:child_process';
-import { access, realpath } from 'node:fs/promises';
+import { access, realpath, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
-import { basename, dirname, extname, isAbsolute, join } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, posix } from 'node:path';
 import { promisify } from 'node:util';
 import { cdpArgs, findCdpEndpoint, LaunchError, remaining, waitFor, withDeadline } from './common.mjs';
 
 const exec = promisify(execFile);
+
+export function normalizePath(value) {
+  if (typeof value !== 'string' || !value) return '';
+  return posix.normalize(value).replace(/\/+$/, '') || '/';
+}
+
+export function samePath(left, right) {
+  return Boolean(left && right && normalizePath(left) === normalizePath(right));
+}
+
+export function canonicalAppPath(input) {
+  if (typeof input !== 'string' || !input) return '';
+  if (posix.extname(input) !== '.app' && posix.basename(posix.dirname(input)) === 'MacOS' && posix.basename(posix.dirname(posix.dirname(input))) === 'Contents') {
+    return posix.dirname(posix.dirname(posix.dirname(input)));
+  }
+  return input;
+}
+
+export async function resolveInstallationPath(input, label = '安装') {
+  if (typeof input !== 'string' || !isAbsolute(input)) throw new LaunchError('installation', '请选择' + label + '的完整路径');
+  const resolved = await realpath(input);
+  const info = await stat(resolved);
+  if (info.isDirectory()) return resolved;
+  if (info.isFile() && basename(dirname(resolved)) === 'MacOS' && basename(dirname(dirname(resolved))) === 'Contents') {
+    return resolved;
+  }
+  throw new LaunchError('installation', label + '需要是 .app 目录或其 Contents/MacOS 可执行文件');
+}
 
 export async function readApp(input, kind) {
   if (process.platform !== 'darwin') throw new LaunchError('installation', '当前接入模块支持 macOS');

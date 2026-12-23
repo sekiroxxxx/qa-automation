@@ -18,10 +18,14 @@ async function assertSamePath(actual, expected) {
 
 async function checkCreatorSource(app, catalog, directory, creator) {
   assert.deepEqual(
-    catalog.plugins.map((p) => [p.id, p.version]),
+    catalog.plugins
+      .filter((p) => p.id === creator.id)
+      .map((p) => [p.id, p.version]),
     [[creator.id, creator.version]],
   );
-  const build = catalog.plugins[0].chains.find((c) => c.id === "build");
+  const build = catalog.plugins
+    .find((p) => p.id === creator.id)
+    .chains.find((c) => c.id === "build");
   assert.ok(
     build?.supportsPrepareCases &&
       build.supportsAutomaticBuild &&
@@ -69,6 +73,8 @@ export async function checkPackagedLaunch({
   executablePath,
   resources,
   creator,
+  bundled = creator ? [creator] : [],
+  bundledNode,
 }) {
   const bundled = join(resources, "plugins");
   const launches = [];
@@ -112,7 +118,20 @@ export async function checkPackagedLaunch({
       }));
       await assertSamePath(settings.dataPath, env.QA_DATA_DIR);
       await assertSamePath(settings.pluginsDirectory, directory);
-      assert.equal(settings.nodePath, "");
+      if (bundledNode)
+        await assertSamePath(
+          settings.nodePath,
+          join(
+            resources,
+            "runtime",
+            process.platform === "win32" ? "node.exe" : "node",
+          ),
+        );
+      else assert.equal(settings.nodePath, "");
+      assert.deepEqual(
+        catalog.plugins.map((p) => p.id).sort(),
+        bundled.map((p) => p.id).sort(),
+      );
       assert.deepEqual(catalog.errors, []);
       const evidence = {
         scenario,
@@ -135,7 +154,10 @@ export async function checkPackagedLaunch({
         }
         launches.push({ ...evidence, ...loaded });
       } else {
-        assert.deepEqual(catalog.plugins, []);
+        assert.equal(
+          catalog.plugins.some((p) => p.id === "creator-build"),
+          false,
+        );
         launches.push(evidence);
       }
 

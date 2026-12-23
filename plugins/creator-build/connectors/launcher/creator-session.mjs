@@ -17,19 +17,29 @@ export function pagePath(url, appPath, windows = process.platform === 'win32') {
   } catch { return ''; }
 }
 
-function creatorPage(url, app) {
-  const file = pagePath(url, app.appPath);
+function creatorPage(url, app, windows = process.platform === 'win32') {
+  const file = pagePath(url, app.appPath, windows);
   return app.version.startsWith('2.')
     ? file.endsWith('/editor/index.html')
     : file.endsWith('/static/windows/main.html');
 }
 
+function panelPath(app, windows) {
+  const paths = windows ? win32 : posix;
+  const resources = app.resourcesPath ?? paths.join(app.appPath, windows ? 'resources' : 'Contents/Resources');
+  return paths.join(resources, 'static', 'window.html');
+}
+
 // Only the editor and detached Builder renderer paths are eligible.
-export function observedCreatorPage(url, app) {
-  const file = pagePath(url, app.appPath);
-  if (creatorPage(url, app)) return true;
-  if (app.version.startsWith('2.')) return file === posix.join(app.appPath, 'Contents/Resources/static/window.html');
-  if (process.platform !== 'darwin') return file.endsWith('/static/windows/sub.html');
+export function observedCreatorPage(url, app, windows = process.platform === 'win32') {
+  const file = pagePath(url, app.appPath, windows);
+  if (!file) return false;
+  if (creatorPage(url, app, windows)) return true;
+  if (app.version.startsWith('2.')) {
+    const paths = windows ? win32 : posix;
+    return paths.relative(panelPath(app, windows), file) === '';
+  }
+  if (windows) return file.endsWith('/static/windows/sub.html');
   return file === posix.join(app.appPath, 'Contents/Resources/app.asar/node_modules/@editor/creator/static/windows/sub.html');
 }
 
@@ -223,7 +233,7 @@ export function creatorSession(host, owner, app, project, target, observer, temp
   const observation = windowObservation(url => observedCreatorPage(url, app), {
     childFrames: major === '2',
     entries: page => [page.url().split(/[?#]/)[0], major === '2'
-      ? pathToFileURL(posix.join(app.appPath, 'Contents/Resources/static/window.html')).href
+      ? pathToFileURL(panelPath(app, process.platform === 'win32')).href
       : new URL('sub.html', page.url()).href],
   });
   const connected = () => connection?.verified && connection.browser.isConnected?.() !== false && !connection.page?.isClosed?.();
@@ -426,7 +436,7 @@ export function creatorSession(host, owner, app, project, target, observer, temp
         } catch (error) { throw failure(error); }
       });
     },
-    close({ timeoutMs = 10000, requireSafe = false } = {}) {
+    close({ timeoutMs = process.platform === 'win32' ? 20000 : 10000, requireSafe = false } = {}) {
       return exclusive(async () => {
         if (terminal === 'closed') return snapshot();
         assertCanControl();

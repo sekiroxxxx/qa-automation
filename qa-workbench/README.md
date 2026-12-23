@@ -43,12 +43,16 @@ npm run package:trial
 npm run test:packaged -- path/to/workbench.zip --expect-empty
 ```
 
-Mac Apple 芯片还支持 Creator 配套包。
+macOS 和 Windows 均可在对应系统上构建 Creator 配套包。
 
 ```sh
 npm run package:trial -- --bundle-plugins creator-build
+# 同时内置当前平台 Node.js
+npm run package:trial:bundled
 npm run test:packaged -- path/to/with-creator.zip --expect-creator
 ```
+
+可用 `--bundle-node [path]` 指定对应平台的 Node.js，省略路径时使用当前 Node.js。Windows 内置运行时位于 `resources/runtime/node.exe`，macOS 位于应用的 `Contents/Resources/runtime/node`。已有设置优先。
 
 用生成的 ZIP 实际路径替换示例路径。打包在独立暂存目录安装依赖并重新构建。独立包不附执行器。配套包包含 Creator 执行器、连接器、共享存储和运行依赖。使用本地 Electron 缓存时，可将 `QA_ELECTRON_ZIP_DIR` 指向锁定版本 ZIP 所在目录，组包时核对校验值。
 

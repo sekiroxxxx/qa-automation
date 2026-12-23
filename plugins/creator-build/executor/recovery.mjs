@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import fields from './core/configuration/case-fields.js';
-import { processes } from '../connectors/launcher/macos.mjs';
+import { processes } from '../connectors/launcher/host.mjs';
 import { projectIdentity } from '../connectors/launcher/project.mjs';
 import digest from './core/content-digest.js';
 import { isDeepStrictEqual } from 'node:util';

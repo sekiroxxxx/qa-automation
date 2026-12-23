@@ -1,3 +1,4 @@
+import { sameInstallation, samePath } from '../connectors/launcher/host.mjs';
 import { readdirSync, readFileSync } from 'node:fs';
 import { readFile, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join } from 'node:path';
@@ -205,8 +206,8 @@ export function projectCreationActions({ dataDirectory, sessions, exclusive }) {
         async receipt(id, target) {
             const record = await read(id);
             const receipt = record?.status === 'created' && record.receipt;
-            if (!receipt || receipt.projectPath !== target.projectPath || receipt.creatorPath !== target.creatorPath ||
-                receipt.dashboardPath !== target.dashboardPath || receipt.version !== target.version)
+            if (!receipt || !samePath(receipt.projectPath, target.projectPath) || !sameInstallation(receipt.creatorPath, target.creatorPath) ||
+                !sameInstallation(receipt.dashboardPath, target.dashboardPath) || receipt.version !== target.version)
                 throw new Error('建项回执与本轮 Dashboard、Creator 安装、版本或工程路径不一致');
             if (receipt.directoryIdentity && await projectIdentity(receipt.projectPath) !== receipt.directoryIdentity)
                 throw new Error('原工程已被替换，不能继续使用旧建项回执');

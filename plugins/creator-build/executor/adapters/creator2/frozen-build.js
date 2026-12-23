@@ -15,12 +15,27 @@ function nativePhase(task) {
     return compile ? { stage: 'compile', state: task.compile?.status || 'waiting' } : { stage: 'build', state: task.status };
 }
 
+const sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
+
+function readJsonFileSync(file) {
+    for (let attempt = 0; ; attempt++) {
+        try {
+            return JSON.parse(readFileSync(file, 'utf8'));
+        } catch (error) {
+            const transient = process.platform === 'win32' && (error instanceof SyntaxError
+                || ['EBUSY', 'EPERM', 'EACCES'].includes(error.code));
+            if (!transient || attempt >= 5) throw error;
+            Atomics.wait(sleepBuffer, 0, 0, 20 * (attempt + 1));
+        }
+    }
+}
+
 function readNative(project, apiCount, aliases = {}) {
     const filename = join(project, 'local', 'builder.json');
     let profile;
     try {
         if (lstatSync(filename).isSymbolicLink()) throw new Error('BUILD_TASK_STORAGE_SYMLINK');
-        profile = JSON.parse(readFileSync(filename, 'utf8'));
+        profile = readJsonFileSync(filename);
     } catch (error) {
         if (error.code !== 'ENOENT') throw error;
         profile = {};

@@ -3,17 +3,18 @@ import { EventEmitter } from 'node:events';
 import { lstatSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import { mock, test } from 'node:test';
 import * as playwright from 'playwright-core';
 import { cdpArgs, LaunchError } from '../common.mjs';
-import * as mac from '../macos.mjs';
+import * as hostModule from '../host.mjs';
 
 let machine;
-mock.module(new URL('../macos.mjs', import.meta.url), {
+mock.module(new URL('../host.mjs', import.meta.url), {
   namedExports: {
-    ...mac,
+    ...hostModule,
     readApp: (file, kind) => machine.readApp(file, kind),
     processes: async () => machine.processTable,
     spawnWithCdp: (executable, args) => machine.spawn(executable, args),
@@ -65,8 +66,8 @@ async function fixture(t) {
   };
   const install = value => [dash, two, three].find(x => x.executable === value);
   const endpoint = pid => 'http://127.0.0.1:' + (31000 + pid);
-  const target = p => p === dash ? new URL('file://' + p.appPath + '/dashboard-render/static/html/main.html#window').href
-    : new URL('file://' + p.appPath + (p === two ? '/editor/index.html' : '/static/windows/main.html')).href;
+  const target = p => p === dash ? pathToFileURL(join(p.appPath, 'dashboard-render/static/html/main.html')).href + '#window'
+    : pathToFileURL(join(p.appPath, p === two ? 'editor/index.html' : 'static/windows/main.html')).href;
 
   async function addProcess(p, parent, args, projectPath) {
     const pid = ++nextPid;
@@ -192,7 +193,11 @@ async function fixture(t) {
         events.push(['ipc', channel, ...args]);
         return { callback(cb) {
           if (channel === 'lib-editor:query') cb(null, { installed: records() });
-          else if (channel === 'lib-editor:add') { registeredEditors.add(args[0]); cb(null); }
+          else if (channel === 'lib-editor:add') {
+            const selected = [two, three, dash].find(p => args[0] === p.appPath || args[0] === p.executable);
+            registeredEditors.add(selected?.appPath || args[0]);
+            cb(null);
+          }
           else if (channel === 'lib-project:queryAll')
             cb(null, [...registeredProjects].map(([path, version]) => ({ path, version })));
           else if (channel === 'lib-project:add') { registeredProjects.set(args[0], args[1].version); cb(null, []); }
@@ -233,7 +238,7 @@ async function fixture(t) {
     const dashboardRender = join(dash.resourcesPath, 'cocos.asar/dashboard-render/dist');
     scope.require = name => ({
       '@base/electron-base-ipc': ipc, '@base/electron-profile': { load: () => profile },
-      fs: { realpathSync: p => p, lstatSync, statSync }, path: { isAbsolute, join, relative, sep },
+      fs: { realpathSync: p => p, lstatSync, statSync }, path: { basename, dirname, isAbsolute, join, relative, sep },
       [join(dashboardRender, 'vue-component/license/license')]: { default: () => true },
       [join(dashboardRender, 'editor-plugins/config')]: { IProducts: { Creator: 'creator' } },
     })[name];

@@ -1,16 +1,23 @@
 import { randomUUID } from 'node:crypto';
 import { Lifecycle, separate, assertInteractive, localConfiguration, windowEffect } from './lifecycle.mjs';
-import { processes, readApp } from '../connectors/launcher/macos.mjs';
 import { dashboardReceipt } from '../connectors/launcher/dashboard-ownership.mjs';
 import { startCreator, startDashboard } from '../connectors/launcher/index.mjs';
+import { processes, readApp, canonicalAppPath, normalizePath, sameInstallation } from '../connectors/launcher/host.mjs';
 import { assertBuilderIdle } from './index.mjs';
 import { checkRecovery, checkHistorical } from './recovery.mjs';
 import { SessionRegistry } from './session-registry.mjs';
 import { SessionActions } from './session-actions.mjs';
 import history from './core/evidence/history-checks.js';
 
-const installationKey = item => JSON.stringify([item.launchMode, item.creatorPath, item.version, item.projectPath, item.dashboardPath,
-    item.creationReceiptId]);
+const appKey = path => normalizePath(canonicalAppPath(path));
+const installationKey = item => JSON.stringify([
+    item.launchMode,
+    appKey(item.creatorPath),
+    item.version,
+    normalizePath(item.projectPath),
+    item.dashboardPath ? appKey(item.dashboardPath) : undefined,
+    item.creationReceiptId,
+]);
 export const activeQueueReason = 'Builder 队列有在途任务，请在任务结束后重试';
 
 const windowReasons = new Map([
@@ -455,7 +462,7 @@ export class CreatorSessions {
                 if (!['closed','handed-off'].includes(owned.status().state) && !separate(owned.project, destination))
                     throw new Error('建项目录与当前 Creator 工程重叠');
         }
-        if (operation === 'query' && (destination === this.dashboardPath || this.detachedDashboards.has(destination))) return;
+        if (operation === 'query' && (sameInstallation(destination, this.dashboardPath) || this.detachedDashboards.has(appKey(destination)))) return;
         for (const pending of [...this.lifecycle.holds.values()]) {
             if (!this.lifecycle.conflicts(pending, targets, operation)) continue;
             await this.reconcile(pending);
@@ -548,8 +555,8 @@ export class CreatorSessions {
     }
 
     async refreshDashboard(path, query = false) {
-        const active = this.dashboardPath === path;
-        const parked = this.detachedDashboards.get(path);
+        const active = sameInstallation(this.dashboardPath, path);
+        const parked = this.detachedDashboards.get(appKey(path));
         const dashboard = active ? this.dashboard : parked?.dashboard;
         if (!dashboard?.ensureConnected) return;
         let state;
@@ -564,11 +571,11 @@ export class CreatorSessions {
         if (state === 'closed') {
             await dashboard.retire?.();
             if (active) this.dashboard = this.dashboardPath = undefined;
-            this.detachedDashboards.delete(path);
+            this.detachedDashboards.delete(appKey(path));
             if (!query && dashboard.pendingOperation) throw new Error('Dashboard 已退出，请核对上一条建项或启动请求');
         } else if (!active) {
             if (this.dashboard) await this.finishDashboard(true);
-            this.detachedDashboards.delete(path);
+            this.detachedDashboards.delete(appKey(path));
             this.dashboard = dashboard;
             this.dashboardPath = path;
             this.keepDashboard = parked.keepDashboard;
@@ -576,12 +583,12 @@ export class CreatorSessions {
     }
 
     async dashboardProof(path, requestId) {
-        const existing = this.dashboardPath === path ? this.dashboard : this.detachedDashboards.get(path)?.dashboard;
+        const existing = sameInstallation(this.dashboardPath, path) ? this.dashboard : this.detachedDashboards.get(appKey(path))?.dashboard;
         if (existing) {
             if (await existing.ensureConnected?.() === 'closed') {
                 await existing.retire?.();
                 if (this.dashboard === existing) this.dashboard = this.dashboardPath = undefined;
-                this.detachedDashboards.delete(path);
+                this.detachedDashboards.delete(appKey(path));
                 this.changed(undefined, path);
                 return;
             }
@@ -594,13 +601,13 @@ export class CreatorSessions {
         // Reattachment can inspect the original renderer, never start another instance.
         const dashboard = await this.startDashboard({ dashboardPath: path, timeoutMs: 15000,
             dataDirectory: this.dataDirectory, inspectOnly: true });
-        this.detachedDashboards.set(path, { dashboard, keepDashboard: true });
+        this.detachedDashboards.set(appKey(path), { dashboard, keepDashboard: true });
         return dashboard.reconcileOperation?.(requestId);
     }
 
     async dashboardFor(path, operation = 'execute', destination, signal) {
         await this.checkAdmission(operation, operation === 'query' ? path : destination);
-        if (this.dashboard && this.dashboardPath !== path) await this.finishDashboard(true);
+        if (this.dashboard && !sameInstallation(this.dashboardPath, path)) await this.finishDashboard(true);
         await this.refreshDashboard(path, operation === 'query');
         if (!this.dashboard) {
             try { this.dashboard = await this.startDashboard({ dashboardPath: path, timeoutMs: 120000, dataDirectory: this.dataDirectory, signal }); }
@@ -625,7 +632,7 @@ export class CreatorSessions {
         const detach = preserve || this.keepDashboard || this.pending || dashboard.pendingOperation || dashboard.borrowed;
         const result = detach ? await dashboard.disconnect() : await dashboard.close();
         if (detach && dashboard.ensureConnected)
-            this.detachedDashboards.set(this.dashboardPath, { dashboard, keepDashboard: this.keepDashboard });
+            this.detachedDashboards.set(appKey(this.dashboardPath), { dashboard, keepDashboard: this.keepDashboard });
         this.dashboard = undefined;
         this.dashboardPath = undefined;
         return { pid: dashboard.pid, state: detach ? 'disconnected' : result?.state ?? 'closed' };

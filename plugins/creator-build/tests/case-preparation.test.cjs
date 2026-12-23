@@ -44,7 +44,7 @@ async function coldSudForm({ finishOnPoll, holdAction, submitOnPoll, withRendere
             ] };
         },
     } };
-    const nativeRequire = () => path;
+    const nativeRequire = () => path.posix;
     nativeRequire.cache = { '/builder/host/index.js': { exports: { methods: { 'change-debug-mode'() {} } } } };
     const surface = { filter() { return this; }, first() { return this; }, async waitFor() {} };
     const root = { locator: () => surface, async evaluate(fn, args) {

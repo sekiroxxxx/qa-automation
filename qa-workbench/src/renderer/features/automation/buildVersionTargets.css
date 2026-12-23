@@ -42,7 +42,7 @@
 }
 .build-version-facts > div {
   display: grid;
-  grid-template-columns: 4.6em minmax(0, 1fr);
+  grid-template-columns: 6.5em minmax(0, 1fr);
   gap: 5px;
 }
 .build-version-facts dt {

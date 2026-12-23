@@ -343,7 +343,7 @@ test('a newly registered platform generates fields from the Builder model and re
         },
     };
     const session = {
-        host: { version: '3.8.7', os: 'darwin', builderUiVersion: 'test', builderWebVersion: 'test', projectPath },
+        host: { version: '3.8.7', os: process.platform, builderUiVersion: 'test', builderWebVersion: 'test', projectPath },
         builder: {
             getSupportedPlatforms: async () => platforms.map(row => row.id),
             getPlatformBuildSchema: async id => schemaFor(id),

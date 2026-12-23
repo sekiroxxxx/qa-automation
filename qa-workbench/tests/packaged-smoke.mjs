@@ -85,15 +85,47 @@ try {
   await access(join(directory, "使用说明.md"));
   const plugins = join(resources, "plugins");
   const bundled = build.bundledPlugins ?? [];
-  const creator = bundled.length > 0;
-  if (values["expect-creator"] || values["expect-empty"])
-    assert.equal(creator, !!values["expect-creator"], "交付包类型不符");
-  const expected = creator ? ["creator-build"] : [];
-  assert.deepEqual(
-    bundled.map((p) => p.id),
-    expected,
-  );
-  assert.deepEqual(await readdir(plugins), expected);
+  const creator = bundled.find((entry) => entry.id === "creator-build");
+  if (values["expect-creator"]) assert.ok(creator, "缺少 Creator 执行器");
+  if (values["expect-empty"]) assert.equal(bundled.length, 0, "交付包类型不符");
+  const expected = bundled.map((p) => p.id).sort();
+  assert.deepEqual((await readdir(plugins)).sort(), expected);
+  const links = (
+    await readdir(resources, { recursive: true, withFileTypes: true })
+  ).filter((e) => e.isSymbolicLink());
+  assert.deepEqual(links, [], "交付包 resources 下不应包含符号链接");
+  for (const info of bundled) {
+    const dir = join(plugins, info.id);
+    const manifest = await readJson(join(dir, "qa-plugin.json"));
+    assert.equal(manifest.id, info.id);
+    assert.equal(manifest.entry, info.entry);
+    await access(join(dir, info.entry));
+    assert.equal(
+      (await readJson(join(dir, "package.json"))).version,
+      info.version,
+    );
+    assert.equal(await treeDigest(dir), info.filesSha256);
+  }
+  const runtime = build.bundledNode;
+  if (runtime) {
+    const binary = platform === "win32" ? "node.exe" : "node";
+    assert.equal(runtime.executable, `resources/runtime/${binary}`);
+    const node = join(resources, "runtime", binary);
+    // Only execute a bundled runtime when launch was explicitly requested.
+    if (platform === "win32")
+      assert.equal(
+        createHash("sha256")
+          .update(await readFile(node))
+          .digest("hex"),
+        runtime.sha256,
+      );
+    await access(node);
+    if (values.launch)
+      assert.equal(
+        execFileSync(node, ["-v"], { encoding: "utf8" }).trim(),
+        runtime.version,
+      );
+  }
   const contract = join(resources, "app/node_modules/@qa/automation-contracts");
   if (build.contractDistSha256 || creator) {
     assert.equal(
@@ -103,21 +135,10 @@ try {
     await access(join(contract, "dist/coordination.js"));
   }
   if (creator) {
-    assert.equal(platform, "darwin");
-    assert.equal(arch, "arm64");
-    const [info] = bundled;
+    const info = creator;
     const root = join(plugins, info.id);
     assert.ok(typeof info.version === "string" && info.version.length > 0);
     assert.equal(info.entry, "plugin/index.mjs");
-    assert.deepEqual(await readJson(join(root, "qa-plugin.json")), {
-      id: info.id,
-      entry: info.entry,
-    });
-    assert.equal(
-      (await readJson(join(root, "package.json"))).version,
-      info.version,
-    );
-    await access(join(root, info.entry));
     const lock = await readJson(join(root, "package-lock.json"));
     const pw = await readJson(
       join(root, "node_modules/playwright-core/package.json"),
@@ -128,12 +149,15 @@ try {
     );
     assert.equal(pw.version, info.dependencies["playwright-core"]);
     assert.equal(await treeDigest(root, true), info.inputsSha256);
-    assert.equal(await treeDigest(root), info.filesSha256);
+
     for (const file of [
       "executor/index.mjs",
       "connectors/launcher/index.mjs",
       "connectors/launcher/dashboard-ownership.mjs",
       "connectors/launcher/observed-controls.mjs",
+      ...(platform === "win32"
+        ? ["connectors/launcher/host.mjs", "connectors/launcher/windows.mjs"]
+        : []),
     ])
       await access(join(root, file));
   }
@@ -168,7 +192,9 @@ try {
       root,
       executablePath,
       resources,
-      creator: bundled[0],
+      creator,
+      bundled,
+      bundledNode: runtime,
     });
   }
   console.log(
@@ -177,6 +203,7 @@ try {
       sha256,
       checksum: recorded === undefined ? "not-provided" : "matched",
       bundledPlugins: bundled,
+      bundledNode: runtime,
       contractDistSha256: build.contractDistSha256,
       platform,
       arch,

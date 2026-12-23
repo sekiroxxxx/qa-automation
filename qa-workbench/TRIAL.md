@@ -1,6 +1,6 @@
 # QA 工作台 · 独立包
 
-本包不含执行器。需要直接试用 Creator 的 Mac Apple 芯片用户，建议使用带 creator-build 的配套包。
+本包不含执行器。需要直接试用 Creator 的 macOS 和 Windows 用户，建议使用带 creator-build 的配套包。
 
 1. 完整解压 ZIP，退出旧工作台，打开 QA Workbench.app 或 QA-Workbench.exe。
 2. 当前工作区只开放 Creator 构建。首次使用独立包时，看到「无法加载 Creator 测试执行器」属于未配置状态。点击「选择执行器目录」，选择包含可信 creator-build 子目录的上级目录，确认加载。已配置过的机器会沿用所保存的目录。

@@ -3,13 +3,19 @@ import { dashboardDriver } from './dashboard.mjs';
 import { connectBrowser, creatorSession, pagePath, pages, reportStatus } from './creator-session.mjs';
 import { assertProjectAvailable, assertProjectCreationAllowed, creationDestination, lookupGiTemplate, projectIdentity, readProject } from './project.mjs';
 import { LaunchError, checkStop, deadline, remaining, waitFor, withDeadline } from './common.mjs';
-import * as host from './macos.mjs';
+import * as host from './host.mjs';
+
+function spawnedProcess(result) {
+  return typeof result === 'object' && result !== null
+    ? { pid: result.pid, parent: result.parent ?? process.pid }
+    : { pid: result, parent: process.pid };
+}
 
 async function launchDirect(app, { project, projectFlag }, until, signal) {
   assertProjectAvailable(host, await host.processes(), app, project);
   remaining(until, 'startup');
   checkStop(signal, 'startup');
-  const pid = await host.spawnWithCdp(app.executable, [projectFlag, project], project);
+  const { pid } = spawnedProcess(await host.spawnWithCdp(app.executable, [projectFlag, project], project));
   try {
     return await waitFor(async () => {
       const current = (await host.processes()).find(entry => entry.pid === pid);
@@ -64,7 +70,7 @@ async function openVersion(options, dashboard, receipt) {
     const directoryIdentity = await projectIdentity(prepared.project);
     if (receipt?.directoryIdentity && receipt.directoryIdentity !== directoryIdentity)
       throw new LaunchError('project', '建项回执对应的原工程已被替换');
-    if (receipt && (receipt.projectPath !== prepared.project || receipt.creatorPath !== app.appPath || receipt.version !== app.version))
+    if (receipt && (!host.samePath(receipt.projectPath, prepared.project) || !host.sameInstallation(receipt.creatorPath, app.appPath) || receipt.version !== app.version))
       throw new LaunchError('project', '工程创建回执与所选安装版本或工程路径不一致');
     target.projectPath = prepared.project;
     reportStatus(onStatus, { ...target, state: 'starting' });
@@ -100,10 +106,10 @@ export async function startCreator(options) {
   return openVersion(options);
 }
 
-async function readDashboardOwner(host, pid, app, until) {
+async function readDashboardOwner(host, pid, parent, app, until) {
   const current = (await withDeadline(host.processes, until, 'dashboard-identity')).find(entry => entry.pid === pid);
   if (!current) return null;
-  if (!current.startedAt || current.parent !== process.pid || !host.isExecutable(current, app.executable))
+  if (!current.startedAt || current.parent !== parent || !host.isExecutable(current, app.executable))
     throw new LaunchError('dashboard-identity', 'Dashboard 进程归属无法确认');
   return current;
 }
@@ -129,8 +135,9 @@ export async function connectDashboard({ dashboardPath, timeoutMs, dataDirectory
       if (inspectOnly) throw new LaunchError('dashboard-identity', '只读核对未找到可信的原 Dashboard');
       await assertDashboardStopped(host, app);
       checkStop(signal, 'startup');
-      pid = await host.spawnWithCdp(app.executable, []);
-      owner = await readDashboardOwner(host, pid, app, until);
+      const launched = spawnedProcess(await host.spawnWithCdp(app.executable, []));
+      pid = launched.pid;
+      owner = await readDashboardOwner(host, pid, launched.parent, app, until);
     }
     if (!owner) throw new LaunchError('startup', 'Dashboard 在接入前退出');
     await control.bind(owner);
@@ -259,7 +266,7 @@ export async function connectDashboard({ dashboardPath, timeoutMs, dataDirectory
         const until = deadline(requestTimeout ?? timeoutMs);
         const [local, gi] = await Promise.allSettled([
           driver.request({
-            action: 'hello-world-template', appPath: selected.appPath, resourcesPath: selected.resourcesPath,
+            action: 'hello-world-template', appPath: selected.appPath, executable: selected.executable, resourcesPath: selected.resourcesPath,
             version: selected.version,
           }, until, 'project-template'),
           lookupGiTemplate(selected.version, until),
@@ -299,7 +306,7 @@ export async function connectDashboard({ dashboardPath, timeoutMs, dataDirectory
         });
       },
       async openCreatedProject(options, receipt) {
-        if (receipt?.dashboardPath !== app.appPath)
+        if (!receipt || !host.sameInstallation(receipt.dashboardPath, app.appPath))
           throw new LaunchError('project', '工程创建回执与所选 Dashboard 不一致');
         return openVersion({ ...options, timeoutMs: options.timeoutMs ?? timeoutMs }, driver, receipt);
       },
@@ -309,7 +316,7 @@ export async function connectDashboard({ dashboardPath, timeoutMs, dataDirectory
         }, driver);
       },
       disconnect: () => driver.serial(() => detach(deadline(10000)), { closing: true }),
-      close({ timeoutMs = 10000 } = {}) {
+      close({ timeoutMs = process.platform === 'win32' ? 20000 : 10000 } = {}) {
         return driver.serial(async () => {
           if (borrowed) throw new LaunchError('dashboard-close', '重新接入的 Dashboard 仅供使用，保留原窗口');
           const until = deadline(timeoutMs);

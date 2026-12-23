@@ -6,6 +6,7 @@ import { chainId, definitionFor, normalizeTarget, pluginId } from './cases.mjs';
 import { writeJson } from '../shared/json.mjs';
 import { assertProjectCreationAllowed } from '../connectors/launcher/project.mjs';
 import verificationRules from '../executor/core/evidence/artifact-verification.js';
+import { resolveInstallationPath, sameInstallation, samePath } from '../connectors/launcher/host.mjs';
 import agc from '../executor/core/configuration/agc-material.js';
 
 const groupingRevision = 'current-configuration-per-platform-v1';
@@ -61,9 +62,9 @@ export async function previewAutomaticBuild(request, projectCreation) {
                     || !/^[23]\.\d+\.\d+(?:[-+].*)?$/.test(row.version)) throw new Error('请选择 Dashboard 中具体的 Creator 2.x 或 3.x 版本');
                 if (row.platformIds !== undefined && (!Array.isArray(row.platformIds) || row.platformIds.length))
                     throw new Error('自动构建覆盖全部实际平台，请清空单项平台选择');
-                const dashboardPath = await directory(row.dashboardPath, 'Dashboard 安装');
-                const creatorPath = await directory(row.creatorPath, 'Creator 安装');
-                if (dashboard && dashboard !== dashboardPath) throw new Error('一轮自动队列需要使用同一个 Dashboard 安装');
+                const dashboardPath = await resolveInstallationPath(row.dashboardPath, 'Dashboard 安装');
+                const creatorPath = await resolveInstallationPath(row.creatorPath, 'Creator 安装');
+                if (dashboard && !sameInstallation(dashboard, dashboardPath)) throw new Error('一轮自动队列需要使用同一个 Dashboard 安装');
                 dashboard = dashboardPath;
                 const installation = { launchMode: 'dashboard', dashboardPath, creatorPath, version: row.version,
                     platformIds: [], ...automaticMaterial(target, row, diagnostic) };
@@ -127,7 +128,7 @@ export async function resolveAutomaticTarget(item, row, projectCreation, checkpo
             outcome: ['blocked', 'stopped'].includes(created.status) ? created.status : 'unknown',
         });
     row.creationReceiptId = created.creationReceiptId;
-    if (created.projectPath !== target.projectPath || created.version !== target.version || !validId(created.creationReceiptId)) {
+    if (!samePath(created.projectPath, target.projectPath) || created.version !== target.version || !validId(created.creationReceiptId)) {
         row.observedProjectPath = created.projectPath;
         throw Object.assign(new Error('建项回执与确认的工程路径或 Creator 版本不一致'), { outcome: 'unknown' });
     }

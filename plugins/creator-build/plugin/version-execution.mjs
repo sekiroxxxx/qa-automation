@@ -2,6 +2,7 @@ import { executeGroups } from './group-execution.mjs';
 import { collectEvidence } from './diagnostics.mjs';
 import { connectionEvidence, executionEvidence } from '../executor/recovery.mjs';
 import { registerAutomaticDiscovery, resolveAutomaticTarget } from './automatic-build.mjs';
+import { samePath } from '../connectors/launcher/host.mjs';
 
 function placeResult(row, status) {
     if (!status) return;
@@ -62,7 +63,7 @@ export async function executeVersions(state, plan, sessions, artifacts, checkpoi
             task.phase = { id: 'connecting', label: '接入 Creator ' + target.version };
             session = await sessions.acquire(target, task.id, { targetItemId, retainWindow: !automatic, signal: abort.signal });
             const status = session.status();
-            if (status.state !== 'connected' || status.actualVersion !== target.version || status.projectPath !== target.projectPath) {
+            if (status.state !== 'connected' || status.actualVersion !== target.version || !samePath(status.projectPath, target.projectPath)) {
                 if (automatic) {
                     row.observedProjectPath = status.projectPath;
                     row.actualVersion = status.actualVersion;

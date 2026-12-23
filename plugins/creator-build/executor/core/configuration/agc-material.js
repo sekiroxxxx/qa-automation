@@ -4,6 +4,16 @@ const { createHash } = require('node:crypto');
 const { lstat, readFile, realpath } = require('node:fs/promises');
 const { accessSync, constants, statSync } = require('node:fs');
 const { dirname, extname, isAbsolute, join, resolve } = require('node:path');
+const { fileURLToPath } = require('node:url');
+
+function sameLocalPath(left, right) {
+    if (typeof left !== 'string' || typeof right !== 'string' || !left || !right) return false;
+    const a = resolve(left);
+    const b = resolve(right);
+    return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+const isJsonPath = value => extname(value).toLowerCase() === '.json';
 
 const agcConfigField = 'packages.huawei-agc.serviceConfigPath';
 const agcPlatform = 'huawei-agc';
@@ -17,19 +27,22 @@ function problem(code, message, status = 'blocked') {
 
 function resolveAgcPath(value, projectPath) {
     if (value.startsWith('project://') && projectPath) return resolve(projectPath, value.slice('project://'.length));
-    if (value.startsWith('file://')) return value.slice('file://'.length);
+    if (value.startsWith('file://')) {
+        try { return fileURLToPath(value); }
+        catch { return value.slice('file://'.length); }
+    }
     return value;
 }
 
 function selectAgcMaterial({ legacy, supplied, replaceExisting = false, projectPath }) {
     const hasSupplied = supplied !== undefined && supplied !== '';
-    const issue = (hasSupplied && (typeof supplied !== 'string' || !isAbsolute(supplied) || extname(supplied) !== '.json'))
+    const issue = (hasSupplied && (typeof supplied !== 'string' || !isAbsolute(supplied) || !isJsonPath(supplied)))
         || (hasSupplied || legacy) && typeof replaceExisting !== 'boolean'
         ? 'AGC 材料需要完整本机 JSON 路径，替换选项需为布尔值' : undefined;
     if (legacy) {
         if (issue || typeof legacy.target !== 'string' || !legacy.target) throw new Error(issue || '旧用例没有指定 AGC 材料');
         const sourcePath = resolveAgcPath(legacy.target, projectPath);
-        if (hasSupplied && resolve(supplied) !== sourcePath)
+        if (hasSupplied && !sameLocalPath(supplied, sourcePath))
             throw new Error('本轮 AGC 材料与旧用例中保存的文件不同');
         return { sourcePath, replaceExisting, required: true };
     }
@@ -43,7 +56,7 @@ function previewAgcMaterial(material) {
         issue = '旧用例指定的 AGC 文件路径无效';
     if (!issue && isAbsolute(material.sourcePath)) {
         try {
-            if (extname(material.sourcePath) !== '.json' || !statSync(material.sourcePath).isFile()) throw new Error();
+            if (!isJsonPath(material.sourcePath) || !statSync(material.sourcePath).isFile()) throw new Error();
             accessSync(material.sourcePath, constants.R_OK);
         } catch {
             issue = 'AGC 补充文件不是可读取的本机 JSON 文件';
@@ -71,7 +84,7 @@ async function prepareAgcMaterial({ projectPath, platformId, material, state: re
     if (material.issue) return unavailable(material.issue);
 
     const requested = resolveAgcPath(material.sourcePath, projectPath);
-    const source = isAbsolute(requested) && extname(requested) === '.json' && await realpath(requested).catch(() => undefined);
+    const source = isAbsolute(requested) && isJsonPath(requested) && await realpath(requested).catch(() => undefined);
     if (!source || !(await entry(source))?.isFile()) {
         return unavailable('QA 提供的 AGC 材料需要是可读取的本机 JSON 文件');
     }
@@ -89,7 +102,7 @@ async function prepareAgcMaterial({ projectPath, platformId, material, state: re
     if (settings && !settings.isDirectory() || previous && !previous.isFile()) {
         throw problem('AGC_DESTINATION_UNVERIFIED', 'Builder 的 AGC 保存目标不是工程内的普通文件路径');
     }
-    if (previous && source !== destination && !material.replaceExisting) {
+    if (previous && !sameLocalPath(source, destination) && !material.replaceExisting) {
         throw problem('AGC_REPLACEMENT_REQUIRED', '工程内已有 AGC 配置，替换需要 QA 明确确认');
     }
 
@@ -97,7 +110,7 @@ async function prepareAgcMaterial({ projectPath, platformId, material, state: re
     const write = { kind: 'agc', platformId, sha256: createHash('sha256').update(contents).digest('hex') };
     const confirmPath = async () => {
         const saved = await readState();
-        if (!saved.valid || saved.path !== destination) return false;
+        if (!saved.valid || !sameLocalPath(saved.path, destination)) return false;
         write.pathVerified = true;
         return true;
     };

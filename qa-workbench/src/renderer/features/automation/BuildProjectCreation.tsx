@@ -87,9 +87,10 @@ export function BuildProjectCreation({
   const originalVersion = attempt?.input.version ?? version;
   const parentDirectory = parent.trim();
   const projectName = name.trim();
+  const pathSep = parentDirectory.includes("\\") ? "\\" : "/";
   const expectedPath =
     parentDirectory && projectName
-      ? parentDirectory.replace(/\/+$/, "") + "/" + projectName
+      ? parentDirectory.replace(/[\\/]+$/, "") + pathSep + projectName
       : "";
   const validName = /^[a-zA-Z0-9_-]+$/.test(projectName);
   const isCurrentInput =

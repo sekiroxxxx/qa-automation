@@ -87,9 +87,12 @@ export function describe(version) {
                     ndkPath: { ...text('Android NDK 目录'), format: 'directory' },
                 },
             } }, ...projectActions],
-            targetDefaults: { launchMode: 'dashboard', dashboardPath: '/Applications/CocosDashboard.app',
-                creatorPath: '/Applications/Cocos/Creator/3.8.7/CocosCreator.app', version: '3.8.7',
-                projectPath: '', platformIds: [] }, cases: [], presets: [],
+            targetDefaults: process.platform === 'darwin'
+                ? { launchMode: 'dashboard', dashboardPath: '/Applications/CocosDashboard.app',
+                    creatorPath: '/Applications/Cocos/Creator/3.8.7/CocosCreator.app', version: '3.8.7',
+                    projectPath: '', platformIds: [] }
+                : { launchMode: 'dashboard', dashboardPath: '', creatorPath: '', version: '',
+                    projectPath: '', platformIds: [] }, cases: [], presets: [],
         }] };
 }
 

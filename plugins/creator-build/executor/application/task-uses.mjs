@@ -1,6 +1,8 @@
+import { samePath } from '../../connectors/launcher/host.mjs';
+
 export function verifyLive(session, target) {
     const { state, actualVersion, projectPath, processState } = session.status();
-    if (state !== 'connected' || actualVersion !== target.version || projectPath !== target.projectPath ||
+    if (state !== 'connected' || actualVersion !== target.version || !samePath(projectPath, target.projectPath) ||
         (processState && processState !== 'running')) throw new Error('提交前 Creator 版本、工程或连接已变化');
 }
 

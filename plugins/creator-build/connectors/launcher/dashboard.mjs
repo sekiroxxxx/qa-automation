@@ -10,12 +10,31 @@ export async function dashboardRequest(input) {
   const witness = () => !token || globalThis.__qaDashboardWitness?.(token) === true;
   if (['create','open','register'].includes(action) && !witness()) throw new Error('Dashboard 控制已变化');
   async function invokeDashboard({
-    action, appPath, resourcesPath, version, project, portArgs, directory, name, dashboardRender, onlineTemplate, requireRegistered,
+    action, appPath, executable, resourcesPath, version, project, portArgs, directory, name, dashboardRender, onlineTemplate, requireRegistered,
   }) {
     const req = globalThis.require;
     const ipc = req('@base/electron-base-ipc');
     const fs = req('fs'), path = req('path');
     const real = value => { try { return fs.realpathSync(value); } catch { return null; } };
+    const isWin = path.sep === '\\';
+    const norm = value => {
+      const resolved = real(value);
+      if (!resolved) return '';
+      if (!isWin) return resolved;
+      const cleaned = resolved.replace(/\\/g, '/').replace(/\/+$/, '');
+      return cleaned.toLowerCase();
+    };
+    const same = (left, right) => {
+      const a = norm(left), b = norm(right);
+      return Boolean(a && b && a === b);
+    };
+    const editorAppPath = entry => {
+      const file = real(entry?.file);
+      if (!file) return null;
+      return isWin && path.basename(file).toLowerCase() === 'cocoscreator.exe' ? path.dirname(file) : file;
+    };
+    const selectedEditor = entry => entry.version === version &&
+      (same(editorAppPath(entry), appPath) || (Boolean(executable) && same(entry.file, executable)));
     const invoke = (channel, args, timeout) => new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(channel + ' 超时')), timeout);
       ipc.send(channel, ...args).callback((err, result) => {
@@ -30,7 +49,7 @@ export async function dashboardRequest(input) {
       return Array.isArray(data) ? data : Object.values(data || {}).flatMap(value => Array.isArray(value) ? value : []);
     };
     const matchEditor = records => {
-      const matches = records.filter(entry => entry.version === version && real(entry.file) === appPath);
+      const matches = records.filter(selectedEditor);
       if (matches.length > 1) throw new Error('匹配该版本和路径的安装记录不唯一');
       return matches[0];
     };
@@ -39,7 +58,7 @@ export async function dashboardRequest(input) {
     }
     if (action === 'list') {
       return (await editors()).flatMap(e => {
-        const install = real(e.file);
+        const install = editorAppPath(e);
         if (!install || !/^([23])\.\d/.test(e.version)) return [];
         return [{ appPath: install, version: e.version, ready: e.state === 'success' && e.progress === 'finish' && !e.upgrading }];
       });
@@ -49,10 +68,10 @@ export async function dashboardRequest(input) {
       let records = await editors();
       let editor = matchEditor(records);
       if (!editor) {
-        if (records.some(e => e.version === version && real(e.file) !== appPath))
+        if (records.some(e => e.version === version && !selectedEditor(e)))
           throw new Error('Dashboard 已登记该版本的另一份安装');
         if (!witness()) throw new Error('Dashboard 控制已变化');
-        await send('lib-editor:add', appPath, true);
+        await send('lib-editor:add', isWin && executable ? executable : appPath, true);
         records = await editors();
         editor = matchEditor(records);
         if (!editor) throw new Error('Dashboard 登记后未读回指定安装');
@@ -75,7 +94,7 @@ export async function dashboardRequest(input) {
       const manifest = family === '2d' ? 'project.json' : 'package.json';
       const candidates = await send('lib-template:queryEditorTemplate', version);
       if (!Array.isArray(candidates)) throw new Error('Dashboard 未返回有效的模板列表');
-      return candidates.some(item => real(item?.path) === template) &&
+      return candidates.some(item => same(item?.path, template)) &&
         fs.statSync(path.join(template, 'assets'), { throwIfNoEntry: false })?.isDirectory() &&
         fs.statSync(path.join(template, manifest), { throwIfNoEntry: false })?.isFile() ? template : null;
     }
@@ -84,8 +103,8 @@ export async function dashboardRequest(input) {
       function search(data, depth = 0) {
         if (!data || typeof data !== 'object' || depth > 5) return null;
         if (typeof data.path === 'string' &&
-            (real(data.path) === expectedPath || typeof data.name === 'string' &&
-              real(path.join(data.path, data.name)) === expectedPath)) return data;
+            (same(data.path, expectedPath) || typeof data.name === 'string' &&
+              same(path.join(data.path, data.name), expectedPath))) return data;
         for (const item of Object.values(data)) {
           const found = search(item, depth + 1);
           if (found) return found;
@@ -311,7 +330,7 @@ export function dashboardDriver(host, page, app, pid, control, authorize) {
     acknowledge() { uncertainStage = undefined; },
     register(selected, until) {
       const target = { appPath: selected.appPath, version: selected.version };
-      return dispatch('register', target, operationId => request({ action: 'register', ...target, operationId }, until));
+      return dispatch('register', target, operationId => request({ action: 'register', ...target, executable: selected.executable, operationId }, until));
     },
     get pendingOperation() { return uncertainStage; },
     async create(selected, destination, onlineTemplate, until, signal, requestId) {
@@ -321,14 +340,14 @@ export function dashboardDriver(host, page, app, pid, control, authorize) {
         template: onlineTemplate ? 'gi' : 'hello-world' };
       const result = await dispatch('project-create', target, async operationId => {
         const reply = await request({
-          action: 'create', operationId, appPath: selected.appPath, resourcesPath: selected.resourcesPath, version: selected.version,
+          action: 'create', operationId, appPath: selected.appPath, executable: selected.executable, resourcesPath: selected.resourcesPath, version: selected.version,
           ...destination, dashboardRender, onlineTemplate,
         }, until, 'project-create');
         if (!reply.created) return reply;
-        if (reply.project !== destination.project)
+        if (!host.samePath(reply.project, destination.project))
           throw new LaunchError('project-create', 'Dashboard 返回了不同的工程路径');
         const prepared = await readProject(reply.project, selected.version, { justCreated: true });
-        if (prepared.project !== destination.project || await projectIdentity(prepared.project) !== reply.directoryIdentity)
+        if (!host.samePath(prepared.project, destination.project) || await projectIdentity(prepared.project) !== reply.directoryIdentity)
           throw new LaunchError('project-create', '创建后的工程路径与本轮目标不一致');
         return { ...reply, prepared };
       }, signal, requestId);
@@ -346,7 +365,7 @@ export function dashboardDriver(host, page, app, pid, control, authorize) {
       const result = await dispatch('dashboard', { project, projectFlag, taskId, versionItemId,
         executable: selected.executable, appPath: selected.appPath, version: selected.version }, async operationId => {
         const reply = await request({
-          action: 'open', operationId, appPath: selected.appPath, version: selected.version, project, portArgs: cdpArgs,
+          action: 'open', operationId, appPath: selected.appPath, executable: selected.executable, version: selected.version, project, portArgs: cdpArgs,
           requireRegistered: justCreated,
         }, until);
         if (!reply.accepted) return reply;

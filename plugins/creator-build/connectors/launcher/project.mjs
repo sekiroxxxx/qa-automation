@@ -6,7 +6,8 @@ import { LaunchError, remaining } from './common.mjs';
 // launch a second editor for the same project. Check at dispatch time only.
 export function assertProjectAvailable(host, processes, app, project) {
   const occupied = processes.some(entry =>
-    (host.isExecutable(entry, app.executable) || /\.app\/Contents\/MacOS\/CocosCreator /.test(entry.command)) &&
+    (host.isExecutable(entry, app.executable) || /[\\/]CocosCreator\.exe$/i.test(entry.executablePath) ||
+      /\.app\/Contents\/MacOS\/CocosCreator /.test(entry.command)) &&
     ['--project', '--path'].some(flag => host.hasProjectArgument(entry, flag, project)));
   if (occupied) throw new LaunchError('startup', '选定工程已有运行实例，请使用原绑定重新接入或先退出原实例');
 }

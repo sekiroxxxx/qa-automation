@@ -7,6 +7,20 @@ const { createHash } = require('crypto');
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const own = (value, key) => value && Object.prototype.hasOwnProperty.call(value, key);
 const at = (value, keys) => keys.reduce((value, key) => own(value, key) ? value[key] : undefined, value);
+const sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
+
+function readJsonFileSync(file) {
+    for (let attempt = 0; ; attempt++) {
+        try {
+            return JSON.parse(fs.readFileSync(file, 'utf8'));
+        } catch (error) {
+            const transient = process.platform === 'win32' && (error instanceof SyntaxError
+                || ['EBUSY', 'EPERM', 'EACCES'].includes(error.code));
+            if (!transient || attempt >= 5) throw error;
+            Atomics.wait(sleepBuffer, 0, 0, 20 * (attempt + 1));
+        }
+    }
+}
 
 function persistedTasks(projectPath, { allowUninitialized = false } = {}) {
     const file = path.join(projectPath, 'profiles/v2/packages/builder.json');
@@ -17,7 +31,7 @@ function persistedTasks(projectPath, { allowUninitialized = false } = {}) {
         throw error;
     }
     if (stat.isSymbolicLink()) throw new Error('CREATOR3_TASK_STORAGE_SYMLINK');
-    const stored = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const stored = readJsonFileSync(file);
     if (!stored || typeof stored !== 'object' || Array.isArray(stored)) throw new Error('CREATOR3_TASK_STORAGE_INVALID');
     const manager = stored.BuildTaskManager;
     if (own(stored, 'BuildTaskManager') && (!manager || typeof manager !== 'object' || Array.isArray(manager))) {
@@ -38,12 +52,14 @@ function failureMessage(task, apiTask) {
     return task.message || apiTask.message || 'Creator returned ' + task.state + ' without a failure message';
 }
 function buildRoot(projectPath, value) {
-    if (typeof value !== 'string' || !value || /[\0\\]/.test(value)) throw new Error('CREATOR3_BUILD_PATH_INVALID');
+    if (typeof value !== 'string' || !value || value.includes('\0')) throw new Error('CREATOR3_BUILD_PATH_INVALID');
     if (value.startsWith('project://')) {
+        if (value.includes('\\')) throw new Error('CREATOR3_BUILD_PATH_INVALID');
         const relative = value.slice('project://'.length);
         if (!relative || path.posix.isAbsolute(relative) || relative.split('/').includes('..')) throw new Error('CREATOR3_BUILD_PATH_INVALID');
         return path.resolve(projectPath, relative);
     }
+    if (process.platform !== 'win32' && value.includes('\\')) throw new Error('CREATOR3_BUILD_PATH_INVALID');
     if (!path.isAbsolute(value)) throw new Error('CREATOR3_BUILD_PATH_INVALID');
     return path.resolve(value);
 }
@@ -58,7 +74,7 @@ function readPackageSnapshot(projectPath, taskId, id) {
     const relative = 'profiles/v2/packages/' + id + '.json', file = path.join(projectPath, relative);
     if (!fs.existsSync(file)) return;
     if (fs.lstatSync(file).isSymbolicLink()) throw new Error('CREATOR3_PACKAGE_SNAPSHOT_SYMLINK');
-    const stored = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const stored = readJsonFileSync(file);
     const location = stored.builder ? ['builder', 'taskOptionsMap', taskId] : ['taskOptionsMap', taskId];
     const value = at(stored, location);
     if (value !== undefined) return { taskId, file: relative, path: location, value, hash: digest(value) };
