@@ -25,6 +25,9 @@ import {
   writeJson,
 } from '../shared/json.mjs';
 import { inspectControllerProcess, waitForOwnedCdp } from '../connectors/launcher/host.mjs';
+import { classifyProductProcesses } from '../connectors/launcher/windows.mjs';
+import { projectIdentity } from '../connectors/launcher/project.mjs';
+import { checkHistorical } from '../executor/recovery.mjs';
 import { acquireDashboardLock } from '../connectors/launcher/dashboard-ownership.mjs';
 
 const normalizeNewlines = text => text.replace(/\r\n/g, '\n');
@@ -192,5 +195,54 @@ test('acquireDashboardLock enforces exclusive lock and releases immediately on a
     await new Promise(resolveExit => child.once('exit', resolveExit));
     const afterKill = await acquireDashboardLock(childHash, { platform: 'win32' });
     await afterKill();
+  }
+});
+
+test('inaccessible Windows Creator PIDs stay visible so historical recovery remains unknown until exit', async t => {
+  const projectPath = await realpath(await mkdtemp(join(tmpdir(), 'creator-inaccessible-pid-')));
+  t.after(() => rm(projectPath, { recursive: true, force: true }));
+  const directoryIdentity = await projectIdentity(projectPath);
+  const classified = classifyProductProcesses([
+    {
+      pid: 4321,
+      parent: 1,
+      name: 'CocosCreator.exe',
+      startedAt: '2026-12-23T10:00:00.000Z',
+      executablePath: '',
+      command: '',
+    },
+    {
+      pid: 4322,
+      parent: 4321,
+      name: 'CocosCreator.exe',
+      startedAt: '2026-12-23T10:00:01.000Z',
+      executablePath: 'C:\\Cocos\\CocosCreator.exe',
+      command: '"C:\\Cocos\\CocosCreator.exe" --type=renderer',
+    },
+  ]);
+  assert.deepEqual(classified.inaccessible, ['CocosCreator.exe']);
+  assert.deepEqual(classified.processes.map(p => p.pid), [4321]);
+
+  for (const stage of ['handoff', 'close', 'builder-opening']) {
+    const operation = {
+      operationId: `op-${stage}`,
+      started: 1,
+      controller: 99999,
+      stage,
+      status: 'unknown',
+    };
+    const row = {
+      operation,
+      source: {
+        pid: 4321,
+        startedAt: '2026-12-23T10:00:00.000Z',
+        stage,
+        projectPath,
+        version: '3.8.8',
+        directoryIdentity,
+      },
+    };
+    assert.equal(await checkHistorical(row, operation, undefined, async () => classified.processes), 'unknown');
+    assert.equal(await checkHistorical(row, operation, undefined, async () => []), 'safe');
   }
 });

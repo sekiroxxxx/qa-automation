@@ -135,6 +135,24 @@ $v = (Get-Item -LiteralPath ${powerShellString(file)}).VersionInfo
   return { appPath, resourcesPath, executable: file, version };
 }
 
+export function classifyProductProcesses(rows) {
+  const helperPattern = /--type=|--node-ipc|bootstrap-fork|--clientProcessId/i;
+  const inaccessibleNames = new Set();
+  const matched = [];
+  for (const row of rows) {
+    if (!row.command && !row.executablePath) {
+      if (row.name) inaccessibleNames.add(row.name);
+      // Keep the enumerated PID visible so historical recovery never treats an
+      // inaccessible live editor/Dashboard as exited.
+      matched.push(row);
+      continue;
+    }
+    if (helperPattern.test(row.command)) continue;
+    matched.push(row);
+  }
+  return { processes: matched, inaccessible: [...inaccessibleNames] };
+}
+
 export async function inspectProductProcesses() {
   const script = `
 $items = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
@@ -151,19 +169,7 @@ $items = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
 })
 ConvertTo-Json -InputObject $items -Compress -Depth 3
 `;
-  const rows = processRows(await runPowerShell(script));
-  const helperPattern = /--type=|--node-ipc|bootstrap-fork|--clientProcessId/i;
-  const inaccessibleNames = new Set();
-  const matched = [];
-  for (const row of rows) {
-    if (!row.command && !row.executablePath) {
-      if (row.name) inaccessibleNames.add(row.name);
-      continue;
-    }
-    if (helperPattern.test(row.command)) continue;
-    matched.push(row);
-  }
-  return { processes: matched, inaccessible: [...inaccessibleNames] };
+  return classifyProductProcesses(processRows(await runPowerShell(script)));
 }
 
 export async function processes() {
