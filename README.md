@@ -1,6 +1,8 @@
-# PinK_TEST
+# qa-automation
 
-QA 工作台当前开放 Creator 构建测试。QA 可以按版本配置工程、获取平台用例、保存稳定修订、确认计划、查看结果并复验。PinK 构建后端可以独立运行。人工测试与 PinK 工作区保留在源码中，当前界面不开放。
+供 QA 和研发共同使用的自动化测试工具。仓库包含 QA Workbench 桌面工作台、Creator 与 PinK 构建执行器，以及两者使用的公共契约。开发和交付统一以 [main](https://github.com/sekiroxxxx/qa-automation/tree/main) 为主线。
+
+工作台当前开放 Creator 构建测试。QA 可以按版本配置工程、获取平台用例、保存稳定修订、确认计划、查看结果并复验。PinK 构建后端可以独立运行。人工测试与 PinK 工作区保留在源码中，当前界面不开放。
 
 ## 选择入口
 

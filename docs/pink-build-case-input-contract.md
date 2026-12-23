@@ -184,7 +184,7 @@ UI 终点不生成构建快照、提交、等待或构建结果断言，不统�
 所有合法原生格式的启动计划明确提供 `steps.execution.willSubmit`：v1 校验后固定 false，v2/Catalog 按最终步骤计算。顶层 buildSubmitted=false 只表示尚未提交，不能证明以后不会构建。宿主继续要求 willSubmit===false，并拒绝构建操作；缺字段的旧计划重新预览，不放宽拦截。终点、源定义、目标、顺序、输入和环境进入现有哈希；运行仍须 expected-plan。
 
 ```powershell
-# 在 PinK-Test 根目录；以下均离线
+# 在 qa-automation 根目录；以下均离线
 node .\tools\build-ui\dist\configuration-steps-cli.js --describe
 node .\tools\build-ui\dist\configuration-steps-cli.js --input <用例.json>
 node .\tools\build-ui\dist\configuration-steps-cli.js --catalog <四组.json> --cases review.publish.web-desktop --endpoint ui --pink <PinK.exe> --project <工程> --preview --output <新计划.json>
@@ -472,7 +472,7 @@ v2 沿用已有操作：没有 `record/restore` 时，`set`、联动准备、场
 场景修改必须同时记录 `startScene` 和 `scenes`。两个场景角色在每个用例第一次场景操作时确定，后续断言使用同一绑定；不会因刚修改了初始场景就重选 primary。恢复先恢复初始场景，再恢复场景集合。敏感回读脱敏，任务比较使用既有指纹合同。材料解析不代表签名、AGC 或 OpenPaaS 专用操作已接入 v2 启动入口。
 
 ```powershell
-# 从 PinK-Test 根目录：只读取步骤、工程场景和材料，不连接 PinK
+# 从 qa-automation 根目录：只读取步骤、工程场景和材料，不连接 PinK
 node tools/build-ui/dist/configuration-steps-cli.js --file '<v2步骤.json>' --project '<工程>' --materials '<材料清单.json>' --output '<新计划.json>'
 
 # 四组迁移预览：沿用唯一用例源及旧选择规则；可加 --groups / --cases
@@ -551,7 +551,7 @@ node dist/configuration-steps-cli.js --file fixtures/configuration-steps/build-v
 - 程序/工程/窗口/平台上下文失效：停止，禁止向未知页面写入恢复值，结果标为 `restoration: unsafe`。
 - 恢复失败：停止后续用例，分别保留最初失败与恢复错误；后续项为 `skipped`，不能算通过。
 
-`loadConfigurationSteps(file)` 一次读入文件，保存原文件和规范化文档 SHA-256。执行使用独立副本：磁盘上的后续修改仅影响重新加载；加载对象被直接改写会被哈希/合同检查拒绝。`configurationStepsPlan` 输出离线顺序、依赖、恢复范围和失败规则。独立预览入口从 PinK-Test 根目录运行：
+`loadConfigurationSteps(file)` 一次读入文件，保存原文件和规范化文档 SHA-256。执行使用独立副本：磁盘上的后续修改仅影响重新加载；加载对象被直接改写会被哈希/合同检查拒绝。`configurationStepsPlan` 输出离线顺序、依赖、恢复范围和失败规则。独立预览入口从 qa-automation 根目录运行：
 
 ```powershell
 node .\tools\build-ui\dist\configuration-steps-cli.js --file .\tools\build-ui\fixtures\configuration-steps\edited.json
@@ -636,7 +636,7 @@ Android、华为 AGC、Google Play 的发布/混合基础例引用现成 `androi
 
 ## 离线计划与前端
 
-从 PinK-Test 根目录执行：
+从 qa-automation 根目录执行：
 
 ```powershell
 .\run-build-ui.ps1 -RunConfig .\materials\build-ui\local\run.json -Preview -PreviewFile .\results\qa-plan.json

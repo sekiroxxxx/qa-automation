@@ -61,11 +61,11 @@
 
 ## 结果展示与恢复
 
-值得保留的结果组织方式是：同一份结构化数据支持测试人员阅读和工具处理。原仓库使用自包含 HTML，并内嵌机器可读 JSON；PinK-Test 可借鉴这种形式，无需为了查看结果先建设独立前端平台。
+值得保留的结果组织方式是：同一份结构化数据支持测试人员阅读和工具处理。原仓库使用自包含 HTML，并内嵌机器可读 JSON；qa-automation 可借鉴这种形式，无需为了查看结果先建设独立前端平台。
 
 结果应能关联用例、测试轮次、实际 PinK/SDK/插件身份、项目副本、任务与输出，以及期望值、实际值和失败原因。采集范围服务于定位问题，不保存凭据；不能仅记录版本号就推定实际消费的包相同。
 
-恢复方面，原仓库会回写操作前配置并再次读取确认，但对于操作前未设置的部分字段，会保留测试值并记录警告。因此“执行了恢复”不等于“全部初态已恢复”。PinK-Test 优先使用不可变原始材料与可丢弃工作副本；工程外的偏好、语言存储、任务和 Agent 状态另行确认，不能以复制项目代替环境隔离。
+恢复方面，原仓库会回写操作前配置并再次读取确认，但对于操作前未设置的部分字段，会保留测试值并记录警告。因此“执行了恢复”不等于“全部初态已恢复”。qa-automation 优先使用不可变原始材料与可丢弃工作副本；工程外的偏好、语言存储、任务和 Agent 状态另行确认，不能以复制项目代替环境隔离。
 
 来源：[交互报告与恢复约定](https://github.com/SUD-GLOBAL/builder-ui-test-extension/blob/bb970fd457a34d105d1ddfb476ee48cc3f58cca3/docs/builder-form-interaction-verification-plan.md)、[恢复实现](https://github.com/SUD-GLOBAL/builder-ui-test-extension/blob/bb970fd457a34d105d1ddfb476ee48cc3f58cca3/shared/static/api-example/interaction-check.js)。
 

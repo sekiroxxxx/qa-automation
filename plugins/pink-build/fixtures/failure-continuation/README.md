@@ -9,7 +9,7 @@ npm run build
 node dist/developer-selfcheck.js --pink '<指定版本的 PinK.exe 或安装目录>'
 ```
 
-每次在 `PinK-Test/results/developer-selfcheck-*/project` 创建独立工程，不复制原工程的偏好、缓存、账号和材料。工程仅含一个无用户脚本的场景；样本由 `l10n_007/assets/scene.scene` 派生，移除环境贴图引用并关闭天空盒，不依赖原工程外部资源。场景与 meta 是自检材料，不是通过证据。
+每次在 `qa-automation/results/developer-selfcheck-*/project` 创建独立工程，不复制原工程的偏好、缓存、账号和材料。工程仅含一个无用户脚本的场景；样本由 `l10n_007/assets/scene.scene` 派生，移除环境贴图引用并关闭天空盒，不依赖原工程外部资源。场景与 meta 是自检材料，不是通过证据。
 
 两个用例在同一组串行配置提交（上限两项）：
 

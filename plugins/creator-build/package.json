@@ -1,5 +1,5 @@
 {
-  "name": "@pink-test/creator-build",
+  "name": "@qa/creator-build",
   "version": "0.2.0",
   "private": true,
   "type": "commonjs",

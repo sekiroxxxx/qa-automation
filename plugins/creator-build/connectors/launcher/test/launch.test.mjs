@@ -163,31 +163,34 @@ test('verifies process identity before requesting exit', { skip: process.platfor
 
 test('Windows executable and project argument matching handles spaces, Chinese and case differences', () => {
   const executable = 'C:\\Program Files\\Cocos Creator\\CocosCreator.exe';
-  const project = 'D:\\PinK-test\\Windows QA 路径\\3.8.1';
+  const project = 'D:\\qa-automation\\Windows QA 路径\\3.8.1';
   const process = {
     executablePath: executable.toUpperCase(),
-    command: '"C:\\Program Files\\Cocos Creator\\CocosCreator.exe" --project "D:\\PinK-test\\Windows QA 路径\\3.8.1"',
+    command: '"C:\\Program Files\\Cocos Creator\\CocosCreator.exe" --project "D:\\qa-automation\\Windows QA 路径\\3.8.1"',
   };
   assert.equal(isWindowsExecutable(process, executable), true);
   assert.equal(hasWindowsProjectArgument(process, '--project', project), true);
-  assert.equal(hasWindowsProjectArgument(process, '--project', 'D:\\PinK-test\\Windows QA 路径\\3.8.10'), false);
+  assert.equal(hasWindowsProjectArgument(process, '--project', 'D:\\qa-automation\\Windows QA 路径\\3.8.10'), false);
   assert.equal(hasWindowsProjectArgument(process, '--path', project), false);
   assert.equal(sameWindowsPath(canonicalWindowsAppPath(executable), 'c:/program files/cocos creator/'), true);
 });
 
+const windowsCreatorExe = process.env.QA_AUTOMATION_WINDOWS_CREATOR_EXE || process.env.PINK_TEST_WINDOWS_CREATOR_EXE;
+const windowsDashboardExe = process.env.QA_AUTOMATION_WINDOWS_DASHBOARD_EXE || process.env.PINK_TEST_WINDOWS_DASHBOARD_EXE;
+
 test('Windows installation metadata is read from executable VersionInfo when paths are supplied', {
-  skip: process.platform !== 'win32' || !process.env.PINK_TEST_WINDOWS_CREATOR_EXE,
+  skip: process.platform !== 'win32' || !windowsCreatorExe,
 }, async () => {
-  const app = await readWindowsApp(process.env.PINK_TEST_WINDOWS_CREATOR_EXE, 'creator');
+  const app = await readWindowsApp(windowsCreatorExe, 'creator');
   assert.match(app.version, /^[23]\.\d+\.\d+/);
   assert.equal(nodePath.basename(app.executable).toLowerCase(), 'cocoscreator.exe');
   assert.equal(nodePath.basename(app.resourcesPath).toLowerCase(), 'resources');
 });
 
 test('Windows Dashboard metadata is read from executable VersionInfo when a path is supplied', {
-  skip: process.platform !== 'win32' || !process.env.PINK_TEST_WINDOWS_DASHBOARD_EXE,
+  skip: process.platform !== 'win32' || !windowsDashboardExe,
 }, async () => {
-  const app = await readWindowsApp(process.env.PINK_TEST_WINDOWS_DASHBOARD_EXE, 'dashboard');
+  const app = await readWindowsApp(windowsDashboardExe, 'dashboard');
   assert.equal(app.version, '2.2.2');
   assert.equal(nodePath.basename(app.executable).toLowerCase(), 'cocosdashboard.exe');
 });

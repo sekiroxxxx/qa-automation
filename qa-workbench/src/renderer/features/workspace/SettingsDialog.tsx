@@ -189,7 +189,7 @@ export function SettingsDialog({
                 </button>
               </div>
               <p className="hint">
-                请选择可信的 PinK-Test 目录，保存时校验共享合同。
+                请选择可信的执行器目录，例如 qa-automation 仓库下的 plugins 目录。
               </p>
               <details>
                 <summary>高级：Node.js 程序位置</summary>

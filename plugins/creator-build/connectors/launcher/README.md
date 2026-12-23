@@ -58,7 +58,7 @@ try {
 - [index.mjs](index.mjs) 组装入口，[host.mjs](host.mjs) 按平台选择宿主实现并统一收口安装路径解析与路径比较。[macos.mjs](macos.mjs) 和 [windows.mjs](windows.mjs) 识别应用、版本和资源目录，查询进程及回环监听端口，并仅回收已完成身份核验的本轮进程。
 - [common.mjs](common.mjs) 提供共用的超时、错误阶段和 CDP 协议核验。[creator-session.mjs](creator-session.mjs) 核验页面、实际版本和工程，管理会话生命周期。
 - [dashboard.mjs](dashboard.mjs) 使用安装识别提供的资源目录和主程序路径，负责 Dashboard 请求。[project.mjs](project.mjs) 查模板并核对工程。
-- 在 Creator 插件目录下运行 `node --test connectors/launcher/test/launch.test.mjs`，验证 Dashboard 请求、跨平台路径和本机进程归属。设置 `PINK_TEST_WINDOWS_CREATOR_EXE`、`PINK_TEST_WINDOWS_DASHBOARD_EXE` 后，Windows 实机会额外核对安装 VersionInfo、资源目录和 CDP 所有权。
+- 在 Creator 插件目录下运行 `node --test connectors/launcher/test/launch.test.mjs`，验证 Dashboard 请求、跨平台路径和本机进程归属。设置 `QA_AUTOMATION_WINDOWS_CREATOR_EXE`、`QA_AUTOMATION_WINDOWS_DASHBOARD_EXE` 后，Windows 实机会额外核对安装 VersionInfo、资源目录和 CDP 所有权。旧的 `PINK_TEST_WINDOWS_CREATOR_EXE` 和 `PINK_TEST_WINDOWS_DASHBOARD_EXE` 仍可使用，同一项以新变量为准。
 - 在同一目录运行 `node --experimental-test-module-mocks --test connectors/launcher/scenarios/usage.mjs`，覆盖 GI 旧版本清单、同工程重接、回收与交接、掉线、PID 变化和派发暂停。
 - macOS 实机验收覆盖 3.8.7 与 2.4.12 的 GI 串行接入、3.8.7 Hello World，以及 Creator 直启。
 - Windows 实机已验证直启 Creator 2.4.12、3.8.8，以及 Dashboard 2.2.2 登记、建项、自动构建打开与安全关闭流程。原生登录弹窗目前由 QA 处理。

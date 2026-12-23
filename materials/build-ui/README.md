@@ -10,7 +10,7 @@
 - `mixedPlatforms` 是明确的工程/平台适用清单；空数组表示本机暂不执行混合组，不意味着产品不支持。
 - 离线检查只证明文件可读、引用与类型正确；不验证签名密码、账号、SDK环境或产物。
 
-从 PinK-Test 根目录用 v2 入口预览（替换包及工程路径，输出目录需已存在）：
+从 qa-automation 根目录用 v2 入口预览（替换包及工程路径，输出目录需已存在）：
 
 ```powershell
 .\run-build-ui.ps1 -CatalogFile .\tools\case-catalog\public-combinations.json -Cases review.publish.web-desktop -Pink '<待测包目录>' -Project '<测试工程目录>' -Materials .\materials\build-ui\local\materials.json -Preview -PreviewFile .\results\qa-plan.json

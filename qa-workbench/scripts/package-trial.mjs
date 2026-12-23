@@ -428,7 +428,7 @@ try {
     prune: false,
     extraResource: runtimeDir ? [plugins, runtimeDir] : plugins,
     ...(platform === "win32" && {
-      win32metadata: { CompanyName: "PinK Test" },
+      win32metadata: { CompanyName: "qa-automation" },
     }),
     ...(platform === "darwin" && {
       appBundleId: bundleId,

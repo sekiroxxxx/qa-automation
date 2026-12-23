@@ -444,4 +444,4 @@ R07保留影响列表缺使用场景的失败；单独授权的确认删除不�
 
 ## 文档维护
 
-用例当前位置维护于 PinK-Test/docs/pink-regression-cases.md，材料方案为 pink-test-project-design.md。2026-10-15交付快照保留原样；2026-10-16新版交付为 pink-regression-macos-delivery-2026-10-16.md，包含修订清单、材料方案和用户报告正文。交付是快照，不另维护业务清单；本次未执行测试。
+用例当前位置维护于 qa-automation/docs/pink-regression-cases.md，材料方案为 pink-test-project-design.md。2026-10-15交付快照保留原样；2026-10-16新版交付为 pink-regression-macos-delivery-2026-10-16.md，包含修订清单、材料方案和用户报告正文。交付是快照，不另维护业务清单；本次未执行测试。

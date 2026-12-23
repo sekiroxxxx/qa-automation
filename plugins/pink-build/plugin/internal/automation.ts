@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 // Wire validation only. Business statuses and counters are owned by
-// PinK-Test/tools/build-ui/src/run-progress.ts, never inferred from logs here.
+// plugins/pink-build/executor/run-progress.ts, never inferred from logs here.
 const text = z.string().max(200000);
 const count = z.number().int().nonnegative();
 export const automationTargetSchema = z
