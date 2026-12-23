@@ -3,6 +3,7 @@ import type {
   Collection,
   ExecutionGroup,
   TaskPreview,
+  Verification,
 } from "@qa/automation-contracts";
 import {
   buildVersionRows,
@@ -19,6 +20,25 @@ import {
 } from "./buildStudioModel";
 import { StudioIcon } from "./StudioIcon";
 import { statusLabels } from "./presentation";
+import { displayValue } from "../structured/contract";
+
+export function VerificationPlan({ plan }: { plan: Verification }) {
+  return (
+    <details className="plan-checks">
+      <summary>
+        核验 {plan.checks.length} 项
+        {!!plan.uncovered?.length && " · 有未覆盖项"}
+      </summary>
+      {plan.checks.map((check) => (
+        <p key={check.id}>
+          {check.required ? "必需" : "补充"} · {check.title}
+          {check.expected !== undefined && " · 预期 " + displayValue(check.expected)}
+        </p>
+      ))}
+      {plan.uncovered?.map((line) => <p key={line}>未覆盖 · {line}</p>)}
+    </details>
+  );
+}
 
 export type PlanPosition = {
   expanded: string[];
@@ -165,6 +185,9 @@ function GroupTable({
                   <p className={blocked ? "error-text" : "hint"}>
                     {verdict.reason}
                   </p>
+                )}
+                {verdict?.verification && (
+                  <VerificationPlan plan={verdict.verification} />
                 )}
                 {!!items.length &&
                   (items.length > 1 ||

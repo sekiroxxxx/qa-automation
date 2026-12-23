@@ -9,6 +9,7 @@ import automaticVersion from './core/planning/automatic-version.js';
 import caseSteps from './core/planning/case-steps.js';
 import agc from './core/configuration/agc-material.js';
 import androidApiLevel from './core/configuration/android-api-level.js';
+import credibility from './core/configuration/case-credibility.js';
 import history from './core/evidence/history-checks.js';
 import { readAndroidToolState } from './adapters/creator3/android-tools.mjs';
 export { configureAndroidTools } from './adapters/creator3/android-tools.mjs';
@@ -87,12 +88,13 @@ async function withBuilder(session, platformIds, signal, action) {
         observeStage(session, 'observation');
         if (session.version?.startsWith('2.') || platformIds.length && !platformIds.some(androidApiLevel.isAndroidBuildPlatform))
             return await action(builder);
-        const { sdkRevision, pending } = await readAndroidToolState(session);
-        const refreshAndroidForm = sdkRevision > (sdkObservations.get(session) || 0);
+        const { profileOwner, sdkRevision, pending } = await readAndroidToolState(session);
+        const change = profileOwner && profileOwner + ':' + sdkRevision;
+        const refreshAndroidForm = !!change && change !== sdkObservations.get(session);
         const report = await action({ ...builder, refreshAndroidForm, androidToolsPending: pending });
         if (refreshAndroidForm && (report.platforms?.some(row => row.status === 'read' && androidApiLevel.isAndroidBuildPlatform(row.id))
             || report.execution?.cases.some(row => row.task && androidApiLevel.isAndroidBuildPlatform(row.platform.platformId)))) {
-            sdkObservations.set(session, sdkRevision);
+            sdkObservations.set(session, change);
         }
         return report;
     }
@@ -181,6 +183,11 @@ export function createCaseExecution(input, { preparedCases, expectedTarget } = {
         if (selected.has(id)) throw new Error('BUILD_PLATFORM_DUPLICATE: ' + platform.platformId);
         selected.add(id);
         const checkedSteps = validateSteps(structuredClone(steps));
+        for (const { purpose, target } of checkedSteps) {
+            if (credibility.isAndroidPackage(purpose) && !credibility.validText(target, {}, purpose))
+                throw Object.assign(new Error('Android 包名格式无效：' + purpose),
+                    { code: 'CREATOR_FIELD_INVALID', fieldId: purpose });
+        }
         if (useCurrentConfiguration === true && checkedSteps.length)
             throw new Error('BUILD_CONFIGURATION_CONFLICT: 沿用工程配置不能与显式步骤同时使用');
         const isAgc = platform.platformId === agc.agcPlatform;

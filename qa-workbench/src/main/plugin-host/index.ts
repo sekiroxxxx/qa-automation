@@ -636,26 +636,28 @@ export class PluginHost {
     )
       throw new Error("动态成员缺少用例修订及对应定义快照");
     const automatic = request.target.buildMode === "automatic";
-    if (
-      pluginId === "creator-build" &&
-      request.target.retainAfterBuild === true &&
-      (!chain?.supportsSessionRefs ||
-        context?.origin?.targets?.length !== 1 ||
-        Array.isArray(request.target.versionItems))
-    )
-      throw new Error("单目标保留需要唯一的已确认版本项与现场引用能力");
-    if (
-      pluginId === "creator-build" &&
-      (request.target.retainAfterBuild === true ||
-        (Array.isArray(request.target.versionItems) &&
-          request.target.versionItems.some(
-            (row) => row?.retainAfterBuild === true,
-          ))) &&
-      (!chain?.supportsTargetUses ||
-        !chain.setupActions?.some((a) => a.id === "querySession") ||
-        !chain.setupActions?.some((a) => a.id === "handoffSession"))
-    )
-      throw new Error("执行器未声明可核验的保留及交接能力");
+    if (pluginId === "creator-build") {
+      // Older plugins may ignore explicit retention. Check the declared
+      // capabilities here and leave default disposition to the executor.
+      const { retainAfterBuild, versionItems } = request.target;
+      const single = retainAfterBuild === true;
+      if (
+        single &&
+        (!chain?.supportsSessionRefs ||
+          context?.origin?.targets?.length !== 1 ||
+          Array.isArray(versionItems))
+      )
+        throw new Error("单目标保留需要唯一的已确认版本项与现场引用能力");
+      const retainVersion = Array.isArray(versionItems) &&
+        versionItems.some((row) => row?.retainAfterBuild === true);
+      if (
+        (single || retainVersion) &&
+        (!chain?.supportsTargetUses ||
+          !chain.setupActions?.some((a) => a.id === "querySession") ||
+          !chain.setupActions?.some((a) => a.id === "handoffSession"))
+      )
+        throw new Error("执行器未声明可核验的保留及交接能力");
+    }
     if (automatic && (!chain?.supportsAutomaticBuild || !chain.caseTargets))
       throw new Error("当前链路未声明自动全平台构建");
     if (request.targetDefinitions && !chain?.caseTargets)
@@ -693,7 +695,8 @@ export class PluginHost {
       preview.chainId !== request.chainId
     )
       throw new Error("预览不属于本次请求");
-    validateGroupPlan(request, preview, chain?.caseTargets);
+    // Enforce live capabilities only at confirmation. Archives use their frozen plan.
+    validateGroupPlan(request, preview, chain?.caseTargets, chain?.supportsGroupVerification);
     const key = pluginId + ":" + preview.id;
     if (this.issued.has(key)) {
       this.previews.delete(key);

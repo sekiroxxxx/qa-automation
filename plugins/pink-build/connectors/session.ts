@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { type Browser, type Page } from "playwright-core";
 import { macAppForExecutable, resolvePinkInstallation } from "./pink-installation.js";
 import { connectWorkbench } from "./workbench-cdp.js";
-import { waitFor, type Options } from "../executor/common.js";
+import { waitFor } from "./wait.js";
 import {
   assertWindowIdentity,
   readWorkspaceObservation,
@@ -15,6 +15,12 @@ import {
 } from "./workspace-identity.js";
 
 const run = promisify(execFile);
+
+export interface ConnectionOptions {
+  pink: string;
+  project: string;
+  port: number;
+}
 
 export const defaultPinkDebugPort = 9222;
 
@@ -142,7 +148,7 @@ async function canLaunchAlongsideMacProcesses(executable: string, processes: Pin
 }
 
 export async function startSession(
-  options: Pick<Options, "pink" | "project" | "port">,
+  options: ConnectionOptions,
   signal: AbortSignal,
   onLaunch: (launch: { pid: number; mode: string; endpoint: string }) => void,
 ) {

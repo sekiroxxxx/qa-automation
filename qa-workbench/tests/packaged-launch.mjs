@@ -3,10 +3,7 @@ import { cp, mkdir, mkdtemp, realpath, writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { _electron } from "playwright-core";
-import {
-  workbenchAction,
-  workbenchEnvironment,
-} from "./automation-navigation.mjs";
+import { workbenchEnvironment } from "./automation-navigation.mjs";
 
 async function assertSamePath(actual, expected) {
   assert.equal(await realpath(actual), await realpath(expected));
@@ -81,7 +78,7 @@ export async function checkPackagedLaunch({
         await page
           .getByRole("button", { name: "通过 Dashboard", exact: true })
           .waitFor();
-      else await page.getByRole("navigation", { name: "工作台导航" }).waitFor();
+      else await page.getByRole("button", { name: "选择执行器目录" }).waitFor();
       const runtime = await app.evaluate(({ app }) => ({
         packaged: app.isPackaged,
         executable: process.execPath,
@@ -122,15 +119,17 @@ export async function checkPackagedLaunch({
         launches.push(evidence);
       }
 
-      if (directory !== bundled) {
-        await workbenchAction(page, "设置");
-        const dialog = page.getByRole("dialog");
-        await dialog.getByLabel("插件目录", { exact: true }).fill(bundled);
-        await dialog
-          .getByRole("button", { name: "保存设置", exact: true })
-          .click();
-        await dialog.waitFor({ state: "hidden" });
-      }
+      // A working external plugin has no settings panel in V4. Exercise
+      // persistence via the host, then verify the loaded modules after restart.
+      if (directory !== bundled)
+        await page.evaluate(async (pluginsDirectory) => {
+          const { nodePath, outputDirectory } = await window.qa.getSettings();
+          await window.qa.saveSettings({
+            pluginsDirectory,
+            nodePath,
+            outputDirectory,
+          });
+        }, bundled);
       assert.deepEqual(errors, []);
     } finally {
       await app.close();

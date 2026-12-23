@@ -1,8 +1,10 @@
+> 历史记录。文中的入口、命令和验收结论仅适用于当时版本。当前操作请从[项目首页](../../README.md)进入。
+
 # QA 工作台与执行器协作契约
 
 2026-12-16 · 设计基线 · 适用于工作台发起的自动化测试
 
-本文补充[整体架构基线](qa-workbench-executor-baseline.md)。现行接口以[公共合同 v1](../contracts/automation/README.md)和[运行时校验定义](../contracts/automation/src/index.ts)为准。下文标为“扩展”的能力是设计目标，字段名供接口设计使用。联合验收场景尚待实施后验证。
+本文补充[整体架构基线](qa-workbench-executor-baseline.md)。现行接口以[公共合同 v1](../../contracts/automation/README.md)和[运行时校验定义](../../contracts/automation/src/index.ts)为准。下文标为“扩展”的能力是设计目标，字段名供接口设计使用。联合验收场景尚待实施后验证。
 
 工作台的草稿、用例、预览与复跑行为见[前端架构定稿](qa-workbench-frontend-design.md)。分批交付、跨端共同样例和验证入口见[前端实施计划](qa-workbench-frontend-implementation.md)。
 

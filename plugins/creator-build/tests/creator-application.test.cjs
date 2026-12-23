@@ -86,6 +86,16 @@ async function fixture(t, { pause, makeExecution, automatic, inspectPreparationW
     return { ...create(), calls, request, context, create, versions, finished };
 }
 
+test('only the build chain promises group verification and freezes it before automatic discovery', async t => {
+    const { plugin, request, calls } = await fixture(t);
+    const { chains } = await plugin.describe();
+    assert.equal(chains.find(chain => chain.id === 'build').supportsGroupVerification, true);
+    assert.equal(chains.find(chain => chain.id === 'connect').supportsGroupVerification, undefined);
+    const preview = await plugin.preview(request('verification'));
+    assert.equal(preview.automaticPlan.requiresGroupVerification, true);
+    assert.deepEqual(calls, []);
+});
+
 test('same collection, project and item IDs: preparing one draft and starting another preserve unrelated previews', async t => {
     const { plugin, request, versions, finished } = await fixture(t);
     const a = await plugin.preview(request('a'), scope('main'));
@@ -260,7 +270,8 @@ test('two 2.4.12 manual rounds freeze edited parameters and keep separate artifa
         return { status: 'passed', identity: { creatorVersion: session.version, projectPath: session.project },
             buildSubmitted: true, tasks: { idle: true }, execution: { cases: [{
                 platform: selection.platform, outcome: 'passed', task: { id, state: 'success', outputPath, parameters },
-                configuration: { saved: parameters }, artifactCheck: { path, status: 'passed', size: name.length },
+                submission: { status: 'submitted', receipt: { id, parameters: { ...parameters } } },
+                configuration: { saved: parameters }, artifactCheck: { path, nativeTaskId: id, status: 'passed', size: name.length },
             }] } };
     } });
     const { plugin, versions: [target], context, finished } = f;
@@ -840,19 +851,29 @@ for (const mode of ['same-size-replacement', 'different-native', 'linked-failed'
     });
 }
 
-for (const grouped of [false, true]) test('single-target definitions keep the original binding during confirmation, grouped=' + grouped, async t => {
+async function successfulWebBuild(session, selection) {
+    const outputPath = join(session.project, 'build', selection.platform.platformId);
+    const path = join(outputPath, 'index.html');
+    await mkdir(outputPath, { recursive: true });
+    await writeFile(path, 'entry');
+    return {
+        status: 'passed', identity: { creatorVersion: session.version, projectPath: session.project },
+        buildSubmitted: true, tasks: { idle: true }, execution: { cases: [{
+            outcome: 'passed', platform: selection.platform, task: { id: 'one', state: 'success', outputPath },
+            artifactCheck: { status: 'passed', path, size: 5, nativeTaskId: 'one' },
+        }] },
+    };
+}
+
+for (const [grouped, retain] of [[false, true], [true, true], [true, undefined], [true, false]])
+test(`single-target definitions keep the original binding during confirmation, grouped=${grouped}, retain=${retain}`, async t => {
     const { plugin, request, versions, finished, calls, context } = await fixture(t, {
-        makeExecution: ({ cases: [selection] }) => async session => ({
-            status: 'passed', identity: { creatorVersion: session.version, projectPath: session.project },
-            buildSubmitted: true, tasks: { idle: true }, execution: { cases: [
-                { outcome: 'passed', platform: selection.platform, task: { id: 'one', state: 'success' } },
-            ] },
-        }),
+        makeExecution: ({ cases: [selection] }) => session => successfulWebBuild(session, selection),
     });
     const { versionItemId: targetItemId, ...target } = versions[1];
     const prepared = await plugin.prepareCases({ chainId: 'build', targetItemId, target, requestId: 'single-read' }, binding());
     const input = request('single-start');
-    input.target = { ...target, retainAfterBuild: true };
+    input.target = { ...target, ...(retain !== undefined && { retainAfterBuild: retain }) };
     input.definitions = prepared.definitions;
     const [definition] = input.definitions;
     const member = { caseId: definition.id, caseRevision: definition.revision, instanceId: 'single',
@@ -879,16 +900,60 @@ for (const grouped of [false, true]) test('single-target definitions keep the or
     const last = await finished(task);
     assert.equal(last.outcome, 'passed', last.errors.join());
     assert.equal(last.targetUses[0].state, 'released');
-    assert.equal(last.actualTarget.sessionRef.sessionId, prepared.sessionRef.sessionId);
-    assert.equal(last.actualTarget.cleanupState, 'retained');
-    assert.equal((await action(plugin, 'querySession', last.actualTarget.sessionRef)).status, 'available');
+    if (retain === false) {
+        assert.equal(last.actualTarget.cleanupState, 'closed');
+        assert.equal(last.actualTarget.sessionRef, undefined);
+    } else {
+        assert.equal(last.actualTarget.sessionRef.sessionId, prepared.sessionRef.sessionId);
+        assert.equal(last.actualTarget.cleanupState, 'retained');
+        assert.equal((await action(plugin, 'querySession', last.actualTarget.sessionRef)).status, 'available');
+    }
     const record = await json(join(context.outputDirectory, task.id, 'record.json'));
     assert.equal(record.request.target.versionItems, undefined);
+    assert.equal(record.request.target.retainAfterBuild, retain);
+    if (grouped) {
+        assert.deepEqual(record.preview.groups[0].verification, p.groups[0].verification);
+        assert.deepEqual(record.task.groups[0].checks.map(check => check.id), ['native-build', 'artifact.index-html']);
+    } else {
+        assert.deepEqual(record.preview.items[0].verification, p.items[0].verification);
+        assert.deepEqual(p.items[0].verification.checks.map(check => check.id), ['native-build', 'artifact.index-html']);
+    }
     assert.equal(record.task.caseTargets, undefined);
     assert.equal(record.request.targetDefinitions, undefined);
     assert.deepEqual(record.request.definitions, input.definitions);
     assert.equal(record.task.items[0].targetItemId, undefined);
     assert.equal(calls.length, 1);
+});
+
+test('a flat build cannot claim success after losing the raw Builder record', async t => {
+    const runId = Promise.withResolvers();
+    const { plugin, versions, request, finished, context } = await fixture(t, {
+        makeExecution: ({ cases: [selection] }) => async session => {
+            await mkdir(join(context.outputDirectory, await runId.promise, 'builder-result.json'));
+            return successfulWebBuild(session, selection);
+        },
+    });
+    const { versionItemId, ...target } = versions[1];
+    const draft = request('missing-raw');
+    draft.target = target;
+    draft.definitions = (await plugin.prepareCases({ chainId: 'build', target })).definitions;
+    const [definition] = draft.definitions;
+    draft.collection.cases = [{ instanceId: 'entry', caseId: definition.id, caseRevision: definition.revision,
+        parameters: { useCurrentConfiguration: true } }];
+    const preview = await plugin.preview(draft);
+    const task = await plugin.start(preview.id);
+    runId.resolve(task.id);
+    const last = await finished(task);
+    assert.equal(last.outcome, 'failed');
+    assert.match(last.errors.join(), /原始执行记录写入失败/);
+    const { record } = await plugin.detail(task.id);
+    const [item] = record.task.items;
+    assert.equal(record.task.outcome, 'failed');
+    assert.equal(item.status, 'failed');
+    assert.ok(item.checks.length && item.checks.every(check => check.status === 'passed'));
+    assert.ok(item.evidence.some(entry => entry.error));
+    assert.ok(!item.evidence.some(entry => entry.path === 'builder-result.json'));
+    assert.ok(record.artifacts.some(entry => entry.id === 'builder-result' && entry.error));
 });
 
 test('legacy single requests never invent a target from the collection, project or Creator version', async t => {

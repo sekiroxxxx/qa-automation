@@ -12,6 +12,7 @@ import {
   buildTaskVersions,
   versionTitle,
   versionValue,
+  versionWindowStatus,
 } from "./BuildVersionTargets";
 import { memberValues } from "./CollectionSnapshot";
 import { statusLabels } from "./presentation";
@@ -53,7 +54,9 @@ function facts(r: Group | AutomationTask["items"][number]) {
     ),
 
     ...(r.evidence ?? []).flatMap((e) =>
-      e.error ? [e.title + " · " + e.error] : [],
+      e.error
+        ? ["归档异常 · " + e.title + " · " + e.error]
+        : e.path ? ["证据 · " + e.title + " · " + e.path] : [],
     ),
   ];
 }
@@ -93,7 +96,14 @@ export function reportData(
       ?.platforms.find((p) =>
         p.groups.some((matchesGroup) => matchesGroup.groupId === groupId),
       );
+    const verification =
+      discovered?.groups.find((g) => g.groupId === groupId)?.verification ??
+      detail.record?.preview.groups?.find(matches)?.verification;
+    const missing = verification?.checks.filter(
+      (check) => check.required && !group?.checks?.some((c) => c.id === check.id),
+    ) ?? [];
     const version = versions.find((v) => v.id === id);
+    const cleanup = versionWindowStatus(version?.actual ?? (!id ? task.actualTarget : undefined));
     const target = version?.target ?? (id ? {} : task.requestedTarget);
     const defs = id
       ? input?.targetDefinitions?.find((d) => d.targetItemId === id)
@@ -174,8 +184,12 @@ export function reportData(
       status,
       reason,
       conflict: !!failure && status !== "failed",
+      uncovered: verification?.uncovered ?? [],
       details: [
+        ...missing.map((c) => "必需检查未回报 · " + c.title +
+          (c.expected === undefined ? "" : " · 预期 " + displayValue(c.expected))),
         ...(group ? facts(group) : []),
+        ...(cleanup ? ["窗口收尾 · " + cleanup] : []),
         ...items.flatMap((i) => [
           [i.title, labels[i.status], i.reason].filter(Boolean).join(" · "),
           ...facts(i),
@@ -289,6 +303,7 @@ function ReportRow({
         <td>
           <strong className="v4-verdict">{labels[row.status]}</strong>
           {row.reason && <p>{row.reason}</p>}
+          {!!row.uncovered.length && <small>未覆盖 · {row.uncovered.join("、")}</small>}
           {row.conflict && <p>成员失败，与组合结果不一致</p>}
         </td>
         <td>

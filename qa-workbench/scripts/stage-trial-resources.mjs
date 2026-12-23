@@ -28,6 +28,7 @@ export async function stageCreatorInputs(root, destination) {
     "plugin",
     "executor",
     "connectors",
+    "shared",
   ]) {
     await cp(join(root, name), join(destination, name), {
       recursive: true,

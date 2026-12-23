@@ -9,8 +9,10 @@ import { chromium } from 'playwright-core';
 import vm from 'node:vm';
 import { connectBrowser, inspectCreatorWindow, observedCreatorPage } from '../connectors/launcher/creator-session.mjs';
 import { windowObservation } from '../connectors/launcher/window-observation.mjs';
-import { setObservedCheckbox } from '../connectors/launcher/observed-controls.mjs';
+import { loginInstructions, setObservedCheckbox, visibleLoginPrompt } from '../connectors/launcher/observed-controls.mjs';
 import { remaining, withDeadline } from '../connectors/launcher/common.mjs';
+import { assertInteractive } from '../executor/lifecycle.mjs';
+import choiceMenu from '../executor/core/configuration/choice-menu.js';
 
 test('the installed Playwright never answers application dialogs during attach, use or detach', async t => {
     const endpoint = 'http://127.0.0.1:31200';
@@ -128,13 +130,116 @@ test('Creator 3 guards the editor and current Builder without inspecting backgro
     assert.equal(frames[0].events.size, 0);
 });
 
+test('an unbound choice menu never sends a cleanup key, while unattributed input still blocks interaction', async () => {
+    const { frames, active, monitor } = fixture();
+    await monitor.begin(active);
+    const session = { inspectWindow: () => monitor.inspect(active) };
+    for (const remainsOpen of [false, true]) {
+        let expanded = false, clicks = 0;
+        const keys = [];
+        const trigger = {
+            count: () => 1, isVisible: () => true, isEnabled: () => true, innerText: () => 'original',
+            getAttribute: name => ({ id: 'trigger', 'aria-expanded': String(expanded), 'aria-controls': 'first second' })[name],
+            click() { clicks++; expanded = remainsOpen; },
+            press(key) { keys.push(key); frames[0].events.get('keydown')({ isTrusted: true, type: 'keydown', key }); },
+        };
+        await assert.rejects(choiceMenu.withChoiceMenu(trigger, { locator: () => trigger }, 'field',
+            () => assert.fail('menu association was not verified'), () => assertInteractive(session)), error => {
+            assert.equal(error.code, 'UI_CHOICE_MENU_UNBOUND');
+            assert.equal(error.choiceCleanupError?.code, remainsOpen ? 'UI_CHOICE_MENU_RESTORE_FAILED' : undefined);
+            return true;
+        });
+        assert.equal(clicks, 1);
+        assert.deepEqual(keys, []);
+        assert.equal(expanded, remainsOpen);
+        assert.deepEqual((await monitor.inspect(active)).reasons, []);
+    }
+    frames[0].events.get('keydown')({ isTrusted: true, type: 'keydown', key: 'Escape' });
+    await assert.rejects(assertInteractive(session), error => error.outcome === 'blocked' && error.preserve === true &&
+        /无法确认来源的输入事件.*保存.*手动关闭/.test(error.message));
+    await monitor.remove(active);
+});
+
+test('login needs a visible sign-in prompt, not an unrelated modal or a password field alone', async () => {
+    const { frames, active, monitor } = fixture();
+    await monitor.begin(active);
+    const visible = { getClientRects: () => [1] };
+    const button = { ...visible, innerText: '确认' };
+    let password = true;
+    const dialog = { ...visible, querySelectorAll: selector => selector.includes('button') ? [button] : password ? [visible] : [] };
+    frames[0].context.document.querySelectorAll = selector => selector.includes('dialog') ? [dialog] : [];
+    assert.equal((await monitor.inspect(active)).loginPending, false);
+    button.innerText = '登录';
+    assert.equal((await monitor.inspect(active)).loginPending, true);
+    password = false;
+    assert.equal((await monitor.inspect(active)).loginPending, false);
+    button.innerText = '请先登录';
+    const evidence = await monitor.inspect(active);
+    assert.equal(evidence.loginPending, true);
+    assert.equal(evidence.safeToClose, false);
+    button.getClientRects = () => [];
+    assert.equal((await monitor.inspect(active)).loginPending, false);
+    frames[0].events.get('input')({ isTrusted: true });
+    frames[0].context.document.querySelectorAll = () => [];
+    const afterLogin = await monitor.inspect(active);
+    assert.equal(afterLogin.loginPending, false);
+    assert.equal(afterLogin.safeToClose, false);
+    assert.deepEqual(afterLogin.reasons, ['input-observed']);
+    assert.match(loginInstructions, /无法确认来源的输入事件.*保存.*手动关闭.*重新获取用例/);
+});
+
+for (const stage of ['classify', 'install']) for (const failure of ['error', 'timeout']) {
+    test('an optional child modal survives ' + stage + ' ' + failure, async t => {
+        const { frames, active, monitor } = fixture();
+        await monitor.begin(active);
+        if (stage === 'install') frames[1] = renderer();
+        const child = frames[1];
+        child.modal.visible = true;
+        const original = child.frame.evaluate;
+        const reached = Promise.withResolvers();
+        const late = Promise.withResolvers();
+        child.frame.evaluate = (fn, input) => {
+            if (stage === 'classify' ? fn === visibleLoginPrompt : input?.action === 'install') {
+                reached.resolve();
+                if (failure === 'timeout') return late.promise;
+                throw new Error('frame changed');
+            }
+            return original(fn, input);
+        };
+        t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 });
+        const inspecting = monitor.inspect(active);
+        await reached.promise;
+        if (failure === 'timeout') t.mock.timers.tick(1800);
+        const evidence = await inspecting;
+        late.resolve(true);
+        assert.deepEqual(evidence.reasons, ['modal-visible']);
+        assert.equal(evidence.safeToClose, false);
+        assert.equal(evidence.loginPending, false);
+    });
+}
+
+test('a fresh guard cannot erase a modal seen earlier in the same inspection', async () => {
+    const { frames, active, monitor } = fixture();
+    await monitor.begin(active);
+    const child = frames[1] = renderer();
+    child.modal.visible = true;
+    const original = child.frame.evaluate;
+    child.frame.evaluate = (fn, input) => {
+        if (input?.action === 'install') child.modal.visible = false;
+        return original(fn, input);
+    };
+    assert.equal((await monitor.inspect(active)).safeToClose, false);
+    assert.ok(child.events.has('input'));
+    assert.equal((await monitor.inspect(active)).safeToClose, true);
+});
+
 test('local dialog and unavailable editor are protected; a new clean document is verified currently', async () => {
     const { frames, active, monitor } = fixture();
     await monitor.begin(active);
     frames[0].modal.visible = true;
     const modal = await monitor.inspect(active);
     assert.deepEqual(modal.reasons, ['modal-visible']);
-    assert.equal(modal.loginPending, true);
+    assert.equal(modal.loginPending, false);
     assert.equal(modal.safeToClose, false);
     frames[0].modal.visible = false;
     const original = frames[0].frame.evaluate;

@@ -5,6 +5,7 @@ import { chromium } from 'playwright-core';
 import { LaunchError, checkStop, deadline, ownWebSocket, remaining, waitFor, withDeadline } from './common.mjs';
 import { projectIdentity } from './project.mjs';
 import { windowObservation } from './window-observation.mjs';
+import { loginInstructions, visibleLoginPrompt } from './observed-controls.mjs';
 
 export function pagePath(url, appPath, windows = process.platform === 'win32') {
   try {
@@ -116,7 +117,10 @@ async function waitForEditor(endpoint, app, project, until, signal) {
     if (targets.length > 1) throw new LaunchError('editor-ready', '编辑器页面目标不唯一');
     const url = targets[0]?.webSocketDebuggerUrl;
     if (!ownWebSocket(url, endpoint)) return false;
-    const identity = await readRenderer(url, '(' + creatorIdentity.toString() + ')()', until, signal);
+    const identity = await readRenderer(url,
+      '(' + creatorIdentity.toString() + ')() || (document.querySelectorAll && (' + visibleLoginPrompt.toString() + ')())',
+      until, signal);
+    if (identity === true) throw new LaunchError('editor-ready', loginInstructions);
     if (!identity) return false;
     await verifyIdentity(identity, app, project);
     return true;
@@ -357,6 +361,10 @@ export function creatorSession(host, owner, app, project, target, observer, temp
     get endpoint() { return state() === 'connected' ? connection.endpoint : undefined; },
     get browser() { return state() === 'connected' ? connection.browser : undefined; },
     get page() { return state() === 'connected' ? connection.page : undefined; },
+    loginPending() {
+      assertCanControl();
+      return session.page.evaluate(visibleLoginPrompt);
+    },
     status: snapshot,
     connect({ timeoutMs, until = deadline(timeoutMs), signal } = {}) {
       return exclusive(async () => {

@@ -10,11 +10,13 @@ import { message } from "../automation/presentation";
 import { isCreatorBuild } from "../automation/buildStudioModel";
 
 export function ExecutorRecovery({
+  onRecovered,
   errors,
   saved,
   tasks,
   openTask,
 }: {
+  onRecovered: () => void;
   errors: string[];
   saved: SavedCollection[];
   tasks: AutomationTask[];
@@ -52,7 +54,7 @@ export function ExecutorRecovery({
         nodePath: current.nodePath,
         outputDirectory: current.outputDirectory,
       });
-      window.location.reload();
+      onRecovered();
     } catch (e) {
       setError(message(e));
     } finally {

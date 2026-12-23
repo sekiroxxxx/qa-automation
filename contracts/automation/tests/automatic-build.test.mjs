@@ -7,7 +7,22 @@ import {
   previewSchema,
   requestSchema,
   discoveryCheckpointSchema,
+  verificationSchema,
 } from "../dist/index.js";
+
+test("verification is optional in old discoveries and requires unique checks including native build", () => {
+  const { record } = automaticBuildFixture();
+  const group = record.task.discoveries[0].platforms[0].groups[0];
+  const native = { id: "native-build", title: "原生构建", required: true };
+  const parameter = { id: "md5", title: "MD5", required: true, expected: false };
+  group.verification = { checks: [native, parameter], uncovered: ["平台专项"] };
+  assert.deepEqual(recordSchema.parse(record), record);
+  for (const checks of [
+    [], [parameter], [{ ...native, required: false }], [native, native],
+    [native, { ...parameter, id: " " }],
+  ])
+    assert.equal(verificationSchema.safeParse({ checks }).success, false);
+});
 
 test("automatic preview and archives retain deferred counts, project identity and per-platform scope", () => {
   const f = automaticBuildFixture();

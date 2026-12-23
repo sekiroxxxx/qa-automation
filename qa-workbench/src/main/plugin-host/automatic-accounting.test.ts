@@ -46,6 +46,48 @@ test("automatic preview freezes only the complete queue, template resolution and
   };
   check();
 });
+test("the frozen automatic rule rejects a missing whole manifest even in a self-consistent offline report", () => {
+  const record = recordSchema.parse(automaticBuildFixture().record);
+  const { request, preview, task } = record;
+  const check = () => validateGroupPlan(request, preview, task.caseTargets, true);
+  assert.throws(check, /自动预览.*验证清单/);
+  preview.automaticPlan!.requiresGroupVerification = true;
+  check();
+  task.outcome = "passed";
+  task.errors = [];
+  const native = { id: "native-build", title: "原生构建" };
+  for (const item of task.items) item.status = "passed";
+  for (const row of task.groups!) {
+    row.status = "passed";
+    for (const nativeTask of row.nativeTasks!) nativeTask.state = "success";
+    row.checks = [{ ...native, status: "passed", actual: "success" }];
+  }
+  for (const target of task.discoveries!)
+    for (const platform of target.platforms)
+      for (const group of platform.groups)
+        group.verification = { checks: [{ ...native, required: true }] };
+  const archived = recordSchema.parse(JSON.parse(JSON.stringify(record)));
+  const scope = confirmedScope(request, archived.preview, false, task.caseTargets);
+  assert.equal(accountResults(archived.task, scope), archived.task);
+  const last = archived.task.groups!.at(-1)!;
+  last.nativeTasks![0].state = "failed";
+  const contradictory = accountResults(archived.task, scope);
+  assert.equal(contradictory.outcome, "unknown");
+  assert.equal(contradictory.groups!.at(-1)!.status, "unknown");
+  assert.match(contradictory.errors.join(), /原生任务状态与通过结论不一致/);
+  last.nativeTasks![0].state = "success";
+  const group = archived.task.discoveries![1].platforms[0].groups[0];
+  delete group.verification;
+  const result = accountResults(archived.task, scope);
+  assert.equal(result.outcome, "unknown");
+  assert.equal(result.groups!.find((g) => g.groupId === group.groupId)?.status, "unknown");
+  assert.match(result.errors.join(), /发现的组合缺少验证清单/);
+  assert.match(accountResults(archived.task, scope, undefined, false).errors.join(), /验证清单/);
+  delete archived.preview.automaticPlan!.requiresGroupVerification;
+  const legacy = confirmedScope(request, archived.preview, false, task.caseTargets);
+  assert.equal(accountResults(archived.task, legacy), archived.task);
+});
+
 test("discovery accounts for clear failure, interrupted discovery, skipped and late platforms", () => {
   const f = automaticBuildFixture();
   for (const raw of [f.record, f.interrupted]) {
@@ -126,6 +168,16 @@ test("retry of the saved GI project keeps its receipt, and a native task has one
     errors: [],
   };
   assert.equal(accountResults(retryTask, scope), retryTask);
+  const group = retryTask.discoveries[0].platforms[0].groups[0];
+  const native = { id: "native-build", title: "原生构建" };
+  group.verification = { checks: [{ ...native, required: true }] };
+  retryTask.groups[0].checks = [];
+  const missing = accountResults(retryTask, scope);
+  assert.equal(missing.outcome, "unknown");
+  assert.match(missing.errors.join(), /原生构建.*缺少结果/);
+  retryTask.groups[0].checks.push({ ...native, status: "passed", actual: "success" });
+  retryTask.groups[0].nativeTasks![0].state = "success";
+  assert.equal(accountResults(retryTask, scope), retryTask);
   row.creationReceiptId = "other";
   assert.match(
     accountResults(retryTask, scope).errors.join(" "),
@@ -155,6 +207,12 @@ test("a single preview starts once, then the offline host checks sealed discover
     nodePath: process.execPath,
   };
   const pluginDir = join(options.pluginsDirectory, "sample");
+  const native = { id: "native-build", title: "原生构建" };
+  f.task.discoveries[1].platforms[0].groups[0].verification = {
+    checks: [{ ...native, required: true }],
+  };
+  f.task.groups.at(-1).checks = [{ ...native, status: "passed", actual: "success" }];
+  f.task.groups.at(-1).nativeTasks[0].state = "success";
   await mkdir(pluginDir, { recursive: true });
   await writeFile(
     join(pluginDir, "qa-plugin.json"),
@@ -204,6 +262,11 @@ test("a single preview starts once, then the offline host checks sealed discover
   assert.deepEqual(detail.task, f.task);
   assert.equal(detail.actions, undefined);
   assert.equal(await reader.artifact(ref, a.id), "original evidence");
+
+  const stripped = structuredClone(f.record);
+  delete stripped.task.discoveries[1].platforms[0].groups[0].verification;
+  await writeFile(file, JSON.stringify(stripped));
+  assert.match((await reader.detail(ref)).task.errors.join(), /已登记的平台清单/);
 
   // Dropping both expected and reported rows from the final archive must not
   // redefine the already published pre-submission footprint.

@@ -1,42 +1,16 @@
-import { ExecutorRecovery } from "../creator/ExecutorRecovery";
-import type {
-  BuildDraft,
-  ReplayOrigin,
-} from "../../../domain/automation/buildDraft";
-import { sameReplay } from "../../../domain/automation/buildDraft";
 import { advanceDraft } from "../../../domain/automation/buildPlan";
 import { invalidatePreview } from "./taskRuntime";
 import { draftIdentity } from "../../../domain/automation/buildDraft";
-import { lazy, useEffect, useState } from "react";
-import {
-  recordSchema,
-  type PluginDescriptor,
-  type TaskRef,
-  type AutomationRecord,
-  type AutomationTask,
-} from "@qa/automation-contracts";
+import { lazy, useState } from "react";
+import { useWorkspace, type WorkspaceProps } from "./useWorkspace";
+import { PersonalBuildStudio } from "./PersonalBuildStudio";
 import type { SavedCollection } from "../../../domain/automation/collections";
-import type { AutomationLocation } from "../navigation";
-import { chooseFile } from "../../browserBridge";
-import {
-  draftKeys,
-  readDraft,
-  replaceStoredDraft,
-  useDraftRevision,
-} from "../../components/useDraft";
+import { readDraft, replaceStoredDraft } from "../../components/useDraft";
 import { Dialog } from "../../components/Dialog";
-import { lastChain } from "../workspace/navigationMemory";
 import { ChainPicker } from "./ChainPicker";
-import { BuildStudio } from "./BuildStudio";
-import {
-  creatorRoundBeforeRetry,
-  dashboardBuildDraft,
-  readBuildRound,
-} from "./automaticBuildDraft";
+import { readBuildRound } from "./automaticBuildDraft";
 import {
   buildDraftSchema,
-  buildRoundStorageKey,
-  creatorRetryPrefix,
   freshMaterialTarget,
   isBuildStudio,
   isCreatorBuild,
@@ -45,20 +19,9 @@ import {
   newTestChains,
   roundKey,
 } from "./buildStudioModel";
-import { draftFailure } from "../../draftStore";
 import { statusLabels, taskKey, message } from "./presentation";
-
-import { TaskView } from "./TaskView";
-import {
-  replayGroups,
-  replayRound,
-} from "../../../domain/automation/buildReplay";
-
 import { CollectionLibrary } from "./CollectionLibrary";
-
-import { collectionDraftKey } from "./collectionDrafts";
 import { TargetQueuePanel } from "./TargetQueuePanel";
-import { useTasks } from "./useTasks";
 
 const CollectionEditor = lazy(() =>
   import("./CollectionEditor").then((m) => ({ default: m.CollectionEditor })),
@@ -71,291 +34,32 @@ const SavedRunPreparation = lazy(() =>
 const TaskContinuation = lazy(() =>
   import("./TaskContinuation").then((m) => ({ default: m.TaskContinuation })),
 );
-export function AutomationWorkspace({
-  back,
-  backLabel,
-  showHistory,
-  openTask,
-  follow,
-  reference,
-  initialVersionId,
-  creatorOnly = false,
-  recordsOnly = false,
-  visible = true,
-  saved,
-  save,
-  location,
-  navigate,
-}: {
-  back: () => void;
-  backLabel?: string;
-  showHistory?: () => void;
-  openTask: (ref: TaskRef, versionItemId?: string) => void;
-  follow?: (
-    record: AutomationRecord,
-    item: AutomationTask["items"][number],
-  ) => void;
-  reference?: TaskRef;
-  initialVersionId?: string;
-  creatorOnly?: boolean;
-  recordsOnly?: boolean;
-  visible?: boolean;
-  saved: SavedCollection[];
-  save: (values: SavedCollection[]) => Promise<boolean>;
-  location?: AutomationLocation;
-  navigate?: (next: AutomationLocation) => void;
-}) {
-  const [hostId, setHostId] = useState<string>();
-  const [plugins, setPlugins] = useState<PluginDescriptor[]>([]);
-  const [catalogErrors, setCatalogErrors] = useState<string[]>([]);
-  const [loaded, setLoaded] = useState(false);
-  const [error, setError] = useState("");
+
+export function AutomationWorkspace(props: WorkspaceProps) {
+  const { recordsOnly, saved, save, openTask } = props;
+  const {
+    taskView,
+    loaded,
+    error,
+    setError,
+    catalogErrors,
+    errors,
+    tasks,
+    tasksLoading,
+    current,
+    plugins,
+    plugin,
+    chain,
+    enterChain,
+    go,
+    openEditor,
+    importRecord,
+    studioProps,
+    studioKey,
+  } = useWorkspace(props, false);
   const [preparing, setPreparing] = useState<SavedCollection>();
   const [loadChoice, setLoadChoice] = useState<SavedCollection>();
-
-  const { tasks, errors, loading: tasksLoading } = useTasks(visible);
-  useDraftRevision();
-  useEffect(() => {
-    let live = true;
-    void window.qa
-      .plugins()
-      .then(
-        (c) => {
-          if (live) {
-            setPlugins(
-              creatorOnly
-                ? c.plugins.filter((p) => p.id === "creator-build")
-                : c.plugins,
-            );
-            setHostId(c.hostId);
-            setCatalogErrors(c.errors);
-          }
-        },
-        (e) => {
-          if (live) setError(message(e));
-        },
-      )
-      .finally(() => {
-        if (live) setLoaded(true);
-      });
-    return () => {
-      live = false;
-    };
-  }, [creatorOnly]);
-  useEffect(() => {
-    if (
-      !visible ||
-      !loaded ||
-      recordsOnly ||
-      reference ||
-      (location && location.view !== "new")
-    )
-      return;
-    const available = plugins.flatMap((p) =>
-      newTestChains(p).map((c) => ({ p, c })),
-    );
-    const first =
-      available.find(
-        ({ p, c }) => p.id === "creator-build" && c.id === "build",
-      ) ?? (creatorOnly ? undefined : available[0]);
-    if (creatorOnly && !first?.c.caseTargets) return;
-    if (first && (!isCreatorBuild(first.p.id, first.c.id) || !tasksLoading))
-      enterChain(first.p.id, first.c.id);
-  }, [
-    creatorOnly,
-    visible,
-    loaded,
-    plugins,
-    recordsOnly,
-    reference,
-    location,
-    tasksLoading,
-  ]);
-  const retryChain = plugins
-    .find(
-      (plugin) =>
-        plugin.id === reference?.pluginId && plugin.id === "creator-build",
-    )
-    ?.chains.find((chain) => chain.id === "build");
-  function openReplay(origin: ReplayOrigin, create: () => BuildDraft) {
-    const { pluginId, chainId } = origin;
-    const prefix = roundKey(pluginId, chainId) + ":";
-    const existing = draftKeys(prefix + creatorRetryPrefix).filter((key) => {
-      const draft = buildDraftSchema.safeParse(readDraft(key)).data;
-      return draft && sameReplay(origin, draft);
-    });
-    if (existing.length > 1)
-      throw new Error("存在多份同来源复跑草稿，请先核对。");
-    let id = existing[0]?.slice(prefix.length);
-    if (!id) {
-      const retry = create();
-      id = retry.collection.id;
-      const problem = replaceStoredDraft(
-        buildRoundStorageKey(pluginId, chainId, id),
-        {
-          ...retry,
-          draftId: crypto.randomUUID(),
-          replayOf: origin,
-        },
-      );
-      if (problem) throw new Error(problem);
-    }
-    navigate?.({
-      view: "round",
-      pluginId,
-      chainId,
-      collectionId: id,
-      studioPage: "work",
-    });
-  }
-  if (reference)
-    return (
-      <TaskView
-        key={reference.pluginId + ":" + reference.taskId}
-        reference={reference}
-        lifecycleHost={
-          retryChain?.setupActions?.some(
-            (action) => action.id === "queryLifecycle",
-          )
-            ? hostId
-            : undefined
-        }
-        backLabel={backLabel}
-        showHistory={showHistory}
-        stableStore={{ saved, save }}
-        initialVersionId={initialVersionId}
-        visible={visible}
-        studioNavigate={
-          plugins.some((p) => p.id === reference.pluginId)
-            ? (studioPage, chainId) =>
-                navigate?.(
-                  studioPage === "history" &&
-                    !isCreatorBuild(reference.pluginId, chainId)
-                    ? { view: "history", pluginId: reference.pluginId, chainId }
-                    : {
-                        view: "round",
-                        pluginId: reference.pluginId,
-                        chainId,
-                        collectionId: crypto.randomUUID(),
-                        studioPage,
-                      },
-                )
-            : undefined
-        }
-        retryRound={
-          navigate && retryChain
-            ? (record: AutomationRecord, origin) => {
-                if (
-                  record.task.id !== reference.taskId ||
-                  record.task.pluginId !== reference.pluginId ||
-                  record.request.collection.revision !== retryChain.revision
-                )
-                  throw new Error("原任务身份或链路修订已变化，请重新核对。");
-                if (
-                  record.request.target.buildMode === "automatic"
-                    ? !retryChain.supportsAutomaticBuild ||
-                      !retryChain.caseTargets
-                    : !retryChain.supportsExecutionGroups
-                )
-                  throw new Error("当前执行器不支持原报告的构建方式。");
-                openReplay(
-                  {
-                    ...reference,
-                    chainId: retryChain.id,
-                    requestId: record.request.requestId,
-                    intent: "round",
-                  },
-                  () => replayRound(record, retryChain.caseTargets, origin),
-                );
-              }
-            : undefined
-        }
-        retryGroups={
-          navigate && retryChain?.supportsExecutionGroups
-            ? (source, requestId) => {
-                if (source.collection.revision !== retryChain.revision)
-                  throw new Error("报告的构建链路修订已变化，请重新确认用例。");
-                openReplay(
-                  {
-                    ...reference,
-                    chainId: retryChain.id,
-                    requestId,
-                    intent: "failed",
-                  },
-                  () => replayGroups(source, "failed"),
-                );
-              }
-            : undefined
-        }
-        retryAutomatic={
-          navigate &&
-          retryChain?.supportsAutomaticBuild &&
-          retryChain.caseTargets
-            ? (row, requestId) =>
-                openReplay(
-                  {
-                    ...reference,
-                    chainId: retryChain.id,
-                    requestId,
-                    intent: "project",
-                    targetItemId: row.versionItemId,
-                  },
-                  () => {
-                    const previous = readBuildRound(
-                      reference.pluginId,
-                      retryChain,
-                    );
-                    return dashboardBuildDraft(
-                      retryChain,
-                      [row],
-                      {
-                        projectRoot:
-                          previous?.creatorSettings?.projectRoot ?? "",
-                        defaultTemplate:
-                          previous?.creatorSettings?.defaultTemplate ??
-                          "hello-world",
-                        retry: true,
-                      },
-                      creatorRetryPrefix + crypto.randomUUID(),
-                    );
-                  },
-                )
-            : undefined
-        }
-        back={back}
-        follow={follow}
-      />
-    );
-  if (creatorOnly && !loaded)
-    return <p role="status">正在读取 Creator 执行器…</p>;
-  if (
-    creatorOnly &&
-    !plugins.some((p) =>
-      p.chains.some((c) => isCreatorBuild(p.id, c.id) && c.caseTargets),
-    )
-  ) {
-    return (
-      <ExecutorRecovery
-        errors={[
-          ...new Set([error, ...catalogErrors, ...errors].filter(Boolean)),
-        ]}
-        saved={saved}
-        tasks={tasks.filter((t) => isCreatorBuild(t.pluginId, t.chainId))}
-        openTask={openTask}
-      />
-    );
-  }
-  const current: AutomationLocation = recordsOnly
-    ? { view: "history" }
-    : (location ?? { view: "new" });
-  const plugin =
-    current.view === "new"
-      ? undefined
-      : plugins.find((p) => p.id === current.pluginId);
-  const chain =
-    current.view === "new"
-      ? undefined
-      : plugin?.chains.find((c) => c.id === current.chainId);
+  if (taskView) return taskView;
   const scope =
     current.view === "new"
       ? {}
@@ -432,73 +136,6 @@ export function AutomationWorkspace({
       setError(message(e));
     }
   }
-  const failure =
-    current.view === "round"
-      ? draftFailure(
-          buildRoundStorageKey(
-            current.pluginId,
-            current.chainId,
-            current.collectionId,
-          ),
-        )
-      : current.view === "editor" &&
-        draftFailure(
-          chain?.targetQueue
-            ? "target-queue:" + current.pluginId + ":" + current.chainId
-            : collectionDraftKey({
-                pluginId: current.pluginId,
-                chainId: current.chainId,
-                id: current.collectionId,
-              }),
-        );
-  function go(next: AutomationLocation) {
-    if (failure) {
-      setError("当前草稿保存失败，请在原处重试或丢弃后再切换。");
-      return;
-    }
-    setError("");
-    navigate?.(next);
-  }
-  function openEditor(
-    pluginId: string,
-    chainId: string,
-    collectionId: string = crypto.randomUUID(),
-  ) {
-    go({ view: "editor", pluginId, chainId, collectionId });
-  }
-  function enterChain(pluginId: string, chainId: string) {
-    if (isCreatorBuild(pluginId, chainId)) {
-      const active = tasks.find(
-        (task) =>
-          task.pluginId === pluginId &&
-          task.chainId === chainId &&
-          ["preparing", "running", "stopping"].includes(task.lifecycle),
-      );
-      if (active) {
-        openTask({ pluginId, taskId: active.id });
-        return;
-      }
-    }
-    const savedLocation = lastChain(pluginId, chainId);
-    if (savedLocation && (!creatorOnly || savedLocation.view === "round")) {
-      go(
-        isCreatorBuild(pluginId, chainId) &&
-          savedLocation.view === "round" &&
-          savedLocation.studioPage === "library"
-          ? { ...savedLocation, studioPage: "work" }
-          : savedLocation,
-      );
-      return;
-    }
-    if (isBuildStudio(pluginId, chainId))
-      go({
-        view: "round",
-        pluginId,
-        chainId,
-        collectionId: crypto.randomUUID(),
-      });
-    else openEditor(pluginId, chainId);
-  }
   const visibleTasks = tasks.filter(
     (t) =>
       current.view === "history" &&
@@ -506,22 +143,6 @@ export function AutomationWorkspace({
       (!current.chainId || t.chainId === current.chainId) &&
       (!current.collectionId || t.collectionId === current.collectionId),
   );
-  async function importRecord() {
-    try {
-      const file = await chooseFile();
-      if (!file) return;
-      const record = recordSchema.parse(JSON.parse(await file.text()));
-      if (
-        creatorOnly &&
-        !isCreatorBuild(record.task.pluginId, record.task.chainId)
-      )
-        throw new Error("请选择 Creator 构建运行记录。");
-      await window.qa.importRecord(record);
-      openTask({ pluginId: record.task.pluginId, taskId: record.task.id });
-    } catch (e) {
-      setError(message(e));
-    }
-  }
   const studio =
     (current.view === "round" || current.view === "editor") &&
     chain &&
@@ -539,7 +160,7 @@ export function AutomationWorkspace({
       data-page="automation-entry"
     >
       {recordsOnly && <h2>自动化记录</h2>}
-      {!creatorOnly && !recordsOnly && !studio && (
+      {!recordsOnly && !studio && (
         <nav
           className="automation-nav compact-route-nav"
           aria-label="自动化导航"
@@ -703,11 +324,7 @@ export function AutomationWorkspace({
             <TargetQueuePanel
               plugins={plugins}
               switchChain={enterChain}
-              exit={() =>
-                creatorOnly
-                  ? enterChain("creator-build", "build")
-                  : go({ view: "resume" })
-              }
+              exit={() => go({ view: "resume" })}
               history={() => go({ view: "history", ...scope })}
               key={plugin.id + ":" + chain.id}
               plugin={plugin}
@@ -715,68 +332,13 @@ export function AutomationWorkspace({
               queue={chain.targetQueue}
               openTask={openTask}
             />
-          ) : isBuildStudio(plugin.id, chain.id) ? (
-            <BuildStudio
-              importRecord={creatorOnly ? importRecord : undefined}
-              standalone={creatorOnly}
-              hostId={hostId}
-              visible={visible}
-              plugins={plugins}
-              switchChain={enterChain}
-              key={[
-                current.view,
-                plugin.id,
-                chain.id,
-                current.collectionId,
-              ].join(":")}
-              plugin={plugin}
-              chain={chain}
-              round={current.view === "round"}
-              collectionId={current.collectionId}
-              saved={saved}
-              save={save}
-              openTask={openTask}
-              returnToRound={(page = "work") => {
-                const savedRound = readBuildRound(plugin.id, chain);
-                const original = savedRound?.creatorSettings?.retry
-                  ? creatorRoundBeforeRetry(
-                      chain,
-                      String(savedRound.target.dashboardPath ?? ""),
-                    )
-                  : savedRound;
-                if (savedRound?.creatorSettings?.retry && original) {
-                  const problem = replaceStoredDraft(
-                    roundKey(plugin.id, chain.id),
-                    original,
-                  );
-                  if (problem) {
-                    setError(problem);
-                    return;
-                  }
-                }
-                go({
-                  view: "round",
-                  pluginId: plugin.id,
-                  chainId: chain.id,
-                  collectionId: original?.collection.id ?? crypto.randomUUID(),
-                  studioPage: page,
-                });
-              }}
-              page={current.studioPage ?? "work"}
-              historyId={current.historyId}
-              tasks={tasks}
-              tasksLoading={tasksLoading}
-              switchPage={(studioPage, historyId) =>
-                go({ ...current, studioPage, historyId })
-              }
-              openSaved={(id) => openEditor(plugin.id, chain.id, id)}
+          ) : studioProps ? (
+            <PersonalBuildStudio
+              key={studioKey}
+              {...studioProps}
               useSaved={prepare}
               useDraftInRound={(v) => loadRound(v, true)}
-              exit={() =>
-                creatorOnly
-                  ? enterChain("creator-build", "build")
-                  : go({ view: "resume" })
-              }
+              exit={() => go({ view: "resume" })}
             />
           ) : (
             <CollectionEditor

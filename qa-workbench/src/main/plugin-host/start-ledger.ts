@@ -28,6 +28,7 @@ import {
   type TaskOrigin,
 } from "../../shared/automationHost.js";
 import { atomicWrite, hash, json, readJson, Serial } from "../files.js";
+import { expectedExecutions } from "./result-accounting.js";
 
 const snapshotSchema = z.object({
   request: requestSchema,
@@ -303,7 +304,7 @@ export class StartLedger {
           draftId: context?.draftId,
           inputRev: context?.inputRev,
           ...context?.origin,
-          executions: (preview.expectedItems ?? []).map(
+          executions: (expectedExecutions(preview) ?? []).map(
             ({ id, targetItemId, groupId, instanceId }) => ({
               executionItemId: id,
               targetItemId,

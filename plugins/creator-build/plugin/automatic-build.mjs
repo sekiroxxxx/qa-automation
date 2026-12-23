@@ -3,8 +3,9 @@ import { newPreviewId } from '../executor/application/preview-permits.mjs';
 import { realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { chainId, definitionFor, normalizeTarget, pluginId } from './cases.mjs';
-import { writeJson } from './results.mjs';
+import { writeJson } from '../shared/json.mjs';
 import { assertProjectCreationAllowed } from '../connectors/launcher/project.mjs';
+import verificationRules from '../executor/core/evidence/artifact-verification.js';
 import agc from '../executor/core/configuration/agc-material.js';
 
 const groupingRevision = 'current-configuration-per-platform-v1';
@@ -93,7 +94,7 @@ export async function previewAutomaticBuild(request, projectCreation) {
         }
         if (preview.reason) return { preview };
         preview.canStart = true;
-        preview.automaticPlan = { platformScope: 'all', groupingRevision,
+        preview.automaticPlan = { platformScope: 'all', groupingRevision, requiresGroupVerification: true,
             targets: targets.map(({ targetItemId, project }) => ({ targetItemId, project })) };
         return { preview, request, targets, groups: [], members: [] };
     } catch (error) {
@@ -167,8 +168,9 @@ export async function registerAutomaticDiscovery(state, item, prepared, checkpoi
         const scope = { groupId, targetItemId, platformId };
         const pending = () => ({ title, status: 'pending', checks: [], nativeTasks: [], evidence: [] });
         const reuse = { version: 1, useCurrentConfiguration: true, caseRevision: definition.revision, definition };
-        entry.groups.push({ groupId, title, expectedItems: [{ id, ...member, reuse }] });
-        groups.push({ ...scope, title, selection, execute, members: [{ member, definition, selection }] });
+        const verification = verificationRules.verificationFor(prepared.identity.creatorVersion, selection);
+        entry.groups.push({ groupId, title, verification, expectedItems: [{ id, ...member, reuse }] });
+        groups.push({ ...scope, title, selection, execute, verification, members: [{ member, definition, selection }] });
         groupResults.push({ ...scope, ...pending() });
         itemResults.push({ ...scope, ...pending(), id, ...member, target: platformId });
         return entry;

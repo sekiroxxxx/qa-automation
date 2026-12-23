@@ -327,18 +327,10 @@ export function EnvironmentDialogs({
               )
                 return;
             }
-            draft.setDraft((previous) => ({
-              ...recordToolReadback(previous, slot, target, submitted, report),
-              singleItem: previous.singleItem && {
-                ...previous.singleItem,
-                toolsChanged: true,
-              },
-              targetDrafts: previous.targetDrafts?.map((b) => ({
-                ...b,
-                toolsChanged: true,
-              })),
-            }));
-            setNotice(report.message + "。重新获取用例可更新候选值。");
+            draft.setDraft((previous) =>
+              recordToolReadback(previous, slot, target, submitted, report),
+            );
+            setNotice(report.message);
           }}
         />
       )}

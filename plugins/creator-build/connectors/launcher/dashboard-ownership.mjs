@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { mkdir, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
-import { writeJson } from '../../executor/storage/json.mjs';
+import { writeJson } from '../../shared/json.mjs';
 import { LaunchError } from './common.mjs';
 
 function refuse(reason) { throw new LaunchError('dashboard-identity', reason); }

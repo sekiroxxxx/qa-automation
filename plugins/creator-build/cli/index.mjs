@@ -5,14 +5,15 @@ import { observationEvidence } from '../executor/core/planning/automatic-version
 import { lstat, readFile, realpath, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { parseArgs } from 'node:util';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { CreatorSessions } from '../executor/session.mjs';
-import { writeJson } from '../executor/storage/json.mjs';
+import { writeJson } from '../shared/json.mjs';
 import { submissionJournal } from '../executor/storage/submissions.mjs';
 import digest from '../executor/core/content-digest.js';
 import dispatch from '../executor/core/execution/dispatch-order.js';
 import { createCaseExecution, prepareCases } from '../executor/index.mjs';
+import { verifyLive } from '../executor/application/task-uses.mjs';
 
 const usage = [
     'creator-build run --creator <安装路径> --project <工程> --version <版本> [--platform <平台>] --cases <新用例文件> [--dashboard <Dashboard 路径>]',
@@ -54,6 +55,19 @@ const safePreparation = report => !report.preserveWindow && !dispatch.preparatio
 const safeExecution = report => !report.detachOnly && !report.preserveWindow && report.tasks?.idle === true
     && !!report.execution && !dispatch.executionHold(report)
     && !report.execution.cases.some(row => row.preserveWindow);
+
+// The executor resolves generated steps and evaluates the platform rules.
+// A CLI success must include one passing result for every required check.
+function completeCase(row) {
+    if (row.outcome !== 'passed' || row.configuration?.fieldIssues?.length ||
+        !row.verification?.checks?.some(check => check.required && check.id === 'native-build')) return false;
+    return row.verification.checks.every(check => {
+        if (!check.required) return true;
+        const results = row.checks?.filter(result => result.id === check.id);
+        return results?.length === 1 && results[0].status === 'passed' && results[0].actual != null &&
+            (check.expected === undefined || isDeepStrictEqual(check.expected, results[0].expected));
+    });
+}
 const readCases = async file => JSON.parse(await readFile(file, 'utf8'));
 
 async function assertNewCaseFile(file) {
@@ -115,13 +129,19 @@ async function main() {
                     { submissionPath, dispatch: kind === 'intent' ? 'unknown' : 'submitted' });
             },
             onFailure: () => abort.abort() })({
-            items, verify() {
-                const status = session.status();
-                if (status.state !== 'connected' || status.actualVersion !== target.version || status.projectPath !== target.projectPath)
-                    throw new Error('提交前 Creator 版本、工程或连接已变化');
-            },
+            items, verify: () => verifyLive(session, target),
         });
-        return run(session, { signal: abort.signal, ...callbacks, onProgress: status => console.error(JSON.stringify(status)) });
+        const result = await run(session, { signal: abort.signal, ...callbacks, onProgress: status => console.error(JSON.stringify(status)) });
+        if (result.status === 'passed') {
+            const rows = result.execution?.cases ?? [];
+            const hold = dispatch.executionHold(result);
+            if (hold || rows.length !== items.length ||
+                items.some(item => rows.filter(row => row.platform.platformId === item.target).length !== 1)) {
+                result.status = 'failed';
+                result.holdReason = hold || '未取得与确认平台一一对应的执行结果';
+            } else if (!rows.every(completeCase)) result.status = 'partial';
+        }
+        return result;
     }
     async function perform() {
         try {

@@ -6,8 +6,11 @@ import {
   collectionMembers,
   caseTargetIds,
   queueDescriptorSchema,
+  verificationSchema,
   type CaseTargets,
   type AutomationTask,
+  type ExpectedItem,
+  type Verification,
   type TaskPreview,
   type TaskRequest,
 } from "@qa/automation-contracts";
@@ -25,6 +28,7 @@ const expectationSchema = z.object({
   groupId: z.string().optional(),
   instanceId: z.string().optional(),
   caseId: z.string().optional(),
+  verification: verificationSchema.optional(),
 });
 const scopeSchema = z.object({
   legacy: z.boolean(),
@@ -41,6 +45,7 @@ const scopeSchema = z.object({
       scopeId: z.string().optional(),
       targetItemId: z.string().optional(),
       platformId: z.string().optional(),
+      verification: verificationSchema.optional(),
     }),
   ),
 });
@@ -93,16 +98,41 @@ export function validateGroupPlan(
   request: TaskRequest,
   preview: TaskPreview,
   descriptor?: CaseTargets,
+  supportsGroupVerification = false,
 ) {
-  if (request.target.buildMode === "automatic")
+  if (request.target.buildMode === "automatic") {
+    if (preview.canStart && supportsGroupVerification && !preview.automaticPlan?.requiresGroupVerification)
+      throw new Error("自动预览未确认发现后每组必须提供验证清单");
     return validateAutomaticPlan(request, preview, descriptor);
+  }
   if (preview.automaticPlan) throw new Error("手工构建预览混入自动规则");
   const groups = groupsInPlanOrder(request, descriptor);
   if (!preview.canStart) return;
   const expected = preview.expectedItems;
   if (expected && new Set(expected.map((i) => i.id)).size !== expected.length)
     throw new Error("预期执行项清单编号重复");
-  if (!groups) return;
+  if (!groups) {
+    if (preview.groups?.some((group) => group.verification))
+      throw new Error("验证清单缺少对应的执行组合");
+    if (supportsGroupVerification || preview.items.some((item) => item.verification)) {
+      const selected = new Set(request.collection.cases.map((item) => item.instanceId));
+      const matches = (item: ExpectedItem) =>
+        selected.has(item.id) && item.groupId === undefined &&
+        item.targetItemId === undefined &&
+        (item.instanceId === undefined || item.instanceId === item.id);
+      if (
+        !selected.size || preview.groups?.length ||
+        preview.resolvedCount !== selected.size ||
+        preview.items.length !== selected.size ||
+        new Set(preview.items.map((item) => item.id)).size !== selected.size ||
+        preview.items.some((item) => item.status !== "ready" || !item.verification || !matches(item))
+      )
+        throw new Error("可启动的单目标预览必须为每个所选用例提供唯一的验证清单");
+      if (expected && (expected.length !== selected.size || !expected.every(matches)))
+        throw new Error("单目标验证清单与预期执行项不一致");
+    }
+    return;
+  }
   if (
     request.targetDefinitions &&
     descriptor &&
@@ -130,6 +160,10 @@ export function validateGroupPlan(
     )
   )
     throw new Error("可启动的预览必须按选择顺序确认每个执行组合");
+  if (supportsGroupVerification) {
+    const missing = summaries.find((group) => !group.verification);
+    if (missing) throw new Error("可启动的组合缺少验证清单：" + missing.groupId);
+  }
   if (!expected) throw new Error("分组预览缺少唯一的预期执行项清单");
   const planned = new Set<string>();
   for (const item of expected) {
@@ -175,6 +209,18 @@ export function validateGroupPlan(
   }
 }
 
+// A verified, ungrouped selection has one execution per instance. Unlike
+// legacy previews, its item identities are binding even without expectedItems.
+export function expectedExecutions(
+  preview: TaskPreview,
+): (ExpectedItem & { verification?: Verification })[] | undefined {
+  if (preview.groups?.length || !preview.items.some((item) => item.verification))
+    return preview.expectedItems;
+  return preview.items.map(({ id, title, verification }) => ({
+    id, title, instanceId: id, verification,
+  }));
+}
+
 export function confirmedScope(
   request: TaskRequest,
   preview: TaskPreview,
@@ -198,14 +244,16 @@ export function confirmedScope(
     };
   const members = collectionMembers(request.collection);
   const byId = new Map(members.map((m) => [m.instanceId, m]));
-  const groups = (groupsInPlanOrder(request, descriptor) ?? []).map((g) => ({
+  const groups = (groupsInPlanOrder(request, descriptor) ?? []).map((g, index) => ({
     id: g.groupId,
     title: g.title,
     memberIds: g.members.map((m) => m.instanceId),
     scopeId: g.scopeId,
     targetItemId: g.targetItemId,
+    verification: structuredClone(preview.groups?.[index]?.verification),
   }));
-  if (preview.expectedItems !== undefined) {
+  const executions = expectedExecutions(preview);
+  if (executions !== undefined) {
     return {
       legacy: false,
       ...(request.targetDefinitions && {
@@ -214,13 +262,14 @@ export function confirmedScope(
         target: structuredClone(request.target),
       }),
       groups,
-      items: preview.expectedItems.map((item) => ({
+      items: executions.map((item) => ({
         id: item.id,
         title: item.title ?? item.id,
         targetItemId: item.targetItemId,
         groupId: item.groupId,
         instanceId: item.instanceId,
         caseId: item.instanceId ? byId.get(item.instanceId)?.caseId : undefined,
+        verification: structuredClone(item.verification),
       })),
     };
   }
@@ -273,6 +322,7 @@ export function sameConfirmedScope(
         g.title === other.title &&
         g.scopeId === other.scopeId &&
         g.targetItemId === other.targetItemId &&
+        isDeepStrictEqual(g.verification, other.verification) &&
         g.memberIds.length === other.memberIds.length &&
         g.memberIds.every((id, j) => id === other.memberIds[j])
       );
@@ -285,6 +335,7 @@ export function sameConfirmedScope(
         i.groupId === other.groupId &&
         i.targetItemId === other.targetItemId &&
         i.instanceId === other.instanceId &&
+        isDeepStrictEqual(i.verification, other.verification) &&
         i.caseId === other.caseId
       );
     })
@@ -336,6 +387,49 @@ function accountLiveOwnership(
     : task;
 }
 
+// The executor judges business values. The host requires one passing result
+// at this scope and checks that native-build agrees with its task records.
+function verificationIssues(
+  label: string,
+  verification: Verification,
+  results: AutomationTask["items"][number]["checks"] = [],
+  nativeTasks: AutomationTask["items"][number]["nativeTasks"] = [],
+) {
+  const issues: string[] = [];
+  for (const check of verification.checks) {
+    if (!check.required) continue;
+    const matches = results.filter((result) => result.id === check.id);
+    let reason;
+    if (!matches.length) reason = "缺少结果";
+    else if (matches.length > 1) reason = "结果重复";
+    else if (
+      check.expected !== undefined &&
+      !isDeepStrictEqual(check.expected, matches[0].expected)
+    )
+      reason = "预期与确认清单不一致";
+    else if (matches[0].status !== "passed") reason = "未通过";
+    else if (matches[0].actual == null) reason = "缺少实测值";
+    else if (check.id === "native-build") {
+      const state = matches[0].actual;
+      if (!nativeTasks.length || nativeTasks.some((task) => !task.id.trim()))
+        reason = "缺少原生任务回报";
+      else if (
+        new Set(nativeTasks.map((task) => task.id)).size !== nativeTasks.length
+      )
+        reason = "原生任务回报重复";
+      else if (
+        (state !== "success" && state !== "passed") ||
+        (check.expected !== undefined && state !== check.expected) ||
+        nativeTasks.some((task) => task.state !== state)
+      )
+        reason = "原生任务状态与通过结论不一致";
+      else continue;
+    } else continue;
+    issues.push(`${label}必需检查「${check.title}」${reason}（${check.id}）`);
+  }
+  return issues;
+}
+
 /** Project a display verdict from the frozen scope; the backend record stays intact. */
 export function accountResults(
   task: AutomationTask,
@@ -344,15 +438,24 @@ export function accountResults(
   final = hasFinalReport(task),
 ): AutomationTask {
   const problems = issue ? [issue] : [];
-  if (scope?.automaticPlan)
+  const affected = new Set<string>();
+  const affectedItems = new Set<string>();
+  if (scope?.automaticPlan) {
     scope = discoveredScope(task, scope, problems, final);
+    if (scope.automaticPlan?.requiresGroupVerification) {
+      for (const group of scope.groups) {
+        if (group.verification) continue;
+        affected.add(group.id);
+        problems.push("发现的组合缺少验证清单：" + group.id);
+      }
+    }
+  }
   if (!final) {
     const live = accountLiveOwnership(task, scope);
     return problems.length
       ? { ...live, errors: [...live.errors, ...problems] }
       : live;
   }
-  const affected = new Set<string>();
   if (scope) {
     if (scope.caseTargets && scope.target) {
       if (
@@ -411,6 +514,30 @@ export function accountResults(
             group.id +
             "）",
         );
+      } else if (
+        group.verification &&
+        (rows[0].status === "passed" || task.outcome === "passed")
+      ) {
+        const row = rows[0];
+        if (
+          row.status !== "passed" ||
+          task.items.some(
+            (item) => item.groupId === group.id && item.status !== "passed",
+          )
+        ) {
+          affected.add(group.id);
+          problems.push("组合「" + group.title + "」与成员或整轮的通过结论不一致");
+        }
+        const issues = verificationIssues(
+          `组合「${group.title}」（${group.id}）`,
+          group.verification,
+          row.checks,
+          row.nativeTasks,
+        );
+        if (issues.length) {
+          affected.add(group.id);
+          problems.push(...issues);
+        }
       }
     }
     const expectedIds = new Set(scope.items.map((i) => i.id));
@@ -463,15 +590,31 @@ export function accountResults(
           terminal(row.status) &&
           row.targetItemId === item.targetItemId &&
           (!scope.automaticPlan || row.platformId === item.platformId) &&
-          (item.groupId === undefined || row.groupId === item.groupId) &&
+          ((item.groupId === undefined && !item.verification) || row.groupId === item.groupId) &&
           (item.instanceId === undefined ||
             row.instanceId === item.instanceId ||
             (scope.legacy &&
               row.instanceId === undefined &&
               row.id === item.id)) &&
           (item.caseId === undefined || row.caseId === item.caseId)
-        )
+        ) {
+          if (item.verification && (row.status === "passed" || task.outcome === "passed")) {
+            const label = `执行项「${item.title}」（${item.id}）`;
+            const issues = verificationIssues(
+              label,
+              item.verification,
+              row.checks,
+              row.nativeTasks,
+            );
+            if (row.status !== "passed") issues.push(label + "未通过却报告整轮通过");
+            if (issues.length) {
+              affectedItems.add(item.id);
+              problems.push(...issues);
+            }
+          }
           continue;
+        }
+        if (item.verification) affectedItems.add(item.id);
         if (item.groupId) affected.add(item.groupId);
         const context = item.groupId
           ? "组合「" + (groupTitles.get(item.groupId) ?? item.groupId) + "」 · "
@@ -492,6 +635,13 @@ export function accountResults(
     phase: { id: "incomplete-results", label: "结果不完整" },
     outcome: task.outcome === "passed" ? "unknown" : task.outcome,
     errors: [...task.errors, ...problems],
+    ...(affectedItems.size && {
+      items: task.items.map((row) =>
+        affectedItems.has(row.id) && row.status === "passed"
+          ? { ...row, status: "unknown" as const, reason: "结果不完整" }
+          : row,
+      ),
+    }),
     ...(task.groups && {
       groups: task.groups.map((g) =>
         affected.has(g.groupId) && g.status === "passed"

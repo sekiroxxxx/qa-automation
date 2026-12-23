@@ -417,7 +417,7 @@ export function BuildMaterials({
             )}
             <strong>本次修改</strong>
             {Object.entries(action.inputSchema.properties ?? {})
-              .filter(([key]) => !Object.hasOwn(props, key))
+              .filter(([key]) => key === "sdkPath" || key === "ndkPath")
               .map(([key, schema]) => (
                 <SchemaInput
                   key={key}

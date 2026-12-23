@@ -114,7 +114,11 @@ async function fixture(t) {
     const shared = { Panel: { open() {} } };
     const Editor = s.p === two ? { ...shared, versions: { CocosCreator: s.p.version }, projectInfo: { path: p } }
       : { ...shared, App: { version: s.p.version }, Project: { path: p } };
-    return { Editor, document: { readyState: ready ? 'complete' : 'loading' } };
+    const login = { getClientRects: () => [1], querySelectorAll: () => [
+      { getClientRects: () => [1], innerText: '请先登录' },
+    ] };
+    return { Editor, document: { readyState: ready ? 'complete' : 'loading',
+      querySelectorAll: () => state.loginRequired ? [login] : [] } };
   };
 
   let browserSocket;
@@ -325,6 +329,21 @@ test('QA supplies one Creator executable and receives its project session', asyn
   assert.ok(f.processTable.some(p => p.pid === session.pid));
 });
 
+test('a confirmed login before editor readiness preserves the same process for another preparation', async t => {
+  const f = await fixture(t);
+  f.state.loginRequired = true;
+  const sessions = new CreatorSessions();
+  const target = { launchMode: 'direct', creatorPath: f.three.appPath, version: f.three.version, projectPath: f.project3 };
+  await assert.rejects(sessions.acquire(target, 'read', { targetItemId: 'A', requestId: 'read' }),
+    error => error.outcome === 'blocked' && error.preserve && /原窗口完成登录.*重新获取用例/.test(error.message));
+  assert.equal(sessions.pending, undefined);
+  f.state.loginRequired = false;
+  const original = await sessions.acquire(target, 'resume', { targetItemId: 'A', requestId: 'resume' });
+  assert.equal(original.pid, f.processTable[0].pid);
+  assert.equal(f.events.filter(e => e[0] === 'start').length, 1);
+  await sessions.shutdown();
+});
+
 test('stopping a stalled identity read releases the executor and preserves the original instance', { timeout: 5000 }, async t => {
   const f = await fixture(t);
   const sessions = new CreatorSessions();
@@ -405,7 +424,6 @@ test('the same workbench reconnects its Dashboard after CDP loss, detach and an 
   await f.browsers.get(first.pid).close();
   assert.equal(await acquire(), first);
   assert.equal((await first.listCreators())[0].version, f.three.version);
-  sessions.keepDashboard = true;
   await sessions.finishDashboard(false);
   assert.equal(await acquire(), first);
   await sessions.finishDashboard(false);
@@ -416,7 +434,7 @@ test('the same workbench reconnects its Dashboard after CDP loss, detach and an 
   assert.notEqual(next.pid, first.pid);
   assert.equal(f.events.filter(e => e[0] === 'start').length, 2);
   await sessions.shutdown();
-  assert.deepEqual(f.events.filter(e => e[0] === 'stop-owned'), [['stop-owned', next.pid]]);
+  assert.deepEqual(f.events.filter(e => e[0] === 'stop-owned'), []);
 });
 
 test('a replacement Dashboard is freshly verified, exclusive and never inherits disposal rights', async t => {

@@ -1,5 +1,19 @@
 export const controlOwners = new WeakMap();
 
+export const loginInstructions = '请在 Creator 原窗口完成登录，待工程加载后重新获取用例。若提示检测到无法确认来源的输入事件，请保存修改并手动关闭原窗口，再重新获取用例。';
+
+// Runs in the renderer. Never read form values or send dialog text.
+export function visibleLoginPrompt() {
+  return [...document.querySelectorAll('dialog[open],[aria-modal=true],[role=dialog]')].some(dialog => {
+    if (!dialog.getClientRects().length || !dialog.querySelectorAll) return false;
+    const labels = [...dialog.querySelectorAll('h1,h2,h3,[role=heading],button,[role=button]')]
+      .filter(el => el.getClientRects().length).map(el => el.innerText?.trim());
+    return labels.some(label => /^(?:请先登录|重新登录|登录已过期|登录失效|sign in again|login required)$/i.test(label)) ||
+      labels.some(label => /^(?:登\s*录|sign in|log in|login)$/i.test(label)) &&
+      [...dialog.querySelectorAll('input[type=password]')].some(el => el.getClientRects().length);
+  });
+}
+
 export function observeDocument({ key, action, entries, childFrames }) {
   const slot = Symbol.for(key);
   if (action === 'init') {
@@ -20,7 +34,7 @@ export function observeDocument({ key, action, entries, childFrames }) {
   const current = () => ({
     ready: document.readyState === 'complete',
     modified: visible('[data-dirty=\"true\"],[data-modified=\"true\"]'),
-    modalVisible: visible('input[type=password],dialog[open],[aria-modal=true]'),
+    modalVisible: visible('input[type=password],dialog[open],[aria-modal=true],[role=dialog]'),
     builder: visible('.builder-application-back,.platform-card,.home-scroll,.home-scenario-coming-soon,.home-empty-platforms,.history-list-scroll,.builder-form-page,.configuration-build-buttons') ||
       builderPanel(),
   });

@@ -1,5 +1,6 @@
 import {
   collectionMembers,
+  setupActionResultSchema,
   type CaseTargets,
   type PrepareCasesResult,
   type SetupActionResult,
@@ -58,6 +59,58 @@ export function toolApplicationKey(draft: BuildDraft, slot: string) {
   ]);
 }
 
+function sdkReading(report?: SetupActionResult) {
+  return report?.items?.find((item) => item.values.field === "sdkPath")?.values;
+}
+
+// Compare the preparation evidence, never a previous application receipt.
+// Several installations can use the same global preference. A project's
+// local path only protects its choices when Creator actually used it.
+function sdkAffectsChoices(
+  bucket: Omit<TargetCaseDraft, "definitions">,
+  applied: ReturnType<typeof sdkReading>,
+  current: boolean,
+) {
+  if (!applied) return false;
+  const unknown = applied.status === "unknown" || applied.status === "pending";
+  const written =
+    applied.status === "saved" ||
+    (applied.status === "failed" && typeof applied.previousPath === "string");
+  if (!unknown && (!written || applied.previousPath === applied.path))
+    return false;
+  const observed = sdkReading(
+    setupActionResultSchema.safeParse(
+      bucket.attempt?.actualTarget?.androidTools,
+    ).data,
+  );
+  if (!observed) return current || unknown;
+  if (!current) {
+    if (observed.usesProjectPath) return false;
+    if (
+      observed.profileOwner &&
+      applied.profileOwner &&
+      observed.profileOwner !== applied.profileOwner
+    )
+      return false;
+    if (
+      (observed.status === "read" || observed.status === "unset") &&
+      typeof applied.previousPath === "string" &&
+      observed.path !== applied.previousPath
+    )
+      return false;
+  }
+  if (unknown) return true;
+  if (current && applied.usesProjectPath)
+    return applied.runtimePath !== observed.runtimePath;
+  if (
+    current &&
+    applied.runtimePath &&
+    applied.runtimePath !== observed.runtimePath
+  )
+    return true;
+  return !applied.path || applied.path !== observed.runtimePath;
+}
+
 // configureAndroidTools reports only submitted directories. Keep the other
 // field's last result for this exact target, never a prior result for a retry.
 export function recordToolReadback(
@@ -68,6 +121,14 @@ export function recordToolReadback(
   report: SetupActionResult,
 ): BuildDraft {
   const key = targetFingerprint(target, draft.collection.pluginId);
+  const sdk = submitted.includes("sdkPath") ? sdkReading(report) : undefined;
+  const update = <T extends Omit<TargetCaseDraft, "definitions">>(
+    bucket: T,
+    current: boolean,
+  ) =>
+    !bucket.toolsChanged && sdkAffectsChoices(bucket, sdk, current)
+      ? { ...bucket, toolsChanged: true }
+      : bucket;
   const previous = draft.toolReadbacks?.[slot];
   const retained =
     previous?.target === key
@@ -80,6 +141,11 @@ export function recordToolReadback(
       : undefined;
   return {
     ...draft,
+    singleItem:
+      draft.singleItem && update(draft.singleItem, slot === singleSlot),
+    targetDrafts: draft.targetDrafts?.map((bucket) =>
+      update(bucket, bucket.targetItemId === slot),
+    ),
     toolReadbacks: {
       ...draft.toolReadbacks,
       [slot]: {

@@ -1,20 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { writeJson } from '../executor/storage/json.mjs';
+import { writeJson } from '../shared/json.mjs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import templates from '../executor/core/configuration/case-templates.js';
-import agc from '../executor/core/configuration/agc-material.js';
+import verificationRules from '../executor/core/evidence/artifact-verification.js';
 import dispatch from '../executor/core/execution/dispatch-order.js';
 import { caseTargets, chainId, pluginId } from './cases.mjs';
-
-export function verifyLive(session, target) {
-    const { state, actualVersion, projectPath, processState } = session.status();
-    if (state !== 'connected' || actualVersion !== target.version || projectPath !== target.projectPath ||
-        (processState && processState !== 'running')) throw new Error('提交前 Creator 版本、工程或连接已变化');
-}
-
-export { writeJson };
 
 export function newTask(plan, version) {
     const automatic = plan.preview.automaticPlan;
@@ -64,59 +56,39 @@ export function applyProgress(task, progress) {
 }
 
 export function applyFieldChecks(item, row, { definition, selection }, aliases, includeDerived = true) {
-    const fields = selection.steps.filter(step =>
-        selection.platform?.platformId !== agc.agcPlatform || step.purpose !== agc.agcConfigField).map(({ purpose, target }) => ({
-        purpose, target, key: aliases?.[purpose]?.key || purpose, title: definition.parameters.properties[purpose].title,
-    }));
-    for (const requirement of includeDerived ? row.configuration?.requirements || [] : []) {
-        if (!fields.some(field => field.key === requirement.key)) fields.push({
-            purpose: 'remote', target: requirement.value, key: requirement.key, title: '主包远程设置（随压缩模式）',
-        });
-    }
-    for (const { purpose, key, title, target } of fields) {
+    const fields = verificationRules.selectedFields(selection.steps, aliases, includeDerived);
+    for (const { purpose, key, target, derived } of fields) {
+        const title = derived ? '主包远程设置（随压缩模式）' : definition.parameters.properties[purpose].title;
         const binding = (row.diagnostics || []).find(d => d.field === key || d.purpose === purpose
             || d.targets?.includes(purpose));
         const issues = row.configuration?.fieldIssues || [];
         const issueAt = stage => issues.find(issue => issue.field === key && issue.stage === stage);
         const noSubmission = row.submission?.status === 'not-submitted' || row.outcome === 'not-run';
         const control = row.configuration?.controls?.[key];
-        const admission = row.submission?.receipt?.parameters?.[key];
         const operation = row.configuration?.operations?.find(step => step.key === key);
-        const derived = row.configuration?.requirements?.some(requirement => requirement.key === key);
-        const saved = control === undefined && row.configuration?.controls && !issueAt('saved') && !derived
-            ? undefined : row.configuration?.saved?.[key];
         const add = (stage, label, actual, status, reason) => {
             item.checks.push({ id: purpose + '.' + stage, title: title + ' · ' + label, expected: target, status,
                 ...(actual !== undefined && { actual }), ...(reason && { reason }) });
             if (item.status === 'passed' && (status === 'failed' || status === 'unknown')) item.status = status;
         };
-        const compare = (stage, label, actual, reason) => {
-            const issue = issueAt(stage);
-            const value = issue?.actual ?? actual;
-            const status = issue ? 'failed' : value === undefined ? (noSubmission ? 'skipped' : 'unknown')
-                : isDeepStrictEqual(value, target) ? 'passed' : 'failed';
-            add(stage, label, value, status, issue?.reason || reason || (value === undefined ? '未取得' + label : undefined));
+        const compare = (stage, label, reason) => {
+            const reading = verificationRules.fieldReading(row, key, stage, target);
+            const status = noSubmission && reading.status === 'unknown' ? 'skipped' : reading.status;
+            add(stage, label, reading.actual, status, reading.reason || reason ||
+                (reading.actual === undefined ? '未取得' + label : undefined));
         };
         if (binding) add('binding', '控件绑定及候选值', binding.actual, 'blocked', binding.reason);
         if (control !== undefined || issueAt('control')) {
-            compare('control', '控件回读', control,
+            compare('control', '控件回读',
                 operation && !operation.steps.length && isDeepStrictEqual(control, target) ? '控件原值符合本轮目标' : undefined);
         }
-        compare('saved', '保存值', saved);
+        compare('saved', '保存值');
         const validation = issueAt('validation');
         if (validation) add('validation', 'Builder 校验', validation.actual, 'failed', validation.reason);
         const beforeSubmit = issueAt('before-submit');
         if (beforeSubmit) add('before-submit', '提交前配置核对', beforeSubmit.actual, 'failed', beforeSubmit.reason);
-        const packageName = key === 'packages.android.packageName' || key === 'packages.google-play.packageName';
-        if (admission !== undefined) compare('native-admission', '原生入队参数', admission);
-        else if (packageName && row.submission?.receipt)
-            add('native-admission', '原生入队参数', undefined, 'unknown', '本任务入队时尚未取得包名');
-        // An interrupted follow can return the admission receipt as row.task.
-        // It still identifies the native task, but cannot prove its final value.
-        if (packageName && row.submission?.receipt && (row.submission.receipt.id !== row.task?.id ||
-            !['success', 'failed'].includes(row.task?.state) || row.task === row.submission.receipt))
-            add('native-parameter', '原生任务参数', undefined, 'unknown', '未核实本任务终态的包名');
-        else compare('native-parameter', '原生任务参数', row.task?.parameters?.[key]);
+        if (!noSubmission) compare('native-admission', '原生入队参数');
+        compare('native-parameter', '原生任务参数');
     }
 }
 
@@ -127,6 +99,17 @@ export function applyAgcMaterialCheck(result, row) {
     result.checks.push({ id: 'agc.service-config', title: '华为 AGC 服务配置文件', status: passed ? 'passed' : status,
         actual: status === 'existing' ? '沿用工程配置' : status === 'imported' ? '已导入并核对内容' : undefined,
         ...(reason && { reason }) });
+}
+
+export function applyVerification(result, row, verification) {
+    if (!verification || (!row.task && result.status !== 'passed')) return;
+    const checks = verificationRules.evaluateChecks(verification, row.task, row.artifactCheck, row);
+    result.checks.push(...checks);
+    const failure = verificationRules.requiredFailure(verification, checks);
+    if (failure && result.status === 'passed') {
+        result.status = failure.status === 'failed' ? 'failed' : 'unknown';
+        result.reason = failure.reason || failure.title + '与预期不符';
+    }
 }
 
 export function caseResultReason(row) {
@@ -156,14 +139,10 @@ export function applyReport(task, plan, report) {
             item.status = 'failed';
             item.reason ||= '联动任务失败';
         }
-        const { definition, selection } = plan.members.find(m => m.member.instanceId === item.instanceId);
+        const { definition, selection, verification } = plan.members.find(m => m.member.instanceId === item.instanceId);
         applyFieldChecks(item, row, { definition, selection }, aliases);
         applyAgcMaterialCheck(item, row);
-        if (row.artifactCheck) {
-            const check = row.artifactCheck;
-            item.checks.push({ id: check.file ? 'artifact.entry' : 'artifact.index-html', title: check.title || 'Web 入口 index.html', status: check.status,
-                expected: '非空普通文件', actual: check.size === undefined ? check.reason : check.size + ' 字节' });
-        }
+        applyVerification(item, row, verification);
         item.evidence.push({ title: 'Builder 执行记录', path: 'builder-result.json' });
     }
     task.counts.completed = rows.filter(row => row.outcome !== 'not-run').length;

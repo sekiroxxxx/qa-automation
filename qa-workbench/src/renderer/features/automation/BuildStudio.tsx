@@ -1,7 +1,4 @@
-import { lazy, Suspense } from "react";
 import { RunHistory } from "../creator/RunHistory";
-import { BuildProgressHeader } from "./BuildProgress";
-import { BuildComparison } from "./BuildStudioPanels";
 import { CreatorGroupEditor } from "./CreatorStudioParts";
 import { CreatorNav } from "./CreatorWorkspace";
 import { StudioActions } from "./StudioActions";
@@ -17,20 +14,21 @@ import { CollectionDialogs } from "./CollectionDialogs";
 import { StudioFeedback } from "./StudioFeedback";
 import { StudioPreview } from "./StudioPreview";
 import { CatalogStatus } from "./CatalogStatus";
-import { type StudioProps, useBuildStudio } from "./useBuildStudio";
-// PinK and the pre-version collection editor still consume these panels.
-const LegacyFields = lazy(() =>
-  import("./LegacyFields").then((m) => ({ default: m.LegacyFields })),
-);
-const LegacyTarget = lazy(() =>
-  import("./LegacyTarget").then((m) => ({ default: m.LegacyTarget })),
-);
+import {
+  type StudioProps,
+  type StudioParts,
+  useBuildStudio,
+} from "./useBuildStudio";
+
 export function BuildStudio(props: StudioProps) {
   const parts = useBuildStudio(props);
+  return <CreatorStudio parts={parts} />;
+}
+
+export function CreatorStudio({ parts }: { parts: StudioParts }) {
   const {
     region,
     tab,
-    creatorBuild,
     creatorWorkflow,
     page,
     adjusting,
@@ -38,10 +36,7 @@ export function BuildStudio(props: StudioProps) {
     scene,
     needsInstallation,
     dashboardQueue,
-    showComparison,
-    showProgressHeader,
     showInspector,
-    narrowTabs,
     setScene,
     setTab,
     setComparing,
@@ -52,7 +47,6 @@ export function BuildStudio(props: StudioProps) {
     activeTask,
     openTask,
     c,
-    progress,
     busy,
     plugin,
     chain,
@@ -84,74 +78,62 @@ export function BuildStudio(props: StudioProps) {
     setDeleteGroup,
     setPlatform,
     updateParam,
-    editorScroll,
-    compareEntry,
-    platformDefs,
     interactive,
     firstRead,
-    draft,
   } = parts.shell;
+  if (!creatorWorkflow)
+    return <p role="alert">当前草稿不属于 Creator 工作区。</p>;
   const actions = <StudioActions {...parts.studioActions} />;
   return (
     <section
       ref={region}
-      className={
-        "build-studio tab-" + tab + (creatorBuild ? " creator-studio" : "")
-      }
+      className={"build-studio tab-" + tab + " creator-studio"}
       data-page="build-studio"
       data-creator-view={
-        creatorWorkflow
-          ? page !== "work"
-            ? page
-            : adjusting
-              ? "edit"
-              : preview
-                ? "preview"
-                : scene
-                  ? "scene"
-                  : "setup"
-          : undefined
+        page !== "work"
+          ? page
+          : adjusting
+            ? "edit"
+            : preview
+              ? "preview"
+              : scene
+                ? "scene"
+                : "setup"
       }
-      data-v4={creatorWorkflow || undefined}
+      data-v4
       data-starter={needsInstallation || undefined}
       data-dashboard-build={dashboardQueue || undefined}
-      data-compare={showComparison}
-      data-stage-progress={showProgressHeader}
+      data-compare={false}
+      data-stage-progress={false}
       data-inspector={showInspector}
     >
-      {!creatorWorkflow && narrowTabs}
-      {creatorWorkflow && (
-        <CreatorNav
-          page={page}
+      <CreatorNav
+        page={page}
 
-          go={(p) => {
-            setScene(false);
-            setTab("edit");
-            setComparing(false);
-            setPreview(undefined);
-            if (stableEditor && returnToRound && p !== "history")
-              returnToRound(p);
-            else switchPage(p);
-          }}
-        >
-          {activeTask && (
-            <button
-              onClick={() =>
-                openTask({
-                  pluginId: activeTask.pluginId,
-                  taskId: activeTask.id,
-                })
-              }
-            >
-              查看运行进度
-            </button>
-          )}
-          {stableEditor && <strong>编辑 · {c.title}</strong>}
-        </CreatorNav>
-      )}
-      {showProgressHeader && progress && (
-        <BuildProgressHeader progress={progress} />
-      )}
+        go={(p) => {
+          setScene(false);
+          setTab("edit");
+          setComparing(false);
+          setPreview(undefined);
+          if (stableEditor && returnToRound && p !== "history")
+            returnToRound(p);
+          else switchPage(p);
+        }}
+      >
+        {activeTask && (
+          <button
+            onClick={() =>
+              openTask({
+                pluginId: activeTask.pluginId,
+                taskId: activeTask.id,
+              })
+            }
+          >
+            查看运行进度
+          </button>
+        )}
+        {stableEditor && <strong>编辑 · {c.title}</strong>}
+      </CreatorNav>
       <fieldset
         className="studio-layout plain-fieldset"
         disabled={busy}
@@ -177,14 +159,8 @@ export function BuildStudio(props: StudioProps) {
             className="studio-editor"
             aria-label="构建编辑区"
             ref={editor}
-            hidden={showComparison}
           >
             <CreatorConfiguration {...parts.creatorConfiguration} />
-            {!creatorWorkflow && (
-              <Suspense>
-                <LegacyTarget {...parts.legacyTarget} />
-              </Suspense>
-            )}
             <StudioFeedback {...parts.studioFeedback} />
             {preview ? (
               <StudioPreview {...parts.studioPreview} />
@@ -231,75 +207,21 @@ export function BuildStudio(props: StudioProps) {
                     updateParam={updateParam}
                   />
                 )}
-                {!creatorWorkflow && (
-                  <Suspense>
-                    <LegacyFields {...parts.legacyFields} />
-                  </Suspense>
-                )}
               </>
             )}{" "}
           </section>
         )}
-        {showComparison && (
-          <section
-            className="studio-editor studio-compare-editor"
-            aria-label="组合对照"
-          >
-            <div className="section-heading">
-              <div>
-                <h2>组合对照</h2>
-                <small>{platform?.title ?? chain.title}</small>
-              </div>
-              <button
-                onClick={() => {
-                  setComparing(false);
-                  requestAnimationFrame(() => {
-                    if (editor.current)
-                      editor.current.scrollTop = editorScroll.current;
-                    compareEntry.current?.focus({ preventScroll: true });
-                  });
-                }}
-              >
-                返回配置
-              </button>
-            </div>
-            {platform && (
-              <BuildComparison
-                key={platform.id}
-                units={localUnits}
-                definitions={platformDefs(platform.id)}
-              />
-            )}
-          </section>
-        )}
-        {showInspector && (
-          <StudioInspector {...parts.studioInspector} actions={actions} />
-        )}{" "}
-        {creatorBuild &&
-          page === "work" &&
+        {showInspector && <StudioInspector {...parts.studioInspector} />}
+        {page === "work" &&
           ((interactive && !needsInstallation) ||
             adjusting ||
             showingScene ||
             preview ||
-            (dashboardQueue && !showComparison) ||
-            (creatorWorkflow && !!activeTask) ||
-            (!firstRead && !showComparison)) &&
+            dashboardQueue ||
+            !!activeTask ||
+            !firstRead) &&
           actions}
       </fieldset>
-      {!creatorBuild && (
-        <footer className="studio-status">
-          <small>
-            {draft.storageError
-              ? "草稿保存异常"
-              : draft.hasDraft
-                ? "本机草稿"
-                : "当前工作区"}
-          </small>
-          <small>
-            {plugin.name} · {plugin.version}
-          </small>
-        </footer>
-      )}
       <GroupDialogs {...parts.groupDialogs} />
       <EnvironmentDialogs {...parts.environmentDialogs} />
       <CollectionDialogs {...parts.collectionDialogs} />{" "}

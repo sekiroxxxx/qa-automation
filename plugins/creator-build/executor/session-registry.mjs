@@ -24,15 +24,18 @@ function targetIdentity(target) {
         ...(creationReceiptId !== undefined && { creationReceiptId: requireId(creationReceiptId, 'creationReceiptId') }) };
 }
 
-function reservation(item) {
+function reservation(item, single) {
     const targetItemId = requireId(item.targetItemId, 'targetItemId');
     const target = targetIdentity(item.target);
     const template = item.project?.template ?? item.target.template;
     if (template !== undefined) target.template = requireId(template, 'template');
-    const retainAfterBuild = item.retainAfterBuild ?? item.target.retainAfterBuild ?? false;
-    if (typeof retainAfterBuild !== 'boolean') throw new Error('窗口保留意愿必须为布尔值');
+    const retainAfterBuild = item.retainAfterBuild === undefined ? item.target.retainAfterBuild : item.retainAfterBuild;
+    if (retainAfterBuild !== undefined && typeof retainAfterBuild !== 'boolean') throw new Error('窗口保留意愿必须为布尔值');
+    // Automatic discovery supplies a project plan even for a one-item batch.
+    // An interactive plan can omit platformIds after selecting its cases.
+    const defaultRetain = single && !item.project && !template && !(item.target.platformIds?.length > 1);
     const creationRequestId = item.creationRequestId === undefined ? undefined : requireId(item.creationRequestId, 'creationRequestId');
-    return { targetItemId, target, retainAfterBuild, creationRequestId };
+    return { targetItemId, target, retainAfterBuild, defaultRetain, creationRequestId };
 }
 
 function snapshot(row) {
@@ -91,7 +94,7 @@ export class SessionRegistry {
         if (confirmation && (confirmation.status === 'not-accepted' || confirmation.previewId !== previewId))
             throw new Error('登记与原确认请求冲突或该请求已明确拒绝');
         if (!Array.isArray(targets) || !targets.length) throw new Error('任务需要至少一个使用目标');
-        const items = targets.map(reservation);
+        const items = targets.map(item => reservation(item, targets.length === 1));
         if (new Set(items.map(item => item.targetItemId)).size !== items.length) throw new Error('任务目标项重复');
         if (confirmation && confirmation.rows.some(row => !isDeepStrictEqual(row.target,
             items.find(item => item.targetItemId === row.owner.targetItemId)?.target)))
@@ -150,11 +153,11 @@ export class SessionRegistry {
     taskActions(taskId) {
         const rows = this.#tasks.get(taskId)?.rows;
         if (!rows) return [];
-        return [...rows.values()].filter(row => !row.cutoff && row.status !== 'released').map(row => ({
-            id: row.retainAfterBuild ? 'cancelRetention' : 'retainSession',
-            title: row.retainAfterBuild ? '取消构建后保留' : '构建后保留窗口',
-            targetId: row.targetItemId,
-        }));
+        return [...rows.values()].filter(row => !row.cutoff && row.status !== 'released').map(row => {
+            const retain = row.retainAfterBuild ?? row.defaultRetain;
+            return { id: retain ? 'cancelRetention' : 'retainSession',
+                title: retain ? '构建后安全关闭窗口' : '构建后保留窗口', targetId: row.targetItemId };
+        });
     }
 
     setRetention(taskId, { actionId, targetId }) {
@@ -173,14 +176,21 @@ export class SessionRegistry {
         if (row.status === 'attached' && (!session || this.#using.get(session) !== row ||
             this.sessionId(session) !== row.sessionId)) throw new Error('不能处置其他任务的现场');
         row.cutoff = true;
-        const requested = row.retainAfterBuild;
+        const requested = row.retainAfterBuild ?? row.defaultRetain;
         if (row.status !== 'attached') return { requested, retained: false };
+        // A completed task's default handle follows the same verified editor
+        // and version item. Explicit holds and other users remain independent.
+        for (const previous of this.#retained.values()) {
+            if (previous.implicit && previous.sessionId === row.sessionId && previous.targetItemId === row.targetItemId)
+                this.#retained.delete(previous.referenceId);
+        }
         const other = this.isInUse(session, row.usageId);
         if (!requested && !protect && !other) return { requested, retained: false };
         const result = { requested, retained: true };
-        if (requested || (protect && !other)) {
+        if (!other || row.retainAfterBuild === true) {
             const ref = { sessionId: row.sessionId, referenceId: randomUUID(), observedAt: new Date().toISOString() };
             this.#retained.set(ref.referenceId, { ...ref, taskId: row.taskId, requestId: row.requestId,
+                implicit: row.retainAfterBuild === undefined && !protect,
                 targetItemId: row.targetItemId, target: row.target, status: 'retained' });
             result.sessionRef = ref;
         }
@@ -308,13 +318,14 @@ export class SessionRegistry {
         return instance;
     }
 
-    attachTaskTarget(input, session) {
+    attachTaskTarget(input, session, configured = false) {
         const row = this.#taskRow(input);
         if (row.status !== 'dispatching') throw new Error('该目标没有待接入的使用登记');
         this.#checkDisposal(row.target.projectPath);
         const current = this.#using.get(session);
         if (current && current.status !== 'released') throw new Error('原任务仍持有该现场');
         const { sessionId } = this.#instance(session, row.target);
+        if (configured) row.defaultRetain = true;
         Object.assign(row, { sessionId, status: 'attached' });
         this.#using.set(session, row);
         return snapshot(row);

@@ -1,10 +1,12 @@
+> 历史记录。文中的入口、命令和验收结论仅适用于当时版本。当前操作请从[项目首页](../../README.md)进入。
+
 # QA 工作台前端架构
 
 2026-12-16 · V3 设计定稿
 
 **配置页展示 QA 还能修改的输入，执行页展示当时确认的目标和实际结果。** 将两者关联的是一次确认请求。切换产品、收到迟到回包或准备下一轮，都不能改变已派发的内容。
 
-本文确定产品行为和前端内部职责。跨端语义见[协作契约](qa-workbench-contract-baseline.md)，能力是否已经提供以[公共合同 v1](../contracts/automation/README.md)和[接口定义](../contracts/automation/src/index.ts)为准。模块操作名是实现参考。分批任务、现有工作接续和验收条件见[实施计划](qa-workbench-frontend-implementation.md)。定稿不代表实现或验收完成。
+本文确定产品行为和前端内部职责。跨端语义见[协作契约](qa-workbench-contract-baseline.md)，能力是否已经提供以[公共合同 v1](../../contracts/automation/README.md)和[接口定义](../../contracts/automation/src/index.ts)为准。模块操作名是实现参考。分批任务、现有工作接续和验收条件见[实施计划](qa-workbench-frontend-implementation.md)。定稿不代表实现或验收完成。
 
 ## 1. 架构与操作结果
 

@@ -24,6 +24,45 @@ export function isStableCase(entry: SavedCollection): entry is StableCase {
     entry.collection.chainId === "build"
   );
 }
+
+// A replay snapshot may outlive the saved revision it was based on.
+export function stableRevisions(
+  saved: SavedCollection[],
+  current?: SavedCollection,
+) {
+  const entries = saved.filter(isStableCase);
+  if (
+    current &&
+    isStableCase(current) &&
+    !entries.some((s) => s.collection.id === current.collection.id)
+  )
+    entries.push(current);
+  return entries.sort((a, b) => b.stable.revision - a.stable.revision);
+}
+
+export function latestStableCases(revisions: StableCase[]) {
+  const latest = new Map<string, StableCase>();
+  for (const entry of revisions) {
+    const { familyId, revision } = entry.stable;
+    const previous = latest.get(familyId);
+    if (!previous || previous.stable.revision < revision)
+      latest.set(familyId, entry);
+  }
+  return [...latest.values()];
+}
+
+export function withoutStableFamily(
+  saved: SavedCollection[],
+  entry: StableCase,
+) {
+  return saved.filter(
+    (s) =>
+      s.collection.pluginId !== entry.collection.pluginId ||
+      s.collection.chainId !== entry.collection.chainId ||
+      s.stable?.familyId !== entry.stable.familyId,
+  );
+}
+
 export const stableBindingSchema = z.object({
   snapshot: savedCollectionSchema.refine(isStableCase),
   replaySource: stableOriginSchema.optional(),

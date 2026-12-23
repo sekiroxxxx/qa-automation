@@ -1,3 +1,9 @@
+export function verifyLive(session, target) {
+    const { state, actualVersion, projectPath, processState } = session.status();
+    if (state !== 'connected' || actualVersion !== target.version || projectPath !== target.projectPath ||
+        (processState && processState !== 'running')) throw new Error('提交前 Creator 版本、工程或连接已变化');
+}
+
 export function supportsTaskUses(sessions) {
     return ['registerTaskTargets', 'taskTargetUses', 'beginTaskTarget', 'finishTaskTarget', 'releaseQueuedTargets']
         .every(method => typeof sessions[method] === 'function');

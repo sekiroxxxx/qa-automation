@@ -6,6 +6,9 @@ import {
 } from "../../../domain/automation/collections";
 import {
   isStableCase,
+  latestStableCases,
+  stableRevisions,
+  withoutStableFamily,
   sourceRows,
   saveStableCase,
   expansionNotice,
@@ -23,18 +26,6 @@ export type StableStore = {
   saved: SavedCollection[];
   save: (values: SavedCollection[]) => Promise<boolean>;
 };
-function entries(saved: SavedCollection[]) {
-  return saved
-    .filter(isStableCase)
-    .sort((a, b) => b.stable.revision - a.stable.revision);
-}
-function newest(saved: SavedCollection[]) {
-  return entries(saved).filter(
-    (s, i, all) =>
-      all.findIndex((other) => other.stable.familyId === s.stable.familyId) ===
-      i,
-  );
-}
 export function StablePicker({
   saved,
   current,
@@ -46,13 +37,7 @@ export function StablePicker({
   replay?: boolean;
   choose: (v: StableCase) => void;
 }) {
-  const all = entries(saved);
-  if (
-    current &&
-    isStableCase(current) &&
-    !all.some((s) => s.collection.id === current.collection.id)
-  )
-    all.push(current);
+  const all = stableRevisions(saved, current);
   const family = current?.stable?.familyId ?? "";
   return (
     <div className="stable-picker">
@@ -69,7 +54,7 @@ export function StablePicker({
           <option disabled value="">
             选择稳定用例
           </option>
-          {newest(all).map((t) => (
+          {latestStableCases(all).map((t) => (
             <option key={t.stable.familyId} value={t.stable.familyId}>
               {t.collection.title}
             </option>
@@ -127,9 +112,8 @@ export function SaveStableDialog({
 }) {
   const rows = sourceRows(source),
     base = source.base,
-    latest = entries(saved).find(
-      (s) => s.stable.familyId === base?.stable?.familyId,
-    );
+    all = stableRevisions(saved),
+    latest = all.find((s) => s.stable.familyId === base?.stable?.familyId);
   const [rev, setRev] = useState(!!latest && editing),
     [title, setTitle] = useState(
       failuresOnly
@@ -176,7 +160,7 @@ export function SaveStableDialog({
     setError("");
     try {
       const name = rev && latest ? latest.collection.title : title.trim();
-      if (!rev && entries(saved).some((s) => s.collection.title === name))
+      if (!rev && all.some((s) => s.collection.title === name))
         throw new Error("名称已存在，请换一个名称或另存新修订。");
       const value = saveStableCase(
         source,
@@ -344,8 +328,8 @@ export function StableLibrary({
   const [remove, setRemove] = useState<StableCase>();
   const [name, setName] = useState(""),
     [catalog, setCatalog] = useState(0);
-  const all = entries(saved),
-    newestEntries = newest(saved);
+  const all = stableRevisions(saved),
+    newestEntries = latestStableCases(all);
   const options = [
     ...catalogs,
     ...newestEntries.map((s) => ({
@@ -618,13 +602,7 @@ export function StableLibrary({
           <button onClick={() => setRemove(undefined)}>取消</button>
           <button
             onClick={async () => {
-              if (
-                await save(
-                  saved.filter(
-                    (s) => s.stable?.familyId !== remove.stable.familyId,
-                  ),
-                )
-              )
+              if (await save(withoutStableFamily(saved, remove)))
                 setRemove(undefined);
             }}
           >

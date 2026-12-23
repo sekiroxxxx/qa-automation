@@ -43,7 +43,7 @@ const reasons = {
     OBSERVATION_VIEW_NOT_READY: 'Builder 页面或表单尚未就绪',
     OBSERVATION_NAVIGATION_CHANGED: '取例期间导航已变化，需核对原现场',
     OBSERVATION_PANEL_CHANGED: '取例期间 Builder 面板被替换或关闭',
-    OBSERVATION_USER_INPUT: '检测到人工操作，已保护当前现场',
+    OBSERVATION_USER_INPUT: '检测到无法确认来源的输入事件，已保护当前现场',
     ANDROID_SDK_WRITE_PENDING: 'Android SDK 路径写入待确认',
     ANDROID_API_LEVELS_UNAVAILABLE: 'Builder 未返回可用的 Target API Level',
     CURRENT_CHOICE_UNVERIFIED: '无法确认当前选值',

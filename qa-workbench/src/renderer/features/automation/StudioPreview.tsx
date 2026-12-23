@@ -39,26 +39,31 @@ export function StudioPreview({
     <>
       {" "}
       {preview?.automatic && automaticRows ? (
-        <AutomaticBuildPreview
-          preview={preview.plan}
-          back={leavePlan}
-          position={{
-            expanded: planPosition.expanded,
-            select: changePlanPosition,
-          }}
-          versionItems={automaticRows}
-          settings={creatorSettings}
-          selected={planPosition.current}
-          canStart={preview.plan.canStart && !!preview.plan.automaticPlan}
-          adjust={(id) => {
-            selectVersion(id);
-            requestAnimationFrame(() =>
-              editor.current
-                ?.querySelector<HTMLButtonElement>("[data-version-project]")
-                ?.focus(),
-            );
-          }}
-        />
+        <>
+          <p className="hint">
+            接入后按实际发现的平台确定每组核验项，再提交构建。沿用工程配置时不推断字段预期，报告列出产物证据和未覆盖项。
+          </p>
+          <AutomaticBuildPreview
+            preview={preview.plan}
+            back={leavePlan}
+            position={{
+              expanded: planPosition.expanded,
+              select: changePlanPosition,
+            }}
+            versionItems={automaticRows}
+            settings={creatorSettings}
+            selected={planPosition.current}
+            canStart={preview.plan.canStart && !!preview.plan.automaticPlan}
+            adjust={(id) => {
+              selectVersion(id);
+              requestAnimationFrame(() =>
+                editor.current
+                  ?.querySelector<HTMLButtonElement>("[data-version-project]")
+                  ?.focus(),
+              );
+            }}
+          />
+        </>
       ) : preview && creatorWorkflow ? (
         <CreatorPlan
           omitted={preview.omitted}

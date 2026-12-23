@@ -1,6 +1,7 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { loginInstructions } from '../connectors/launcher/observed-controls.mjs';
 
 const probes = new WeakMap();
 export function observeStage(session, stage, write) { probes.get(session)?.(stage, write); }
@@ -30,8 +31,12 @@ export async function assertInteractive(session, signal) {
     catch (error) { if (error?.outcome === 'stopped') throw error; }
     if (window?.automationOwned === true && window.loginPending === false && window.humanEditing === false &&
         Array.isArray(window.reasons) && !window.reasons.length) return;
-    const reason = window?.loginPending ? '检测到登录提示' : window?.humanEditing ? '检测到人工操作' :
-        window?.reasons?.includes('modified') ? '存在未保存修改' : '请检查编辑器和 Builder';
+    const reason = window?.loginPending ? loginInstructions :
+        window?.reasons?.includes('modal-visible') ? '请先在原窗口处理对话框' :
+        window?.reasons?.includes('modified') ? '存在未保存修改' :
+        (window?.reasons?.includes('input-observed') || window?.humanEditing)
+            ? '检测到无法确认来源的输入事件，请保存修改并手动关闭原窗口，再重新获取用例'
+            : '请检查编辑器和 Builder';
     throw Object.assign(new Error('无法确认原窗口可安全操作，' + reason), { outcome: 'blocked', preserve: true });
 }
 

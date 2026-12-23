@@ -1,4 +1,3 @@
-import { freshMaterialTarget, selectedCollection } from "./buildStudioModel";
 import { StudioIcon } from "./StudioIcon";
 import { type StudioParts } from "./useBuildStudio";
 export function StudioActions({
@@ -28,25 +27,10 @@ export function StudioActions({
   review,
   unresolved,
   start,
-  showingScene,
-  firstRead,
   previewAllPlatforms,
   needsProjectRoot,
   creatorSettings,
   automaticAvailable,
-  dashboardQueue,
-  version,
-  roundDraft,
-  open,
-  c,
-  round,
-  useDraftInRound,
-  plugin,
-  scoped,
-  target,
-  caseTargets,
-  targetDrafts,
-  staleMessage,
 }: StudioParts["studioActions"]) {
   return (
     <div
@@ -196,58 +180,6 @@ export function StudioActions({
           )}
         </>
       )}
-      {!creatorWorkflow &&
-        !preview &&
-        !showingScene &&
-        (dashboardQueue || !firstRead) && (
-          <>
-            {version && !previewAllPlatforms && (
-              <small className="studio-action-scope">
-                整轮 {versionRows.length} 个版本 ·{" "}
-                {selectedCollection(roundDraft).groups?.length ?? 0} 组
-              </small>
-            )}
-            {!firstRead && (
-              <button
-                onClick={() => open("save", base?.collection.title ?? c.title)}
-              >
-                {round ? "另存为集合" : "保存个人集合"}
-              </button>
-            )}
-            {!round && (
-              <button
-                className="text-button"
-                onClick={() =>
-                  useDraftInRound({
-                    pluginName: plugin.name,
-                    collection: {
-                      ...(version ? selectedCollection(roundDraft) : scoped),
-                      title: c.title + " · 草稿",
-                    },
-                    target: version
-                      ? roundDraft.target
-                      : freshMaterialTarget(target),
-                    definitions: version ? [] : defs,
-                    ...(version && { caseTargets, targetDrafts }),
-                  })
-                }
-              >
-                追加草稿到本轮
-              </button>
-            )}
-            <button
-              className="primary"
-              disabled={
-                previewAllPlatforms
-                  ? needsProjectRoot && !creatorSettings.projectRoot.trim()
-                  : !!staleMessage
-              }
-              onClick={reviewRound}
-            >
-              {automaticAvailable ? "预览整轮" : "预览执行计划"}
-            </button>
-          </>
-        )}
     </div>
   );
 }

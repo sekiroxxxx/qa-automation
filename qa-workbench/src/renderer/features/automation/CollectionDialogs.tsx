@@ -1,9 +1,7 @@
 import { awaitDraftWrite } from "../../draftStore";
 import { collectionMembers } from "@qa/automation-contracts";
-import { savedCollectionSchema } from "../../../domain/automation/collections";
 import { Dialog } from "../../components/Dialog";
 import { replaceStoredDraft } from "../../components/useDraft";
-import { chooseFile } from "../../browserBridge";
 import {
   asGroups,
   defaultCreatorSettings,
@@ -17,22 +15,16 @@ import {
 } from "./BuildEnvironment";
 import { clearAgcApprovals } from "./automaticBuildDraft";
 import { memberValues } from "./CollectionSnapshot";
-import { type StudioParts, type Modal } from "./useBuildStudio";
+import type { StudioParts } from "./useBuildStudio";
 export function CollectionDialogs({
   modal,
   setModal,
-  relevant,
-  load,
-  hasRoundContent,
   chain,
   target,
-  plugin,
   perform,
   error,
   busy,
   name,
-  stale,
-  storeCollection,
   add,
   change,
   data,
@@ -66,69 +58,9 @@ export function CollectionDialogs({
   return (
     <>
       {" "}
-      {modal === "load" && (
-        <Dialog title="载入用例集合" onClose={() => setModal(null)}>
-          {relevant.map((s) => (
-            <div className="section-heading" key={s.collection.id}>
-              <strong>{s.collection.title}</strong>
-              <div className="toolbar">
-                <button onClick={() => load(s, hasRoundContent)}>
-                  {hasRoundContent ? "追加到本轮" : "载入本轮"}
-                </button>
-                {hasRoundContent && (
-                  <button onClick={() => load(s, false)}>替换本轮</button>
-                )}
-              </div>
-            </div>
-          ))}
-          {chain.presets.map((p) => (
-            <button
-              key={p.id}
-              onClick={() =>
-                load(
-                  {
-                    collection: p,
-                    target,
-                    definitions: chain.cases,
-                    pluginName: plugin.name,
-                  },
-                  hasRoundContent,
-                )
-              }
-            >
-              取用预设 · {p.title}
-            </button>
-          ))}
-          {!relevant.length && !chain.presets.length && (
-            <p>当前链路没有已保存集合，可直接选取本轮用例。</p>
-          )}
-          <button
-            onClick={() =>
-              void perform("other", async () => {
-                const file = await chooseFile();
-                if (file) {
-                  const v = savedCollectionSchema.parse(
-                    JSON.parse(await file.text()),
-                  );
-                  load(v, hasRoundContent);
-                }
-              })
-            }
-          >
-            导入集合文件
-          </button>
-          {error && <p role="alert">{error}</p>}
-        </Dialog>
-      )}
-      {(["rename", "newGroup", "save"] as Modal[]).includes(modal) && (
+      {(modal === "rename" || modal === "newGroup") && (
         <Dialog
-          title={
-            modal === "save"
-              ? "保存个人集合"
-              : modal === "rename"
-                ? "修改组名"
-                : "新建执行组"
-          }
+          title={modal === "rename" ? "修改组名" : "新建执行组"}
           onClose={() => {
             if (!busy) setModal(null);
           }}
@@ -139,10 +71,9 @@ export function CollectionDialogs({
               </button>
               <button
                 className="primary"
-                disabled={busy || !name.trim() || (modal === "save" && stale)}
+                disabled={busy || !name.trim()}
                 onClick={() => {
-                  if (modal === "save") void perform("other", storeCollection);
-                  else if (modal === "newGroup") add(false);
+                  if (modal === "newGroup") add(false);
                   else {
                     change({
                       ...data,

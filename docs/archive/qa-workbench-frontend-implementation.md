@@ -1,10 +1,12 @@
+> 历史记录。文中的入口、命令和验收结论仅适用于当时版本。当前操作请从[项目首页](../../README.md)进入。
+
 # QA 工作台前端实施计划与验收
 
 2026-12-16 · 计划定稿。下列任务与验收项均待实施，核对清单不代表已备份或已验证产品。
 
 先保护现有 V3 和个人数据，再按可独立验证的行为迁移。批次 A 先取得可复现的起点。B、C 负责草稿和用例。D 统一任务观察。E 分项接入宿主和插件。F 通过成品与回退验收后才移除旧路径。
 
-产品行为以[前端架构定稿](qa-workbench-frontend-design.md)的 D1–D3、E1–E2 和[协作契约](qa-workbench-contract-baseline.md)为准。现有 v1 的结构见[公共合同](../contracts/automation/README.md)。带连字符的编号是前端任务（如 D-01）。S1–S5 是第 3 节的共同样例。W1–W4、C1–C5、R1–R9 是第 5 节的 18 个验收场景。
+产品行为以[前端架构定稿](qa-workbench-frontend-design.md)的 D1–D3、E1–E2 和[协作契约](qa-workbench-contract-baseline.md)为准。现有 v1 的结构见[公共合同](../../contracts/automation/README.md)。带连字符的编号是前端任务（如 D-01）。S1–S5 是第 3 节的共同样例。W1–W4、C1–C5、R1–R9 是第 5 节的 18 个验收场景。
 
 ## 1. 接续现有 V3
 
@@ -35,7 +37,7 @@
 
 ### 1.2　接续顺序
 
-1. **核实依赖。** 本地 `main` 在这次观察时为 `a6eb8ca`，与该核对点相差 5 个提交，涉及工作台、契约和 Creator。这个比较不代表远端现状。正式开发前核对实际起点是否包含这些依赖、三份 Creator 测试使用的[契约夹具](../contracts/automation/tests/fixtures/)和当前 V3。不能仅靠提交号、旧编译目录或一份普通差异补丁判断完整。
+1. **核实依赖。** 本地 `main` 在这次观察时为 `a6eb8ca`，与该核对点相差 5 个提交，涉及工作台、契约和 Creator。这个比较不代表远端现状。正式开发前核对实际起点是否包含这些依赖、三份 Creator 测试使用的[契约夹具](../../contracts/automation/tests/fixtures)和当前 V3。不能仅靠提交号、旧编译目录或一份普通差异补丁判断完整。
 2. **保留原件。** 由 V3 维护方将清单、来源提交和依赖对应到可恢复的版本或独立备份，验证能够还原，再开始替换。若已有等价版本就核对内容，不重复引入。其他工作线同时改动时重新比对差异和归属，遇到同文件冲突先保留双方内容。此处交付的是清单和接续步骤，尚未生成代码备份。
 3. **校对入口。** 从同一份输入检查页面、样式、保存修订、复跑和导航依赖。只取 `features/automation` 会漏掉壳层、工作台菜单、领域校验和草稿存储。只跑常规单测会漏掉桌面入口。以第 6 节的清单验证后再迁移。
 4. **隔离数据。** 在独立测试数据目录对副本做升级、保存、重启、备份恢复和回退核验。使用独立的输出及插件目录，确认实际生效位置。分别核对 `personal-v2.json`、IndexedDB 草稿和任务归档，不能假设个人备份已包含全部三者。
@@ -177,12 +179,12 @@
 
 | 层次 | 入口与前置条件 | 能证明什么 |
 | --- | --- | --- |
-| 公共契约 | 在 `contracts/automation` 依 [v1 说明](../contracts/automation/README.md)安装并构建，运行 `npm test` | 公共结构、样例和旧版兼容。还需新增 S1–S5 转换及失败对照 |
+| 公共契约 | 在 `contracts/automation` 依 [v1 说明](../../contracts/automation/README.md)安装并构建，运行 `npm test` | 公共结构、样例和旧版兼容。还需新增 S1–S5 转换及失败对照 |
 | 工作台 | 在 `qa-workbench` 使用匹配依赖，先 `npm run build` 再 `npm test` | 编译后的宿主与领域单测，以及无界面的草稿、计划、备份与任务跟踪测试。宿主与领域测试读取 `dist-electron`，需核对构建输入 |
-| 开发版桌面交互 | 构建后按需运行 `npm run test:smoke`、`npm run test:queue` 或 `npm run test:studio`。全量入口 `npm run test:desktop` 先构建再串行执行三项 | [隐藏窗口](../qa-workbench/tests/automation-navigation.mjs)与模拟插件覆盖人工与自动化、通用队列、Creator 多版本含丢回执核对、全平台构建与材料。真实构建另验 |
+| 开发版桌面交互 | 构建后按需运行 `npm run test:smoke`、`npm run test:queue` 或 `npm run test:studio`。全量入口 `npm run test:desktop` 先构建再串行执行三项 | [隐藏窗口](../../qa-workbench/tests/automation-navigation.mjs)与模拟插件覆盖人工与自动化、通用队列、Creator 多版本含丢回执核对、全平台构建与材料。真实构建另验 |
 | 宿主与插件 | 核对四个启动入口，控制受理、原生提交、断连、回包先后和归档时点。用相同输入验证桌面桥接与 Web 联调 | S1–S5 的真实生产和消费顺序，含失联、乱序、跨页和混合版本 |
-| 包体 | 按[体验包说明](../qa-workbench/README.md#体验包)运行 `npm run test:packaged -- <ZIP>`，可指定 `--expect-empty` 或 `--expect-creator` | [静态核查](../qa-workbench/tests/packaged-smoke.mjs)只覆盖摘要、清单、入口、契约、插件资源与 macOS 签名，不启动桌面 |
-| 成品启动 | 仅在上述命令末尾追加 `--launch` 时，从解压后的实际入口显示工作台窗口 | [启动核查](../qa-workbench/tests/packaged-launch.mjs)核对包内页面与空插件列表，或 Creator 配套包默认、外置同版本、切回包内重启三种加载来源。业务、真实构建和现场仍须独立验收 |
+| 包体 | 按[体验包说明](../../qa-workbench/README.md#体验包)运行 `npm run test:packaged -- <ZIP>`，可指定 `--expect-empty` 或 `--expect-creator` | [静态核查](../../qa-workbench/tests/packaged-smoke.mjs)只覆盖摘要、清单、入口、契约、插件资源与 macOS 签名，不启动桌面 |
+| 成品启动 | 仅在上述命令末尾追加 `--launch` 时，从解压后的实际入口显示工作台窗口 | [启动核查](../../qa-workbench/tests/packaged-launch.mjs)核对包内页面与空插件列表，或 Creator 配套包默认、外置同版本、切回包内重启三种加载来源。业务、真实构建和现场仍须独立验收 |
 
 ### 6.3　平台与交付
 
@@ -193,4 +195,4 @@
 
 ### 6.4　源码核对入口
 
-[草稿持久化](../qa-workbench/src/renderer/draftStore.ts) · [个人数据读取与写入](../qa-workbench/src/main/store.ts) · [稳定用例结构](../qa-workbench/src/domain/automation/collections.ts) · [版本取例](../qa-workbench/src/domain/automation/targetDrafts.ts) · [计划展开](../qa-workbench/src/domain/automation/stableCases.ts) · [报告来源](../qa-workbench/src/renderer/features/automation/stableSources.ts) · [宿主路由](../qa-workbench/src/main/plugin-host/index.ts) · [工作台内部桥接](../qa-workbench/src/shared/bridge.ts) · [Creator 插件](../plugins/creator-build/plugin/index.mjs) · [版本收尾](../plugins/creator-build/plugin/version-execution.mjs) · [PinK 插件](../plugins/pink-build/plugin/index.ts)
+[草稿持久化](../../qa-workbench/src/renderer/draftStore.ts) · [个人数据读取与写入](../../qa-workbench/src/main/store.ts) · [稳定用例结构](../../qa-workbench/src/domain/automation/collections.ts) · [版本取例](../../qa-workbench/src/domain/automation/targetDrafts.ts) · [计划展开](../../qa-workbench/src/domain/automation/stableCases.ts) · [报告来源](../../qa-workbench/src/renderer/features/automation/stableSources.ts) · [宿主路由](../../qa-workbench/src/main/plugin-host/index.ts) · [工作台内部桥接](../../qa-workbench/src/shared/bridge.ts) · [Creator 插件](../../plugins/creator-build/plugin/index.mjs) · [版本收尾](../../plugins/creator-build/plugin/version-execution.mjs) · [PinK 插件](../../plugins/pink-build/plugin/index.ts)

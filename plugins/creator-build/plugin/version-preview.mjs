@@ -40,9 +40,18 @@ export async function previewVersions(request, makeExecution) {
             let target;
             try { target = await normalizeTarget(input); }
             catch (error) {
-                preview.reason ||= error.message;
-                for (const group of subset) preview.groups.push({ groupId: group.groupId, title: group.title,
-                    targetItemId, status: 'blocked', reason: error.message, plannedSubmissions: 0 });
+                // Only a failure resolving this project can be dropped with its groups.
+                // Shared installation errors and unexpected failures still block the plan.
+                const projectError = error.code === 'CREATOR_PROJECT_PATH_UNAVAILABLE';
+                const reason = error.message;
+                preview.reason ||= reason;
+                const diagnostics = preview.diagnostics ??= [];
+                if (!projectError) diagnostics.push({ code: 'CREATOR_PREVIEW_BLOCKED', status: 'blocked', reason });
+                for (const { groupId, title } of subset) {
+                    preview.groups.push({ groupId, title, targetItemId, status: 'blocked', reason, plannedSubmissions: 0 });
+                    if (projectError) diagnostics.push({ code: error.code,
+                        status: 'blocked', targetItemId, groupId, reason });
+                }
                 continue;
             }
             const resolved = preparePreview({ ...request, definitions: definitions.get(targetItemId),

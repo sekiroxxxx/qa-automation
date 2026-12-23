@@ -6,8 +6,8 @@ import { creatorRetryPrefix } from "../../../domain/automation/buildReplay";
 import { useRef, useState } from "react";
 import type { TaskRef } from "@qa/automation-contracts";
 import type { SavedCollection } from "../../../domain/automation/collections";
-import { AutomationWorkspace } from "../automation/Workspace";
-import { HistoricalReport, RememberVersion } from "../automation/useTasks";
+import { CreatorBuildWorkspace } from "./CreatorBuildWorkspace";
+import { RememberVersion } from "../automation/useTasks";
 import { StartRecovery } from "../automation/StartRecovery";
 import {
   lastPositions,
@@ -42,6 +42,53 @@ function editorExists(id: string, saved: SavedCollection[]) {
   );
 }
 
+function creatorEntry(
+  saved: SavedCollection[],
+  automation?: AutomationLocation,
+): Entry {
+  if (
+    !automation ||
+    (automation.view !== "round" && automation.view !== "editor") ||
+    !isCreatorBuild(automation.pluginId, automation.chainId)
+  )
+    return { kind: "automation-entry" };
+  if (
+    automation.view === "editor" &&
+    !editorExists(automation.collectionId, saved)
+  ) {
+    return {
+      kind: "automation-entry",
+      automation: {
+        view: "round",
+        pluginId: automation.pluginId,
+        chainId: automation.chainId,
+        collectionId: crypto.randomUUID(),
+        studioPage: "work",
+      },
+    };
+  }
+  return { kind: "automation-entry", automation };
+}
+
+export function restoreCreatorRoute(
+  page: Page,
+  saved: SavedCollection[],
+): Route {
+  if (page.kind === "automation-entry")
+    return creatorEntry(saved, page.automation);
+  if (page.kind === "automation-run" && page.pluginId === "creator-build")
+    return {
+      ...page,
+      back: creatorEntry(
+        saved,
+        page.back.kind === "automation-entry"
+          ? page.back.automation
+          : undefined,
+      ),
+    };
+  return creatorEntry(saved);
+}
+
 export default function CreatorApp({
   saved,
   save,
@@ -49,45 +96,10 @@ export default function CreatorApp({
   saved: SavedCollection[];
   save: (rows: SavedCollection[]) => Promise<boolean>;
 }) {
-  function entry(automation?: AutomationLocation): Entry {
-    if (
-      !automation ||
-      (automation.view !== "round" && automation.view !== "editor") ||
-      !isCreatorBuild(automation.pluginId, automation.chainId)
-    )
-      return { kind: "automation-entry" };
-    if (
-      automation.view === "editor" &&
-      !editorExists(automation.collectionId, saved)
-    ) {
-      return {
-        kind: "automation-entry",
-        automation: {
-          view: "round",
-          pluginId: automation.pluginId,
-          chainId: automation.chainId,
-          collectionId: crypto.randomUUID(),
-          studioPage: "work",
-        },
-      };
-    }
-    return { kind: "automation-entry", automation };
-  }
-  function restore(page: Page): Route {
-    if (page.kind === "automation-entry") return entry(page.automation);
-    if (page.kind === "automation-run" && page.pluginId === "creator-build")
-      return {
-        ...page,
-        back: entry(
-          page.back.kind === "automation-entry"
-            ? page.back.automation
-            : undefined,
-        ),
-      };
-    return entry();
-  }
   const [positions] = useState(lastPositions);
-  const [route, setRoute] = useState(() => restore(positions.automatic));
+  const [route, setRoute] = useState(() =>
+    restoreCreatorRoute(positions.automatic, saved),
+  );
   const current = useRef(route);
   const versions = useRef(new Map<string, string>());
   function navigate(next: Route) {
@@ -138,62 +150,60 @@ export default function CreatorApp({
           storePositions(positions);
         }}
       >
-        <HistoricalReport.Provider value={route.kind === "automation-report"}>
-          <AutomationWorkspace
-            creatorOnly
-            saved={saved}
-            save={save}
-            location={location}
-            navigate={(next) => {
-              if (current.current !== route) return;
-              // Opening a tab from a running task returns to the same draft, including a
-              // retry draft. A new replay always supplies its own collection identity.
-              if (
-                route.kind !== "automation-entry" &&
-                next.view === "round" &&
-                next.studioPage &&
-                location?.view === "round" &&
-                next.collectionId !== location.collectionId &&
-                !next.collectionId.startsWith(creatorRetryPrefix)
-              ) {
-                navigate(
-                  entry({
-                    ...location,
-                    studioPage: next.studioPage,
-                    historyId: undefined,
-                  }),
-                );
-              } else navigate(entry(next));
-            }}
-            reference={
-              route.kind === "automation-entry"
-                ? undefined
-                : { pluginId: route.pluginId, taskId: route.id }
-            }
-            initialVersionId={
-              route.kind === "automation-run" ? route.versionItemId : undefined
-            }
-            back={() => navigate(restore(origin))}
-            backLabel={history ? "返回运行记录" : "返回工作区"}
-            showHistory={() =>
+        <CreatorBuildWorkspace
+          historical={route.kind === "automation-report"}
+          saved={saved}
+          save={save}
+          location={location}
+          navigate={(next) => {
+            if (current.current !== route) return;
+            // Opening a tab from a running task returns to the same draft, including a
+            // retry draft. A new replay always supplies its own collection identity.
+            if (
+              route.kind !== "automation-entry" &&
+              next.view === "round" &&
+              next.studioPage &&
+              location?.view === "round" &&
+              next.collectionId !== location.collectionId &&
+              !next.collectionId.startsWith(creatorRetryPrefix)
+            ) {
               navigate(
-                entry({
+                creatorEntry(saved, {
                   ...location,
-                  view: "round",
-                  pluginId: "creator-build",
-                  chainId: "build",
-                  collectionId:
-                    (location &&
-                      "collectionId" in location &&
-                      location.collectionId) ||
-                    crypto.randomUUID(),
-                  studioPage: "history",
+                  studioPage: next.studioPage,
+                  historyId: undefined,
                 }),
-              )
-            }
-            openTask={open}
-          />
-        </HistoricalReport.Provider>
+              );
+            } else navigate(creatorEntry(saved, next));
+          }}
+          reference={
+            route.kind === "automation-entry"
+              ? undefined
+              : { pluginId: route.pluginId, taskId: route.id }
+          }
+          initialVersionId={
+            route.kind === "automation-run" ? route.versionItemId : undefined
+          }
+          back={() => navigate(restoreCreatorRoute(origin, saved))}
+          backLabel={history ? "返回运行记录" : "返回工作区"}
+          showHistory={() =>
+            navigate(
+              creatorEntry(saved, {
+                ...location,
+                view: "round",
+                pluginId: "creator-build",
+                chainId: "build",
+                collectionId:
+                  (location &&
+                    "collectionId" in location &&
+                    location.collectionId) ||
+                  crypto.randomUUID(),
+                studioPage: "history",
+              }),
+            )
+          }
+          openTask={open}
+        />
       </RememberVersion.Provider>
     </main>
   );

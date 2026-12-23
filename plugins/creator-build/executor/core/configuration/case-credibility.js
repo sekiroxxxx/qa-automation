@@ -20,8 +20,21 @@ function sameBinding(left, right) {
         && left.targetPlatform === right.targetPlatform && left.viewSource === right.viewSource;
 }
 
-function validText(value, schema) {
+const androidPackage = /^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$/;
+const isAndroidPackage = purpose => purpose === 'packages.android.packageName' || purpose === 'packages.google-play.packageName';
+
+// The dynamic definition must retain stricter Builder constraints. A stored
+// definition may predate this rule, so check the purpose again at execution.
+function packageConstraints(schema) {
+    return { ...schema, pattern: schema?.pattern
+        ? '^(?=.*(?:' + schema.pattern + '))' + androidPackage.source
+        : androidPackage.source,
+        description: 'Android 包名至少两段，以点分隔。每段以字母开头，只能包含英文字母、数字和下划线，并须符合 Builder 的格式要求。' };
+}
+
+function validText(value, schema, purpose) {
     return typeof value === 'string' && (value.trim().length > 0 || value === '' && schema.allowEmpty)
+        && (!isAndroidPackage(purpose) || androidPackage.test(value))
         && (schema.minLength === undefined || Array.from(value).length >= schema.minLength)
         && (schema.maxLength === undefined || Array.from(value).length <= schema.maxLength)
         && (schema.pattern === undefined || new RegExp(schema.pattern, 'u').test(value));
@@ -95,7 +108,7 @@ function fieldResult(observation, template, purpose, { explicit, target, require
         const constraints = fieldConstraints(field, purpose, template.control);
         try {
             if (constraints.pattern !== undefined) new RegExp(constraints.pattern, 'u');
-            if (explicit && !validText(target, constraints)) return blocked('TARGET_INVALID');
+            if (explicit && !validText(target, constraints, purpose)) return blocked('TARGET_INVALID');
         } catch {
             return blocked('FIELD_CONSTRAINT_INVALID');
         }
@@ -202,4 +215,5 @@ function verifyCaseInputs(observation, request, { requiredChoices = {}, template
         identity, platform, source: observation.source, explicit, targets, fields, derived, diagnostics }));
 }
 
-module.exports = { validText, validNumber, verifyCaseInputs, fieldResult, fieldConstraints, isBuilderRequired };
+module.exports = { validText, validNumber, verifyCaseInputs, fieldResult, fieldConstraints, isBuilderRequired,
+    isAndroidPackage, packageConstraints };

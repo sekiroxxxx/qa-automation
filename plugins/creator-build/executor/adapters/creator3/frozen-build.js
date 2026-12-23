@@ -9,7 +9,7 @@ const { isTerminalState } = require('../../core/evidence/history-checks');
 const { assertProjectOutput, assertTaskOutput } = require('../../core/evidence/build-output-path');
 const { runtimePlatformId, matchesBuildPlatform, taskProgress, taskFailureDetail } = require('../../core/execution/build-receipts');
 
-const agcEntry = { file: 'proj/settings.gradle', title: 'AGC Gradle 工程配置' };
+const { agcEntry } = require('../../core/evidence/artifact-verification');
 
 function actualParameter(options, key, provider) {
     const value = readFieldValue(options, key, provider);

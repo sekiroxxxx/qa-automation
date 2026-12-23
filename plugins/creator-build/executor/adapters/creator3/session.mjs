@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { errors } from 'playwright-core';
 import { deadline, withDeadline } from '../../../connectors/launcher/common.mjs';
+import { loginInstructions } from '../../../connectors/launcher/observed-controls.mjs';
 import builderUi from '../../core/execution/builder-ui.js';
 import navigation from './navigation.js';
 import inventory from './platform-inventory.js';
@@ -116,12 +117,12 @@ export async function waitStartup(check, stage, signal, until, progress) {
             // asset-db can hold query-ready until cold import finishes. Keep the original startup deadline.
             const limit = stage === 'BUILDER_EXTENSION_NOT_READY' ? Math.min(until, deadline(readBudget)) : until;
             const value = await withDeadline(() => {
-                if (!signal) return check();
+                if (!signal) return check(limit);
                 return new Promise((resolve, reject) => {
                     abort = () => reject(Object.assign(new Error('RUN_STOP_REQUESTED'), { outcome: 'stopped' }));
                     if (signal.aborted) return abort();
                     signal.addEventListener('abort', abort, { once: true });
-                    Promise.resolve(check()).then(resolve, reject);
+                    Promise.resolve(check(limit)).then(resolve, reject);
                 });
             }, limit, stage).finally(() => { if (abort) signal.removeEventListener('abort', abort); });
             if (value) return value;
@@ -164,7 +165,18 @@ export async function openBuilder(session, { signal, onPanelOpen, onStage, exist
         requireLiveView();
         return result;
     }
-    const wait = (check, stage) => waitStartup(check, stage, signal, until, onStage);
+    const wait = (check, stage) => waitStartup(async limit => {
+        if (!existingOnly && session.loginPending &&
+            (stage === 'BUILDER_EXTENSION_NOT_READY' || stage === 'CREATOR_PROJECT_NOT_READY')) {
+            requireLiveView();
+            const login = await session.loginPending();
+            requireLiveView();
+            if (signal?.aborted) throw Object.assign(new Error('RUN_STOP_REQUESTED'), { outcome: 'stopped' });
+            if (Date.now() >= limit) throw Object.assign(new Error(stage), { code: 'LAUNCH_TIMEOUT' });
+            if (login) throw Object.assign(new Error(loginInstructions), { outcome: 'blocked', preserve: true });
+        }
+        return check();
+    }, stage, signal, until, onStage);
     const web = await wait(async () => {
         const available = await evaluate(editorPage, async () => {
             try {

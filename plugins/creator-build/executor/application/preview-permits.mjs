@@ -40,10 +40,10 @@ export function previewPermits() {
             return ticket;
         },
         discard: retire,
-        issue(ticket, plan, revision, references) {
+        issue(ticket, permit) {
             if (requests.get(ticket.requestId) !== ticket) throw new Error('已有更新的输入，请重新预览');
-            ticket.id = plan.preview.id;
-            permits.set(ticket.id, { ticket, plan, revision, references });
+            ticket.id = permit.plan.preview.id;
+            permits.set(ticket.id, { ticket, ...permit });
         },
         consume(id, requestId) {
             const permit = permits.get(id);

@@ -44,7 +44,6 @@ export function CreatorConfiguration({
   activeTask,
   openTask,
   automaticAgc,
-  version,
   canRetain,
   changeTarget,
   interactive,
@@ -163,20 +162,22 @@ export function CreatorConfiguration({
                     </button>
                   </>
                 )}
-                {version && (canRetain || target.retainAfterBuild === true) && (
-                  <label className="studio-check">
-                    <input
-                      type="checkbox"
-                      checked={target.retainAfterBuild === true}
-                      disabled={!canRetain && target.retainAfterBuild !== true}
+                {(canRetain || target.retainAfterBuild !== undefined) && (
+                  <label className="field">
+                    构建后此版本窗口
+                    <select
+                      value={target.retainAfterBuild === undefined ? "default" : target.retainAfterBuild ? "keep" : "close"}
                       onChange={(e) => {
                         const next = { ...data.target };
-                        if (e.target.checked) next.retainAfterBuild = true;
-                        else delete next.retainAfterBuild;
+                        if (e.target.value === "default") delete next.retainAfterBuild;
+                        else next.retainAfterBuild = e.target.value === "keep";
                         changeTarget(next);
                       }}
-                    />
-                    构建后保留此版本窗口
+                    >
+                      <option value="default">默认（保留交互窗口，回收批量临时窗口）</option>
+                      <option value="keep" disabled={!canRetain}>保留</option>
+                      <option value="close" disabled={!canRetain}>安全时关闭</option>
+                    </select>
                   </label>
                 )}
                 <ExecutorInfo plugin={plugin} />

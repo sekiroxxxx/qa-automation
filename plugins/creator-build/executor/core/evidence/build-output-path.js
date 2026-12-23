@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { createHash } = require('node:crypto');
+const { artifactEntry, readContent } = require('./artifact-verification');
 
 function lstatIfExists(file) {
     try { return fs.lstatSync(file); }
@@ -39,64 +40,219 @@ function checkWebEntryPoint(projectPath, task) {
     return inspectArtifact(projectPath, task, 'index.html');
 }
 
-const alipayEntry = { file: 'game.json', title: '支付宝小游戏配置' };
+function fileIdentity(stat) {
+    return [stat.dev, stat.ino, stat.size].join('/');
+}
 
 function fingerprint(stat) {
-    return [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join('/');
+    // chmod alone changes ctime without rewriting any bytes.
+    return fileIdentity(stat) + '/' + stat.mtimeMs;
 }
 
-// Creator can allocate a sibling output directory. Remember only Web entry
-// identities, never use the newest file as a substitute for the native task.
-function captureWebEntries(projectPath, prepared) {
-    if (!['web-desktop', 'web-mobile'].includes(prepared.platformId)) return;
-    const entries = new Map();
+// Builder may choose a sibling of the prepared directory. Only compare the
+// exact paths later named by this task, never select the newest sibling.
+function packages(projectPath, root) {
+    const dist = path.join(root, 'dist');
+    assertProjectOutput(projectPath, dist);
+    return !lstatIfExists(dist) ? [] : fs.readdirSync(dist, { withFileTypes: true })
+        .filter(item => item.isFile() && item.name.endsWith('.sp')).map(item => path.join(dist, item.name));
+}
+
+// Limit synchronous metadata work during submission. A partial inventory is
+// never evidence that an unobserved file did not exist.
+const genericScanLimit = 8192;
+function* outputFiles(projectPath, root, budget) {
+    const pending = [root];
+    while (pending.length) {
+        const dir = pending.pop();
+        assertProjectOutput(projectPath, dir, { mustExist: true });
+        const handle = fs.opendirSync(dir);
+        try {
+            for (let item; (item = handle.readSync());) {
+                if (--budget.remaining < 0) throw new Error('输出目录较大，未完成文件身份核验');
+                if (item.name.startsWith('.')) continue;
+                const file = path.join(dir, item.name);
+                if (item.isDirectory()) pending.push(file);
+                if (!item.isFile()) continue;
+                const stat = fs.lstatSync(file);
+                if (stat.isFile() && stat.size) yield { file, stat };
+            }
+        } finally { handle.closeSync(); }
+    }
+}
+
+function directoryId(root) {
+    const stat = fs.lstatSync(root);
+    if (!stat.isDirectory()) throw new Error('BUILD_OUTPUT_UNSAFE');
+    return stat.dev + '/' + stat.ino;
+}
+
+// An old file with a touched timestamp is still the same object. For
+// same-size in-place writes keep a bounded set of small-file digests.
+function fileDigest(file, stat) {
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    try {
+        const data = Buffer.allocUnsafe(stat.size);
+        if (fs.readSync(fd, data, 0, data.length, 0) !== data.length ||
+            fingerprint(fs.fstatSync(fd)) !== fingerprint(stat)) throw new Error('BUILD_ARTIFACT_CHANGED');
+        return createHash('sha256').update(data).digest('hex');
+    } finally { fs.closeSync(fd); }
+}
+
+function captureGeneric(projectPath, prepared, roots, remember) {
+    const unscanned = new Set();
+    const budget = { remaining: genericScanLimit };
+    // Creator may allocate a numbered sibling. Do not walk unrelated output
+    // trees (or the rest of the project if the build root is the project).
+    const base = path.basename(prepared).replace(/-\d+$/, '');
+    const candidates = [];
+    for (const root of roots) {
+        const name = path.basename(root);
+        const id = directoryId(root);
+        if (root === prepared) candidates.unshift({ root, id });
+        else if (name === base || (name.startsWith(base) && /^-\d+$/.test(name.slice(base.length))))
+            candidates.push({ root, id });
+        else unscanned.add(id);
+    }
+    for (const { root, id } of candidates) {
+        if (budget.remaining <= 0) { unscanned.add(id); continue; }
+        try {
+            for (const { file, stat } of outputFiles(projectPath, root, budget)) remember(file, stat);
+        } catch { unscanned.add(id); }
+    }
+    return unscanned;
+}
+
+function captureArtifacts(projectPath, prepared, version) {
+    const entry = artifactEntry(version, prepared.platformId);
+    const previous = new Map(), unreadable = new Map();
+    const baseline = { entry, previous, unreadable, outputPath: prepared.outputPath, platformId: prepared.platformId };
+    let digestBytes = 4 * 1024 * 1024, digestFiles = 256;
+    function remember(file, stat) {
+        const key = fileIdentity(stat);
+        if (previous.has(key)) return;
+        let digest;
+        if (digestFiles && stat.size <= digestBytes) {
+            digest = fileDigest(file, stat);
+            digestBytes -= stat.size;
+            digestFiles--;
+        }
+        previous.set(key, digest);
+    }
     const parent = path.dirname(prepared.outputPath);
     assertProjectOutput(projectPath, prepared.outputPath);
-    if (!lstatIfExists(parent)) return entries;
-    for (const item of fs.readdirSync(parent, { withFileTypes: true })) {
-        if (!item.isDirectory()) continue;
-        const file = path.join(parent, item.name, 'index.html');
-        const stat = lstatIfExists(file);
-        if (stat?.isFile()) entries.set(file, fingerprint(stat));
+    const roots = lstatIfExists(parent) ? fs.readdirSync(parent, { withFileTypes: true })
+        .filter(item => item.isDirectory()).map(item => path.join(parent, item.name)) : [];
+    if (!entry || entry.required === false) baseline.unscanned = captureGeneric(projectPath, prepared.outputPath, roots, remember);
+    if (!entry) return baseline;
+    for (const root of roots) {
+        const file = path.join(root, entry.file);
+        try {
+            assertProjectOutput(projectPath, path.dirname(file));
+            const files = entry.file === 'manifest.json' ? [file, ...packages(projectPath, root)] : [file];
+            for (const candidate of files) {
+                const stat = lstatIfExists(candidate);
+                if (stat?.isFile()) remember(candidate, stat);
+            }
+        } catch (error) {
+            // An unreadable neighbouring project must not block submission.
+            // If the task actually chooses it, ownership cannot be proved.
+            unreadable.set(root, error.code || error.message);
+        }
     }
-    return entries;
+    return baseline;
 }
 
-function verifyWebEntry(projectPath, task, before) {
-    const entry = checkWebEntryPoint(projectPath, task);
-    if (!before || entry?.status !== 'passed') return entry;
+function verifyFile(projectPath, task, relative, { previous, unreadable }, verification) {
+    const entry = inspectArtifact(projectPath, task, relative);
+    entry.nativeTaskId = task.id;
+    if (entry.status !== 'passed') return entry;
     let fd;
     try {
         fd = fs.openSync(entry.path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
         const stat = fs.fstatSync(fd);
         const stamp = fingerprint(stat);
-        if (before.get(entry.path) === stamp) throw new Error('BUILD_ARTIFACT_UNCHANGED');
+        if (unreadable.has(task.outputPath)) throw new Error(unreadable.get(task.outputPath));
+        const key = fileIdentity(stat);
+        const priorDigest = previous.get(key);
+        if (!priorDigest && previous.has(key)) throw new Error('BUILD_ARTIFACT_UNCHANGED');
         if (!stat.isFile() || !stat.size || stat.size !== entry.size) throw new Error('BUILD_ARTIFACT_CHANGED');
         const hash = createHash('sha256');
         const chunk = Buffer.alloc(65536);
+        const contents = verification && stat.size <= 8 * 1024 * 1024 ? [] : undefined;
         for (let remaining = stat.size; remaining > 0;) {
             const count = fs.readSync(fd, chunk, 0, Math.min(chunk.length, remaining), null);
             if (!count) throw new Error('BUILD_ARTIFACT_CHANGED');
             hash.update(chunk.subarray(0, count));
+            contents?.push(Buffer.from(chunk.subarray(0, count)));
             remaining -= count;
         }
         if (fingerprint(fs.lstatSync(entry.path)) !== stamp) throw new Error('BUILD_ARTIFACT_CHANGED');
-        return { ...entry, nativeTaskId: task.id, sha256: hash.digest('hex') };
+        const sha256 = hash.digest('hex');
+        if (priorDigest === sha256) throw new Error('BUILD_ARTIFACT_UNCHANGED');
+        return { ...entry, sha256,
+            ...(verification && { readings: readContent(verification, contents && Buffer.concat(contents).toString('utf8')) }) };
     } catch (error) {
-        return { status: 'failed', path: entry.path, nativeTaskId: task.id, reason: error.code || error.message };
+        const reason = error.code || error.message;
+        // Identical in-place writes cannot be distinguished from a reused file.
+        return { status: reason === 'BUILD_ARTIFACT_UNCHANGED' ? 'unknown' : 'failed',
+            path: entry.path, nativeTaskId: task.id, reason };
     } finally {
         if (fd !== undefined) fs.closeSync(fd);
     }
 }
 
-function checkBuildArtifact(projectPath, task, webEntries) {
+function genericOutput(projectPath, task, { previous, unscanned }) {
+    const root = task.outputPath;
+    if (!lstatIfExists(root)) throw new Error('未找到本任务的输出目录');
+    if (unscanned.has(directoryId(root))) throw new Error('该任务目录没有完整的构建前文件记录，无法确认归属');
+    for (const { file, stat } of outputFiles(projectPath, root, { remaining: genericScanLimit })) {
+        const stamp = fileIdentity(stat);
+        const prior = previous.get(stamp);
+        if (!prior && previous.has(stamp)) continue;
+        const digest = prior && fileDigest(file, stat);
+        if (prior && digest === prior) continue;
+        return { status: 'passed', nativeTaskId: task.id, path: file, size: stat.size, fingerprint: stamp,
+            ...(prior && { previousSha256: prior, sha256: digest }) };
+    }
+    return { status: 'unknown', nativeTaskId: task.id, reason: '未发现本轮写入的非空产物，无法确认归属' };
+}
+
+function checkBuildArtifact(projectPath, task, baseline, verification) {
     if (task.state !== 'success') return;
-    const entry = task.artifactEntry ?? (task.builderPlatform === 'alipay-mini-game' ? alipayEntry : undefined);
-    if (!entry) return verifyWebEntry(projectPath, task, webEntries);
-    const { file, title, required } = entry;
-    const checked = inspectArtifact(projectPath, task, file);
-    if (checked.status === 'failed' && required === false) checked.status = 'unknown';
-    return { ...checked, file, title };
+    const entry = baseline?.entry ?? task.artifactEntry ?? artifactEntry(undefined, task.builderPlatform);
+    const extra = entry && entry.file !== 'index.html' ? entry : {};
+    try {
+        if (!baseline) {
+            if (verification) throw new Error('缺少产物检查基线');
+            if (!entry) return;
+            const result = inspectArtifact(projectPath, task, entry.file);
+            if (result.status === 'failed' && entry.required === false) result.status = 'unknown';
+            return { ...result, ...extra };
+        }
+        if (!task.id || task.builderPlatform !== baseline.platformId) throw new Error('BUILD_TASK_SCOPE_MISMATCH');
+        assertTaskOutput(projectPath, task.outputPath, baseline.outputPath);
+        if (!entry) return { ...genericOutput(projectPath, task, baseline), generic: true };
+        const checked = verifyFile(projectPath, task, entry.file, baseline, verification);
+        if (checked.status !== 'passed' && entry.required === false) {
+            checked.status = 'unknown';
+            checked.output = genericOutput(projectPath, task, baseline);
+        }
+        if (entry.file === 'manifest.json') {
+            checked.package = { status: 'failed', reason: '缺少本轮生成的非空 .sp 包' };
+            for (const file of packages(projectPath, task.outputPath)) {
+                const result = verifyFile(projectPath, task, path.relative(task.outputPath, file), baseline);
+                if (result.status === 'passed') { checked.package = result; break; }
+                if (result.status === 'unknown') checked.package = result;
+            }
+        }
+        return { ...checked, ...extra };
+    } catch (error) {
+        const reason = error.code || error.message;
+        const status = !entry || entry.required === false ? 'unknown' : 'failed';
+        return { status, nativeTaskId: task.id, ...extra, reason,
+            ...(entry?.required === false && { output: { status, reason } }) };
+    }
 }
 
 function inspectArtifact(projectPath, task, relative) {
@@ -113,4 +269,4 @@ function inspectArtifact(projectPath, task, relative) {
     }
 }
 
-module.exports = { assertProjectOutput, assertTaskOutput, checkWebEntryPoint, checkBuildArtifact, captureWebEntries, lstatIfExists };
+module.exports = { assertProjectOutput, assertTaskOutput, checkWebEntryPoint, checkBuildArtifact, captureArtifacts, lstatIfExists };

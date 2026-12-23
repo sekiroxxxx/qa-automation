@@ -72,6 +72,62 @@ function fixture() {
     return { sessions, register, acquire, action, calls, windows, options, prepare };
 }
 
+test('an omitted choice reuses the interactive editor and a later explicit close can retire it', async () => {
+    const { sessions, windows, calls } = fixture();
+    let previous;
+    for (const round of [1, 2, 3]) {
+        const ref = { taskId: 'T' + round, requestId: 'R' + round, targetItemId: 'A' };
+        const row = { targetItemId: 'A', target: target('A') };
+        if (round === 3) row.retainAfterBuild = false;
+        sessions.registerTaskTargets({ ...ref, targets: [row] });
+        assert.equal(sessions.taskActions(ref.taskId)[0].id, round === 3 ? 'retainSession' : 'cancelRetention');
+        const handle = await sessions.acquire(row.target, ref.taskId, ref);
+        assert.equal(handle, windows[0]);
+        const result = await sessions.settleTaskTarget(ref);
+        if (previous) assert.equal(sessions.registry.liveReference(previous), undefined);
+        if (round === 3) {
+            assert.equal(result.status, 'not-requested');
+            await sessions.closeCurrent();
+        } else {
+            assert.equal(result.status, 'retained');
+            assert.ok(sessions.registry.liveReference(result.sessionRef));
+            assert.equal(handle.status().state, 'disconnected');
+            previous = result.sessionRef;
+        }
+        sessions.finishTaskTarget(ref);
+    }
+    assert.equal(windows.length, 1);
+    assert.deepEqual(calls, ['close:11']);
+});
+
+test('automatic discovery releases a temporary editor but respects a previously configured instance', async () => {
+    const { sessions, prepare, calls, windows } = fixture();
+    const ref = await sessions.lifecycle.run('configure', () => prepare('A'), { kind: 'prepare' });
+    sessions.releaseSessionRef({ ...ref, targetItemId: 'A', preparationRequestId: 'read-A', requestId: 'release' });
+    sessions.registerTaskTargets({ ...stop, targets: ['A', 'B'].map(id => ({
+        targetItemId: id, target: target(id), project: { source: 'existing' },
+    })) });
+    assert.equal(await sessions.acquire(target('A'), 'T', { targetItemId: 'A' }), windows[0]);
+    assert.equal((await sessions.settleTaskTarget(key('A'))).status, 'retained');
+    await sessions.acquire(target('B'), 'T', { targetItemId: 'B' });
+    assert.equal((await sessions.settleTaskTarget(key('B'))).status, 'not-requested');
+    await sessions.closeCurrent();
+    assert.deepEqual(calls, ['close:12']);
+});
+
+test('an explicit hold still protects the same editor against a later close request', async () => {
+    const { sessions, calls } = fixture();
+    for (const retainAfterBuild of [true, false]) {
+        const ref = { taskId: 'T' + retainAfterBuild, requestId: 'R' + retainAfterBuild, targetItemId: 'A' };
+        sessions.registerTaskTargets({ ...ref, targets: [{ targetItemId: 'A', target: target('A'), retainAfterBuild }] });
+        await sessions.acquire(target('A'), ref.taskId, { targetItemId: 'A' });
+        const result = await sessions.settleTaskTarget(ref);
+        assert.equal(result.status, retainAfterBuild ? 'retained' : 'protected');
+        assert.equal(result.retained, true);
+    }
+    assert.deepEqual(calls, []);
+});
+
 test('R3/R4: retain during the final probe, then reject late changes to A while B is still queued', async () => {
     const { sessions, options, register, acquire, action, calls } = fixture();
     const [original] = register(false);

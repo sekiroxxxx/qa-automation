@@ -7,11 +7,14 @@ import {
 } from "@qa/automation-contracts";
 import { savedCollectionSchema } from "./collections.js";
 import {
+  latestStableCases,
   saveStableCase,
   stableBindingSchema,
   stablePreview,
+  stableRevisions,
   stableVersion,
   stableSelection,
+  withoutStableFamily,
   type CaseSource,
 } from "./stableCases.js";
 
@@ -79,6 +82,31 @@ const input: CaseSource = {
 };
 const saved = () =>
   saveStableCase(input, new Set(["g1", "g0"]), "回归", "Creator");
+test("stable revisions and family removal are scoped to Creator build, including replay snapshots", () => {
+  const first = saved();
+  const latest = saveStableCase(
+    input,
+    new Set(["g0"]),
+    "回归",
+    "Creator",
+    first,
+  );
+  const other = saved();
+  const foreign = [
+    { ...first, collection: { ...first.collection, pluginId: "pink-build" } },
+    { ...first, collection: { ...first.collection, chainId: "connect" } },
+    { ...first, stable: undefined },
+  ];
+  const library = [...foreign, first, other, latest];
+  const revisions = stableRevisions(library, first);
+  assert.deepEqual(revisions, [latest, first, other]);
+  assert.deepEqual(latestStableCases(revisions), [latest, other]);
+  const kept = withoutStableFamily(library, first);
+  assert.deepEqual(stableRevisions(kept, latest), [latest, other]);
+  assert.deepEqual(kept, [...foreign, other]);
+  assert.deepEqual(library, [...foreign, first, other, latest]);
+});
+
 test("portable snapshots retain order, explicit false and source without project, grants or installations", () => {
   const snapshot = savedCollectionSchema.parse(
     JSON.parse(JSON.stringify(saved())),

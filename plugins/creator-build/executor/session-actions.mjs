@@ -179,7 +179,8 @@ export class SessionActions {
                 return unable('核验期间窗口引用或使用状态已变化');
             const handingOff = actionId === 'handoffSession';
             if (!handingOff && !evidence.safeToClose)
-                return unable('不能排除人工编辑、登录或未决操作，已保留原窗口');
+                return unable(evidence.reasons.includes('login') ? '请在原窗口完成登录，已保留窗口' :
+                    '无法确认可安全关闭，已保留原窗口，请检查对话框和未保存的修改');
             const expected = handingOff ? 'handed-off' : 'closed';
             const observed = facts();
             const outcome = await registry.dispose(session, undefined, () => {

@@ -1,3 +1,5 @@
+> 历史记录。文中的入口、命令和验收结论仅适用于当时版本。当前操作请从[项目首页](../../README.md)进入。
+
 # QA 工作台架构升级实施记录
 
 日期：2026-11-26。目标依据 `qa-workbench-executor-baseline.md`，并以本轮最新确认补充：完整保留“自己测试”和“自动化测试”两个入口；旧实现、旧格式与测试数据不作为兼容要求。
@@ -46,7 +48,7 @@ Creator 的真实执行后端、首次宿主接入、真实产品构建和完整
 
 ## 本机验证结果
 
-证据保存在 [本轮汇总](../results/qa-workbench-architecture-20261126-rtzp66l3/summary.json)。
+证据保存在 [本轮汇总](../../results/qa-workbench-architecture-20261126-rtzp66l3/summary.json)。
 
 | 验证 | 结果 |
 | --- | --- |

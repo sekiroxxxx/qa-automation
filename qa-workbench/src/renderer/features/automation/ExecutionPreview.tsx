@@ -7,6 +7,7 @@ import {
   type TaskPreview,
 } from "@qa/automation-contracts";
 import { comparisonKeys, SelectedValues } from "./CollectionSnapshot";
+import { VerificationPlan } from "./CreatorPlan";
 import { statusLabels } from "./presentation";
 import type { BuildOrigins } from "./buildStudioModel";
 import { memberValues } from "./CollectionSnapshot";
@@ -138,6 +139,7 @@ export function ExecutionPreview({
             {verdict.reason}
           </p>
         )}
+        {verdict?.verification && <VerificationPlan plan={verdict.verification} />}
         {g.members.map((member) => {
           const definitionsForGroup = g.targetItemId
             ? versioned?.request.targetDefinitions?.find(

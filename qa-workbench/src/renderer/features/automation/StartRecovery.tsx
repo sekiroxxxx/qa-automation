@@ -25,8 +25,6 @@ export function StartRecovery({
               {task ? "已找回原任务" : rejected ? "启动未受理" : "启动待核对"}
             </strong>
             {" · "}
-            {ref.pluginId} · {ref.chainId} ·{" "}
-            <code title={ref.requestId}>{ref.requestId.slice(0, 8)}</code> ·{" "}
             {reason}
             {task ? (
               <button
@@ -52,6 +50,10 @@ export function StartRecovery({
                 ×
               </button>
             )}
+            <details>
+              <summary>技术详情</summary>
+              {ref.pluginId} · {ref.chainId} · <code>{ref.requestId}</code>
+            </details>
           </div>
         ))}
       </div>

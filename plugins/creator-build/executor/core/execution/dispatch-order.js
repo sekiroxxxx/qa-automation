@@ -35,6 +35,20 @@ function preparationHold(report) {
     if (report.restoration?.status === 'failed') return report.restoration.reason || 'Builder 界面收尾待确认';
 }
 
+// Output freshness can remain unproved after a positively identified task
+// has settled. Keep its verdict unknown without treating it as a live build.
+function pendingOutputOnly(row) {
+    if (row.outcome !== 'unknown' || !row.task?.id || row.task.parametersMatch !== true ||
+        row.task.builderPlatform !== row.platform?.platformId || row.submission?.status !== 'submitted' ||
+        row.submission.receipt?.id !== row.task.id || !caseTasks(row).every(task => task.state === 'success')) return false;
+    const required = row.verification?.checks?.filter(check => check.required);
+    return required?.some(check => check.id === 'native-build') && required.some(check => check.id === 'artifact.output')
+        && required.every(check => {
+            const matches = row.checks?.filter(result => result.id === check.id);
+            return matches?.length === 1 && matches[0].status === (check.id === 'artifact.output' ? 'unknown' : 'passed');
+        });
+}
+
 function executionHold(report) {
     if (report.configurationPending) {
         const pending = report.execution?.cases?.find(row => row.agcMaterial?.status === 'unknown' ||
@@ -50,7 +64,15 @@ function executionHold(report) {
             (!row.task?.id || row.submission.receipt?.id !== row.task.id))
             return '已提交的原生回执与执行任务不一致';
     }
-    const unknown = report.execution?.cases?.find(row => row.outcome === 'unknown' || row.submission?.status === 'unknown');
+    const unknown = report.execution?.cases?.find(row => {
+        if (row.submission?.status === 'unknown') return true;
+        if (row.outcome !== 'unknown') return false;
+        if (!pendingOutputOnly(row) || report.execution.status !== 'finished' || report.tasks?.idle !== true ||
+            report.buildSubmitted !== true || report.error) return true;
+        const ids = report.tasks.newNativeIds;
+        const owned = report.execution.cases.flatMap(caseTasks);
+        return !Array.isArray(ids) || ids.length !== owned.length || owned.some((task, i) => task.id !== ids[i]);
+    });
     if (unknown || report.buildSubmitted === null)
         return unknown?.reason || report.execution?.reason || '本次提交或归属状态不明';
     if (report.tasks?.idle === false) return 'Builder 队列尚未空闲';
@@ -111,7 +133,7 @@ function assessDispatch(plan, { caseId, runId, evidence, environmentSafe, stopRe
     const pendingTerminal = evidence.cases.find(row => row.submission.status === 'submitted' && row.outcome !== 'running'
         && (!row.task || caseTasks(row).some(task => !['success', 'failed'].includes(task.state))));
     if (pendingTerminal) return reject('halted', 'RUN_TASK_TERMINAL_UNKNOWN', { evidenceCaseId: pendingTerminal.caseId });
-    const unsettled = evidence.cases.find(row => row.outcome === 'unknown');
+    const unsettled = evidence.cases.find(row => row.outcome === 'unknown' && !pendingOutputOnly(row));
     if (unsettled) return reject('halted', 'RUN_CASE_STATE_UNCONFIRMED', { evidenceCaseId: unsettled.caseId });
     const invalidBuild = plan.mode === 'build' && evidence.cases.find(row => row.outcome === 'passed'
         && (row.submission.status !== 'submitted' || row.task?.state !== 'success'));
@@ -126,7 +148,10 @@ function assessDispatch(plan, { caseId, runId, evidence, environmentSafe, stopRe
     }
     const active = evidence.cases.find(row => row.outcome === 'running');
     if (active) return reject('waiting', 'RUN_CASE_ACTIVE', { evidenceCaseId: active.caseId });
-    const next = plan.cases.find(testCase => !settled.includes(byCase.get(testCase.id)?.outcome));
+    const next = plan.cases.find(testCase => {
+        const row = byCase.get(testCase.id);
+        return !row || (!settled.includes(row.outcome) && !pendingOutputOnly(row));
+    });
     if (next.id !== caseId) return reject('waiting', 'RUN_CASE_OUT_OF_ORDER', { nextCaseId: next.id });
     return { status: 'ready', caseId };
 }

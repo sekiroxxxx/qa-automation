@@ -257,6 +257,7 @@ export const pluginSchema = z.object({
         selectionMode: z.enum(["cases", "target"]),
         supportsPrepareCases: z.boolean().optional(),
         supportsExecutionGroups: z.boolean().optional(),
+        supportsGroupVerification: z.boolean().optional(),
         supportsAutomaticBuild: z.boolean().optional(),
         supportsDiagnostics: z.boolean().optional(),
         supportsDraftScope: z.boolean().optional(),
@@ -374,6 +375,8 @@ export type ExpectedItem = z.infer<typeof expectedItemSchema>;
 export const automaticPlanSchema = z.object({
   platformScope: z.literal("all"),
   groupingRevision: text.min(1),
+  // Persist the requirement before the groups exist, including for offline readers.
+  requiresGroupVerification: z.literal(true).optional(),
   targets: z
     .array(
       z.object({
@@ -400,6 +403,21 @@ export const discoveryReuseSchema = z.strictObject({
   definition: caseSchema,
 });
 export type DiscoveryReuse = z.infer<typeof discoveryReuseSchema>;
+// Frozen before dispatch, either in the confirmed preview or at platform discovery.
+export const verificationSchema = z.object({
+  checks: z.array(z.object({
+    id: text.regex(/\S/),
+    title: text.regex(/\S/),
+    required: z.boolean(),
+    expected: z.unknown().optional(),
+  })).refine(
+    (rows) => new Set(rows.map((row) => row.id)).size === rows.length &&
+      rows.some((row) => row.id === "native-build" && row.required),
+    "验证清单须包含必需的原生构建检查，且检查编号不能重复",
+  ),
+  uncovered: z.array(text.min(1)).optional(),
+});
+export type Verification = z.infer<typeof verificationSchema>;
 export const discoverySchema = z.object({
   targetItemId: id,
   status: z.enum(["pending", "complete", "interrupted"]),
@@ -412,6 +430,7 @@ export const discoverySchema = z.object({
         z.object({
           groupId: id,
           title: text.min(1),
+          verification: verificationSchema.optional(),
           expectedItems: z.array(
             z.object({
               id,
@@ -498,6 +517,7 @@ export const previewSchema = z.object({
         targetItemId: id.optional(),
         groupId: id,
         title: text.optional(),
+        verification: verificationSchema.optional(),
         status: previewStatus,
         reason: text.optional(),
         plannedSubmissions: submissionCount,
@@ -511,6 +531,7 @@ export const previewSchema = z.object({
       targetItemId: id.optional(),
       groupId: id.optional(),
       instanceId: id.optional(),
+      verification: verificationSchema.optional(),
       status: previewStatus,
       reason: text.optional(),
     }),

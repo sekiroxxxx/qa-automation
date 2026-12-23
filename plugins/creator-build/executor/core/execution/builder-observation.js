@@ -2,7 +2,7 @@
 
 const { createHash } = require('crypto');
 const { contentDigest } = require('../content-digest');
-const { captureWebEntries } = require('../evidence/build-output-path');
+const { captureArtifacts } = require('../evidence/build-output-path');
 const { collectBuilderErrors } = require('../evidence/builder-console');
 const { builderDiagnostics } = require('../evidence/builder-diagnostics');
 const { isDeepStrictEqual } = require('util');
@@ -370,7 +370,7 @@ async function observeBuilder({ host, onStage, guardInteraction, builder, view, 
                     await callBuilder('guard');
                 }
                 await verifyControls(true);
-                const webEntries = captureWebEntries(identity.projectPath, output);
+                const artifacts = captureArtifacts(identity.projectPath, output, identity.creatorVersion);
                 await authorize();
                 checkStop();
                 onStage?.('submission');
@@ -379,7 +379,7 @@ async function observeBuilder({ host, onStage, guardInteraction, builder, view, 
                 prepared = { ...output, caseId };
                 resolved = undefined;
                 (report.preparedBuilds ||= []).push(intent);
-                return { baselineTaskIds: baseline.taskIds, outputPath, webEntries };
+                return { baselineTaskIds: baseline.taskIds, outputPath, artifacts };
             }
             if (prepared && method === 'build-receipts') return readEvidence(readReceipts, 'receipt');
             if (prepared && method === 'record-receipt') {

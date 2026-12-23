@@ -157,7 +157,7 @@ async function automation(t, options = {}) {
                         return { identity, buildSubmitted: true, tasks: { idle: true }, execution: { cases: [{
                             platform, outcome: failed ? 'failed' : 'passed',
                             task: { id: platformId === 'mobile' ? '43' : '42', state: failed ? 'failed' : 'success', outputPath },
-                            ...(!failed && { artifactCheck: { path, status: 'passed', size: 5 } }),
+                            ...(!failed && { artifactCheck: { path, nativeTaskId: platformId === 'mobile' ? '43' : '42', status: 'passed', size: 5 } }),
                         }] } };
                     },
                 };
@@ -265,7 +265,7 @@ test('automatic builds freeze version order and discover before submitting, then
         assert.notEqual(...preview.automaticPlan.targets.map(row => row.project.expectedProjectPath));
     });
     assert.deepEqual(steps, ['open-dashboard', 'create:2.4.12:hello-world', 'open:A', 'discover:A', 'build:A:web', 'build:A:mobile',
-        'close:A', 'create:3.8.7:gi', 'open:B', 'discover:B', 'build:B:web', 'close:B', 'close-dashboard']);
+        'close:A', 'create:3.8.7:gi', 'open:B', 'discover:B', 'build:B:web', 'close:B', 'retain-dashboard']);
     const { task } = record;
     assert.equal(task.outcome, 'failed');
     assert.deepEqual(task.counts, { total: 3, completed: 3 });
@@ -469,13 +469,13 @@ test('stop while acquiring Dashboard saves a definite stopped journal without a 
     assert.deepEqual(await actions.status({ requestId: input.requestId }), result);
 });
 
-test('stopping during creation saves the receipt and closes Dashboard without opening Creator', async t => {
+test('stopping during creation saves the receipt and keeps Dashboard without opening Creator', async t => {
     const { request, steps, run } = await automation(t, { stopDuringCreation: true });
     const { task } = await run(request);
     assert.equal(task.outcome, 'stopped');
     assert.deepEqual(task.actualTarget.versionItems.map(row => row.status), ['stopped', 'skipped']);
     assert.ok(task.actualTarget.versionItems[0].creationReceiptId);
-    assert.deepEqual(steps, ['open-dashboard', 'create:2.4.12:hello-world', 'close-dashboard']);
+    assert.deepEqual(steps, ['open-dashboard', 'create:2.4.12:hello-world', 'retain-dashboard']);
 });
 
 test('a discovery checkpoint cannot be replaced and a failed registration submits no builds', async t => {

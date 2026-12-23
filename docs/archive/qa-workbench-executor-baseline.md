@@ -1,8 +1,10 @@
+> 历史记录。文中的入口、命令和验收结论仅适用于当时版本。当前操作请从[项目首页](../../README.md)进入。
+
 # QA 工作台与执行器：需求与整体架构基线
 
 **2026-11-24 冻结需求与职责，2026-11-26 确认全面重构的目标架构。** 工作台是 QA 前端，PinK 和 Creator 是可独立交付的执行后端。重构范围包括工作台与 PinK 的解耦、PinK 执行器及连接器的重组，以及 Creator 的独立接入。
 
-本文补充 [2026-10-17 的 PinK 自动化需求基线](pink-automation-requirements-baseline.md)，记录引入 Creator 后的共同约定。[第一版 PinK 框架方案](pink-automation-framework-design.md)继续作为设计草案。下列验收场景描述预期行为，实际通过情况以对应版本和测试轮次的证据为准。
+本文补充 [2026-10-17 的 PinK 自动化需求基线](../pink-automation-requirements-baseline.md)，记录引入 Creator 后的共同约定。[第一版 PinK 框架方案](../pink-automation-framework-design.md)继续作为设计草案。下列验收场景描述预期行为，实际通过情况以对应版本和测试轮次的证据为准。
 
 ## 2026-11-26 工作台重构补充确认
 
@@ -132,7 +134,7 @@ flowchart TD
 
 ## 实现现状与待定事项
 
-本轮评估的 PinK_TEST 核对点为 `d7c3a4d`，Creator 旧实现核对点为 `5812d24`。PinK 已有独立工具、用例组合与来源映射、计划预览、正式执行和原始报告。工作台的模块登记、主进程路由、部分编译和打包依赖仍固定到 PinK，部分组合详情还要调用当前工具才能映射。Creator 连接器生成仍依赖原开发仓库。源码评估与最终 QA 包实测分别记录。[工作台现状](../qa-workbench/README.md) · [PinK 用例输入合同](pink-build-case-input-contract.md)
+本轮评估的 PinK_TEST 核对点为 `d7c3a4d`，Creator 旧实现核对点为 `5812d24`。PinK 已有独立工具、用例组合与来源映射、计划预览、正式执行和原始报告。工作台的模块登记、主进程路由、部分编译和打包依赖仍固定到 PinK，部分组合详情还要调用当前工具才能映射。Creator 连接器生成仍依赖原开发仓库。源码评估与最终 QA 包实测分别记录。[工作台现状](../../qa-workbench/README.md) · [PinK 用例输入合同](../pink-build-case-input-contract.md)
 
 下列事项留待细化：
 

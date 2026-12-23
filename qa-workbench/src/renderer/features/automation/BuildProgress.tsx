@@ -205,7 +205,7 @@ export function buildDraftProgress({
       next: /CREATOR_PROJECT_NOT_READY|BUILDER_EXTENSION_NOT_READY/.test(
         failure?.reason ?? preparation?.diagnostics[0]?.reason ?? "",
       )
-        ? "检查 Creator 是否有未处理的提示或登录已过期，待工程加载完成后再取例"
+        ? "请检查 Creator 的工程加载进度和待处理对话框，待工程加载完成后再取例"
         : "核对执行器诊断，调整本轮目标后重试",
       milestones: {
         ...milestones,

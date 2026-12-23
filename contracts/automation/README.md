@@ -100,3 +100,14 @@ npm run build
 归档保存当轮请求、用例定义、计划、插件版本、实际目标、分项结果和证据引用。公共文件引用使用相对本轮目录的路径，完整轮次目录移动后仍可读取；单独导出的 JSON 不包含外部证据文件内容。已完成记录直接读取归档，插件移除后仍可回看。未完成记录失去执行器连接后，只能表达上次记录和当前状态待确认。
 
 执行状态、测试结论、结果数据和报告文件可用性分别表达。报告写入失败时保留已有结果和对应错误。人工补查独立创建记录，不修改自动化结论。
+
+## 验证范围与兼容
+
+链路通过 `supportsGroupVerification` 声明对验证清单的支持。旧链路与旧归档可以没有该字段。新增平台缺少专项判据时，应如实列出未覆盖项，仍可执行可靠的通用检查。
+
+- 对可启动的显式组合，清单在 `preview.groups[].verification`。无编组单目标在 `preview.items[].verification`，用例实例与预览项逐一对应。
+- 自动构建在 `automaticPlan` 中冻结 `requiresGroupVerification`。实际平台发现后，每组的 `verification` 随发现检查点写入，先于原生提交。宿主按检查点核对，离线回看继续使用当轮清单。
+- 清单内 `checks` 的编号在同一范围内唯一。每项声明标题、是否必需及适用的独立预期。当前构建链路必须包含 `native-build`。可用 `uncovered` 说明尚未覆盖的内容。
+- 执行器负责业务比较，回报 `checks` 和相应的 `evidence`。宿主核对所属目标、组合或实例、清单、预期和必要项的实测值，保留有效的 `false` 和 `0`。必要结果缺失、重复、错配或未通过时不能全通过。原归档保留，不能据历史数据取得现场控制权。
+
+修改时同步验证 [契约样例](tests/automatic-build.test.mjs)、[宿主结果对账](../../qa-workbench/src/main/plugin-host/result-accounting.test.ts)、[自动发现](../../qa-workbench/src/main/plugin-host/automatic-accounting.test.ts) 和 [Creator 判据](../../plugins/creator-build/tests/artifact-verification.test.cjs)。

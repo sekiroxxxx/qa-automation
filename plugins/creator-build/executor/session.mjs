@@ -189,7 +189,7 @@ export class CreatorSessions {
         }
         const key = this.retainedKey ?? JSON.stringify([row.targetItemId, this.key]);
         this.retainedVersions.set(key, { targetItemId: row.targetItemId, session, installationKey: this.key,
-            dashboard: this.buildDashboard });
+            dashboard: this.buildDashboard, configured: result.requested || this.retainedVersions.get(key)?.configured });
         this.retainedKey = key;
         try {
             if (!inspect && result.requested) await this.inspectSession(session, row.target);
@@ -234,11 +234,13 @@ export class CreatorSessions {
             const { previous, signal } = this.retireAfter;
             this.retireAfter = undefined;
             const previousSession = this.handleFor(previous.sessionRef.sessionId);
-            if (previousSession && !signal?.aborted && !this.protected(previousSession) &&
+            const entry = [...this.retainedVersions.values()].find(item => item.session === previousSession);
+            // A new preparation can retire only a temporary window. The
+            // previous version may have been configured interactively.
+            if (previousSession && !entry?.configured && !signal?.aborted && !this.protected(previousSession) &&
                 !this.registry.isInUse(previousSession) && (this.inspectPreparationWindow || previousSession.inspectWindow)) {
                 const cleanup = this.retireTemporary(previousSession, previous.target, signal);
                 this.retiring.add(cleanup);
-                const entry = [...this.retainedVersions.values()].find(item => item.session === previousSession);
                 if (entry) entry.retirement = cleanup;
                 cleanup.finally(() => {
                     if (entry) delete entry.retirement;
@@ -558,7 +560,7 @@ export class CreatorSessions {
         }
         if (state !== 'connected') this.changed(undefined, path);
         if (!query && state !== 'closed' && dashboard.pendingOperation)
-            throw new Error('Dashboard 原请求待核对 ' + (dashboard.pendingId ?? ''));
+            throw new Error('Dashboard 原请求待核对');
         if (state === 'closed') {
             await dashboard.retire?.();
             if (active) this.dashboard = this.dashboardPath = undefined;
@@ -609,7 +611,9 @@ export class CreatorSessions {
             this.dashboardPath = path;
             this.keepDashboard = false;
         }
-        if (operation !== 'query' && this.dashboard.pendingOperation) throw new Error('Dashboard 上一条请求仍待核实 ' + (this.dashboard.pendingId ?? ''));
+        if (operation !== 'execute' || ['prepare', 'configuration'].includes(this.lifecycle.current?.kind))
+            this.keepDashboard = true;
+        if (operation !== 'query' && this.dashboard.pendingOperation) throw new Error('Dashboard 上一条请求仍待核实');
         return this.dashboard;
     }
 
@@ -691,7 +695,8 @@ export class CreatorSessions {
         // Retention controls what happens after use. An automatic run may still
         // reuse the verified window prepared for this exact version item.
         const reusable = (connectionOnly || !targetItemId || !retainWindow || preparing || usage) && this.retainedKeyFor(key);
-        const retainedKey = connectionOnly || !targetItemId ? reusable : reusable || JSON.stringify([targetItemId, key]);
+        const configuring = ['prepare', 'configuration'].includes(this.lifecycle.current?.kind);
+        const retainedKey = connectionOnly || (!targetItemId && !configuring) ? reusable : reusable || JSON.stringify([targetItemId, key]);
         if (connectionOnly) {
             const previous = reusable ? this.retainedVersions.get(reusable)?.session : this.key === key && this.session;
             if (previous && this.registry.hasWindowReference(previous))
@@ -700,10 +705,11 @@ export class CreatorSessions {
         // Preserve the verified process independently of whether CDP or
         // discovery succeeds. A later request never borrows an earlier receipt.
         const remember = session => {
-            if (!retainWindow || !retainedKey || !session) return;
+            if (!(retainWindow || configuring) || !retainedKey || !session) return;
             this.retainedKey = retainedKey;
             this.retainedVersions.set(retainedKey, {
                 targetItemId, requestId, installationKey: key, session, dashboard: this.buildDashboard,
+                configured: configuring || this.retainedVersions.get(retainedKey)?.configured,
             });
         };
         const input = { ...installation, signal, taskId, ...(retainWindow && { onOwned: remember }), versionItemId: targetItemId || taskId + '.version', timeoutMs: 120000, onStatus };
@@ -766,6 +772,7 @@ export class CreatorSessions {
             try {
                 if (target.launchMode === 'dashboard') {
                     this.buildDashboard = await this.dashboardFor(target.dashboardPath, 'execute', [target], signal);
+                    if (usage && !connectionOnly) this.keepDashboard = true;
                     assertNotStopped();
                     input.launchId = randomUUID();
                     this.lifecycle.stage('starting', { ...source, launchId: input.launchId });
@@ -813,7 +820,7 @@ export class CreatorSessions {
             try {
                 if (receipt && this.projectCreation)
                     await this.projectCreation.confirmFirstOpen(target.creationReceiptId, target, this.session.status());
-                if (usage) this.registry.attachTaskTarget(usage, this.session);
+                if (usage) this.registry.attachTaskTarget(usage, this.session, this.retainedVersions.get(this.retainedKey)?.configured);
             }
             catch (error) {
                 this.uncertain = error.message;

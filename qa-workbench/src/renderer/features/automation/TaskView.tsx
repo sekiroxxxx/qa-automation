@@ -401,7 +401,8 @@ export function TaskView({
             <strong>{detail?.record?.plugin.name || task.pluginId}</strong>
             {!creatorBuild && (
               <nav className="studio-navigation">
-                {studioNavigate &&
+                {task.pluginId !== "creator-build" &&
+                  studioNavigate &&
                   (["work", "library", "history"] as const).map((v, i) => (
                     <button
                       key={v}
@@ -585,14 +586,18 @@ export function TaskView({
                 </>
               )
             )}
-            {visible && lifecycleHost && !historical && (
-              <CreatorLifecycle
-                key={[lifecycleHost, task.id, task.lifecycle].join("/")}
-                hostId={lifecycleHost}
-                taskId={task.id}
-                waiting={!settled}
-              />
-            )}
+            {visible &&
+              lifecycleHost &&
+              !historical &&
+              !facts?.history &&
+              !facts?.inconsistent && (
+                <CreatorLifecycle
+                  key={[lifecycleHost, task.id, task.lifecycle].join("/")}
+                  hostId={lifecycleHost}
+                  taskId={task.id}
+                  waiting={!settled}
+                />
+              )}
             <ReportStatus
               detail={detail}
               historical={historical}
@@ -700,7 +705,10 @@ export function TaskView({
                   aria-label="Dashboard 启动面板"
                 >
                   <h3>Dashboard 启动面板</h3>
-                  <CreatorTaskTargets task={task} />
+                  <CreatorTaskTargets
+                    task={task}
+                    lastKnown={historical || facts?.history || !!error}
+                  />
                 </section>
               )}
             {task.targetQueue && (

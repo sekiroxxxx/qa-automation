@@ -1,7 +1,7 @@
 'use strict';
 
 const { fieldDefinitions, schemaFields: declaredFields, targetPurposes } = require('./case-fields');
-const { fieldResult, isBuilderRequired } = require('./case-credibility');
+const { fieldResult, isBuilderRequired, isAndroidPackage, packageConstraints } = require('./case-credibility');
 const { lockedRemoteValue, supportsBundleLink } = require('./main-bundle-configuration');
 const { readRenderedChoices } = require('./configuration-session');
 const { readOpenPaasGames, platformGameKey } = require('./openpaas-game');
@@ -141,8 +141,11 @@ function selectableFields(observation, fromModel = new Map()) {
     });
     const counts = new Map();
     for (const field of candidates) counts.set(field.label, (counts.get(field.label) || 0) + 1);
-    return candidates.map(field => counts.get(field.label) > 1
-        ? { ...field, label: field.label + '（' + field.key.split('.').pop() + '）' } : field);
+    return candidates.map(field => {
+        if (isAndroidPackage(field.id)) field = { ...field, constraints: packageConstraints(field.constraints) };
+        return counts.get(field.label) > 1
+            ? { ...field, label: field.label + '（' + field.key.split('.').pop() + '）' } : field;
+    });
 }
 
 function fieldDiagnostics(observation, schema, form, editableFields, fromModel = new Map()) {

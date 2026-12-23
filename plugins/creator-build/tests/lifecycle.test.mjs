@@ -580,7 +580,7 @@ test('D01/D08: restart needs admission, paired intent and receipt, terminal link
     const f = await fixture(t);
     const { randomUUID } = await import('node:crypto');
     const { submissionJournal } = await import('../executor/storage/submissions.mjs');
-    const { writeJson } = await import('../executor/storage/json.mjs');
+    const { writeJson } = await import('../shared/json.mjs');
     const { projectIdentity } = await import('../connectors/launcher/project.mjs');
     const taskId = randomUUID(), requestId = 'run', previewId = 'build-plan';
     const root = f.path('reports'), directory = join(root, taskId);
@@ -809,13 +809,21 @@ test('a pending Builder open never reconnects A when admitting an independent B,
     assert.equal(reconnects, 0);
 });
 
-test('B can finish while A is still being inspected for optional recycling', async t => {
+for (const configured of [false, true]) test('B finishes independently of ' +
+    (configured ? 'a configured A that must stay open' : 'an optional inspection of temporary A'), async t => {
     const f = await fixture(t, async session => ({ status: 'passed', buildSubmitted: false,
         tasks: { idle: true, unchanged: true }, restoration: { status: 'passed' },
         identity: { projectPath: session.project, creatorVersion: session.version },
         cases: [{ platform: { categoryId: 'native', platformId: 'web-desktop' }, title: 'Web', editableFields: [], steps: [] }] }));
     f.state.ready = true;
-    assert.equal((await f.prepare()).status, 'ready');
+    if (configured) assert.equal((await f.prepare()).status, 'ready');
+    else {
+        const input = { draftId: 'main', targetItemId: 'A', bindingRev: 1, requestId: 'temporary', target: f.target };
+        await f.sessions.beginPreparation(input);
+        const handle = await f.sessions.acquire(f.target, 'temporary', input);
+        f.sessions.completePreparation(input, handle);
+        await f.sessions.release();
+    }
     const original = f.sessions.session;
     const gate = Promise.withResolvers();
     const order = [];
@@ -829,8 +837,8 @@ test('B can finish while A is still being inspected for optional recycling', asy
         const result = await f.plugin.prepareCases({ chainId: 'build', target: b, targetItemId: 'B', requestId: 'second' },
             { chainId: 'build', draftId: 'main', bindingRev: 1, inputRev: 2 });
         assert.equal(result.status, 'ready');
-        assert.deepEqual(order, ['B-open', 'A-inspect']);
-        assert.equal(f.sessions.retiring.size, 1);
+        assert.deepEqual(order, configured ? ['B-open'] : ['B-open', 'A-inspect']);
+        assert.equal(f.sessions.retiring.size, configured ? 0 : 1);
     } finally { gate.resolve(); await Promise.all(f.sessions.retiring); }
     assert.equal(f.sessions.pending, undefined);
     assert.equal(original.status().state, 'disconnected');

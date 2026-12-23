@@ -64,8 +64,6 @@ import {
   freshMaterialTarget,
   isCreatorBuild,
   legacyRoundKey,
-  loadBuildSelection,
-  hasBuildContent,
   scopeOf,
   sameCreatorTarget,
   selectedCollection,
@@ -160,9 +158,6 @@ export type StudioProps = {
     historyId?: string,
   ) => void;
   openSaved: (id: string) => void;
-  useSaved: (s: SavedCollection) => void;
-  useDraftInRound: (s: SavedCollection) => void;
-  exit: () => void;
 };
 export type Modal =
   | "environment"
@@ -222,12 +217,9 @@ export function useBuildStudio({
   page,
   switchPage,
   openSaved,
-  useSaved,
-  useDraftInRound,
   tasks,
   tasksLoading,
   historyId,
-  exit,
 }: StudioProps) {
   const creator = !!chain.supportsPrepareCases;
   const creatorBuild = isCreatorBuild(plugin.id, chain.id);
@@ -491,7 +483,7 @@ export function useBuildStudio({
   const properties = itemChain.targetSchema.properties ?? {};
   const canRetain = !!(
     creatorBuild &&
-    version &&
+    (version || target.launchMode === "direct") &&
     chain.supportsTargetUses &&
     chain.supportsSessionRefs &&
     properties.retainAfterBuild?.type === "boolean"
@@ -712,13 +704,6 @@ export function useBuildStudio({
       : (target.executable ?? ""),
   );
   const stale = c.revision !== chain.revision;
-  const relevant = saved
-    .filter((v) => !v.stable)
-    .filter(
-      (v) =>
-        v.collection.pluginId === plugin.id &&
-        v.collection.chainId === chain.id,
-    );
   const missing = collectionMembers(scoped).some(
     (m) =>
       !defs.some(
@@ -1205,7 +1190,6 @@ export function useBuildStudio({
       }
     }
   }
-  const hasRoundContent = hasBuildContent(roundDraft);
   const inputRev = roundDraft.inputRev ?? 0;
   const bindingRevisions = roundDraft.bindingRevisions ?? {};
   const bindingFingerprint = JSON.stringify(bindingRevisions);
@@ -1500,94 +1484,6 @@ export function useBuildStudio({
       return;
     }
     fetchCases();
-  }
-  function load(value: SavedCollection, append: boolean) {
-    try {
-      if (value.stable) throw new Error("请从稳定用例库导入。");
-      if (value.collection.revision !== chain.revision)
-        throw new Error("请先在集合编辑中核对当前修订");
-      const next = loadBuildSelection(
-        roundDraft,
-        value,
-        append,
-        creator,
-        roundDraft.definitions ?? defs,
-      );
-      if (!round || isolatedRetry)
-        next.collection = { ...next.collection, id: c.id, title: c.title };
-
-      resetPreview();
-      if (next.caseTargets) {
-        const rows = buildVersionRows(next.target, next.caseTargets);
-        if (!rows.some((row) => row.id === version?.id) && rows[0])
-          selectVersion(rows[0].id);
-      } else setPrep(undefined);
-      draft.setDraft(next);
-      setModal(null);
-      setNotice(append ? "已追加到本轮" : "已载入保存版");
-      const u = studioUnits(next.collection, next.definitions ?? defs).at(-1);
-      if (u && !next.caseTargets) selectUnit(u);
-    } catch (e) {
-      setError(message(e));
-    }
-  }
-  async function storeCollection() {
-    const wholeScope = selectedCollection(roundDraft);
-    const savedScope = version
-      ? round
-        ? wholeScope
-        : roundDraft.collection
-      : round
-        ? scoped
-        : c;
-    const value: SavedCollection = {
-      collection: {
-        ...savedScope,
-        id: round ? crypto.randomUUID() : c.id,
-        title: name.trim(),
-      },
-      pluginName: plugin.name,
-      target:
-        version && caseTargets
-          ? {
-              ...roundDraft.target,
-              [caseTargets.itemsKey]: versionRows.map((row) =>
-                freshMaterialTarget(row.target),
-              ),
-            }
-          : freshMaterialTarget(target),
-      ...(version &&
-        caseTargets && {
-          caseTargets,
-          targetDrafts: targetDrafts.map((entry) =>
-            entry.attempt?.status ? entry : { ...entry, attempt: undefined },
-          ),
-        }),
-      definitions: version
-        ? []
-        : creator
-          ? defs
-          : defs.filter((d) =>
-              collectionMembers(savedScope).some((m) => m.caseId === d.id),
-            ),
-    };
-    if (!(await save([...saved.filter((s) => s !== base || round), value])))
-      throw new Error("集合保存未完成");
-    if (!round) {
-      const next = {
-        ...roundDraft,
-        collection: value.collection,
-        origins: collectionOrigins(value.collection, value.collection.title),
-        excluded: [],
-        target: value.target,
-      };
-      draft.setDraft(next);
-      draft.clearDraft(false, next);
-      if (data.excluded?.length)
-        draft.setDraft({ ...next, excluded: data.excluded });
-    }
-    setModal(null);
-    setNotice("已保存「" + value.collection.title + "」");
   }
   const term = query.trim().toLowerCase();
   const fieldTerm =
@@ -1905,8 +1801,6 @@ export function useBuildStudio({
     chain.setupActions?.some((a) => a.id === "configureAndroidTools")
   );
   const showVersionCombinations = !dashboardVersion || defs.length > 0;
-  const manageCollections =
-    creatorBuild && round && !preview && relevant.length > 0;
   const showProgressHeader =
     !creatorWorkflow &&
     !!progress &&
@@ -2178,7 +2072,6 @@ export function useBuildStudio({
       open,
       c,
       round,
-      useDraftInRound,
       plugin,
       scoped,
       target,
@@ -2251,7 +2144,6 @@ export function useBuildStudio({
       plugin,
       chain,
       openSaved,
-      useSaved,
       switchPage,
       creatorWorkflow,
       roundDraft,
@@ -2263,7 +2155,6 @@ export function useBuildStudio({
       error,
       open,
       standalone,
-      exit,
       setTab,
       round,
       creatorBuild,
@@ -2400,7 +2291,6 @@ export function useBuildStudio({
       materialAvailable,
       automaticAgc,
       showVersionCombinations,
-      manageCollections,
       round,
       selected,
       units,
@@ -2487,11 +2377,12 @@ export function useBuildStudio({
       setNotice,
     },
     collectionDialogs: {
+      setError,
+      setNotice,
+      selectVersion,
+      selectUnit,
       modal,
       setModal,
-      relevant,
-      load,
-      hasRoundContent,
       chain,
       target,
       plugin,
@@ -2500,7 +2391,6 @@ export function useBuildStudio({
       busy,
       name,
       stale,
-      storeCollection,
       add,
       change,
       data,

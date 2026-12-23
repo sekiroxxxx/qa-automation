@@ -269,7 +269,7 @@ for (const scenario of ['takeover', 'already exited', 'replaced PID', 'ordinary 
         await sessions.shutdown();
         if (scenario === 'replaced PID') host.ownedProcess = owner => state.rows.find(row => row.pid === owner.pid);
         assert.equal(sessions.dashboard, undefined);
-        assert.deepEqual(counts(), [1, scenario === 'ordinary exit' ? 1 : 0]);
+        assert.deepEqual(counts(), [1, 0]);
         const next = await start();
         await next.retire();
     });

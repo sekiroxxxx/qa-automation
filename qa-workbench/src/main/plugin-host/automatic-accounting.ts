@@ -152,6 +152,7 @@ export function discoveredScope(
         groups.push({
           id: group.groupId,
           title: group.title,
+          verification: group.verification,
           targetItemId,
           platformId,
           memberIds: [...memberIds],

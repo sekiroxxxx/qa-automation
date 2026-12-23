@@ -8,16 +8,7 @@ const { isTerminalState } = require('../../core/evidence/history-checks');
 const { readFieldValue } = require('../../core/configuration/case-fields');
 const { matchesBuildPlatform, runtimePlatformId, taskFailureDetail, taskProgress } = require('../../core/execution/build-receipts');
 
-const nativeEntry = { file: 'main.js', title: '原生工程启动脚本', required: false };
-const subcontextEntry = { file: 'index.js', title: '开放数据域入口脚本', required: false };
-const artifactEntries = new Map([
-    ['huawei-agc', { file: 'frameworks/runtime-src/proj.android-studio/settings.gradle', title: 'AGC Gradle 工程配置' }],
-    ['android', nativeEntry],
-    ['ios', nativeEntry],
-    ['mac', nativeEntry],
-    ['wechatgame-subcontext', subcontextEntry],
-    ['bytedance-subcontext', subcontextEntry],
-]);
+const { creator2Entries: artifactEntries } = require('../../core/evidence/artifact-verification');
 
 function nativePhase(task) {
     const compile = task.status === 'success' && (task.compile || task.buildStageGroup?.build?.includes('make'));

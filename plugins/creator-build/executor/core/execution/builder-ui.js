@@ -4,6 +4,7 @@ const { readCaseFields, selectableFields, fieldDiagnostics } = require('../confi
 const { fieldDefinitions, targetPurposes } = require('../configuration/case-fields');
 const { modelFields } = require('../configuration/case-preparation');
 const { readFormPresentation, readPlatformCards, matchPlatformCards } = require('../configuration/form-observation');
+const { verificationFor, evaluateChecks, requiredFailure, fieldReading } = require('../evidence/artifact-verification');
 const { checkBuildArtifact } = require('../evidence/build-output-path');
 const { agcPlatform, agcMaterialEntry, supportsAgcMaterial } = require('../configuration/agc-material');
 const { isAndroidBuildPlatform } = require('../configuration/android-api-level');
@@ -518,6 +519,11 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
         }
         if (!await ownsForm()) throw new Error('CASE_FORM_CHANGED');
         input.phase?.('before-submit', platformId);
+        // A locked remote switch may have no operation of its own. Preserve
+        // the explicit request, including a remote-only selection.
+        const steps = testCase.intent.steps.flatMap(step => step.rule
+            ? runnable.operations.filter(op => op.purpose === step.purpose) : [step]);
+        const verification = verificationFor(identity.creatorVersion, { platform: testCase.platform, steps });
         const prepared = await api('prepare-build', [testCase.id, async finalCheck => {
             if (!await ownsForm()) throw Object.assign(new Error('CASE_FORM_CHANGED'), { stopObservation: true });
             await recheck?.();
@@ -557,27 +563,32 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
         if (submissionReceipt.outputPath && receipt.outputPath && receipt.outputPath !== submissionReceipt.outputPath)
             throw new Error('BUILD_TASK_SCOPE_MISMATCH');
         input.phase?.('artifact', platformId);
-        for (const { binding: { key }, target } of runnable.operations) {
-            for (const [stage, record] of [['native-admission', submissionReceipt], ['native-parameter', receipt]]) {
-                const actual = record.parameters?.[key];
-                if (!isDeepStrictEqual(actual, target)) (configuration.fieldIssues ||= []).push({
+        const submission = { status: 'submitted', receipt: submissionReceipt };
+        const evidence = { task: receipt, submission, configuration };
+        const nativeTargets = verification.checks.find(check => check.id === 'native-parameters')?.expected;
+        for (const [key, target] of Object.entries(nativeTargets || {})) {
+            for (const stage of ['native-admission', 'native-parameter']) {
+                const { actual, status } = fieldReading(evidence, key, stage, target);
+                if (status !== 'passed') (configuration.fieldIssues ||= []).push({
                     field: key, stage, expected: target, ...(actual !== undefined && { actual }),
-                    reason: actual === undefined ? '未取得本任务的字段值' : '原生任务参数与显式选值不同',
+                    reason: actual === undefined ? '未取得本任务的字段值' : '原生任务参数与预期不同',
                 });
             }
         }
-        const artifactCheck = checkBuildArtifact(identity.projectPath, receipt, prepared.webEntries);
+        const artifactCheck = checkBuildArtifact(identity.projectPath, receipt, prepared.artifacts, verification);
+        const checks = evaluateChecks(verification, receipt, artifactCheck, evidence);
+        const failure = requiredFailure(verification, checks);
         let reason;
         if (receipt.state !== 'success') reason = 'BUILD_TASK_FAILED';
         else if (linkedTasks.some(task => task.state !== 'success')) reason = 'BUILD_LINKED_TASK_FAILED';
         else if (submissionReceipt.parametersMatch === false || !receipt.parametersMatch) reason = 'BUILD_TASK_PARAMETERS_CHANGED';
-        else if (artifactCheck?.status === 'failed') reason = artifactCheck.reason;
-        return { outcome: reason ? 'failed' : 'passed', configuration, diagnostics, task: receipt,
+        const outcome = reason || failure?.status === 'failed' ? 'failed' : failure ? 'unknown' : 'passed';
+        if (!reason && failure) reason = failure.reason || failure.title + '与预期不符';
+        return { outcome, configuration, diagnostics, task: receipt, verification, checks,
             ...(agcMaterial && { agcMaterial }),
             ...(artifactCheck && { artifactCheck }),
             ...(linkedTasks.length && { linkedTasks }),
-            submission: { status: 'submitted', receipt: submissionReceipt },
-            ...(reason && { reason }) };
+            submission, ...(reason && { reason }) };
     } catch (error) {
         configuration ||= error.configuration;
         agcMaterial ||= error.agcMaterial;

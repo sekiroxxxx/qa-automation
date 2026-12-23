@@ -373,8 +373,10 @@ test('a saved dynamic definition accepts boolean false after reopening and binds
     assert.deepEqual(plan.members[0].selection.steps, [{ purpose: 'md5', target: false }]);
     const task = newTask(plan, '0.1.0');
     const report = { identity, status: 'passed', buildSubmitted: true, tasks: { idle: true },
-        execution: { cases: [{ platform, outcome: 'passed', task: { id: 'native-1', state: 'success', parameters: { md5Cache: false } },
-            configuration: { saved: { md5Cache: false } }, artifactCheck: { status: 'passed', size: 120 } }] } };
+        execution: { cases: [{ platform, outcome: 'passed', task: { id: 'native-1', state: 'success', outputPath: dir, parameters: { md5Cache: false } },
+            submission: { status: 'submitted', receipt: { id: 'native-1', parameters: { md5Cache: false } } },
+            configuration: { saved: { md5Cache: false } },
+            artifactCheck: { status: 'passed', nativeTaskId: 'native-1', path: join(dir, 'index.html'), size: 120 } }] } };
     applyReport(task, plan, report);
     assert.equal(task.outcome, 'passed');
     assert.equal(task.items[0].instanceId, member.instanceId);

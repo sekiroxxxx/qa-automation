@@ -1,3 +1,5 @@
+import { writeJson } from '../shared/json.mjs';
+import { verifyLive } from '../executor/application/task-uses.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { collectEvidence } from './diagnostics.mjs';
 import { constants, createWriteStream } from 'node:fs';
@@ -5,14 +7,14 @@ import { lstat, mkdir, open, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { applyAgcMaterialCheck, applyFieldChecks, caseResultReason, verifyLive, writeJson } from './results.mjs';
+import { applyAgcMaterialCheck, applyFieldChecks, applyVerification, caseResultReason } from './results.mjs';
 import templates from '../executor/core/configuration/case-templates.js';
 import paths from '../executor/core/evidence/build-output-path.js';
 import dispatch from '../executor/core/execution/dispatch-order.js';
 
 async function snapshotEntry(directory, project, row, relativePath, file) {
     const check = row.artifactCheck;
-    if (check.nativeTaskId !== undefined && check.nativeTaskId !== row.task.id)
+    if (!check.nativeTaskId || check.nativeTaskId !== row.task.id)
         throw new Error('入口文件核验不属于本组原生任务');
     const source = join(row.task.outputPath, file);
     paths.assertProjectOutput(project, dirname(source), { mustExist: true });
@@ -58,7 +60,7 @@ function markRemaining(task, status, reason) {
     }
 }
 
-function projectResult(group, members, itemMap, row, report) {
+function projectResult(group, { members, verification }, itemMap, row, report) {
     if (!row) {
         group.status = report.buildSubmitted !== false ? 'unknown' : report.status === 'stopped' ? 'skipped' : 'blocked';
         group.reason = report.error || report.execution?.reason || '未取得本组执行结果';
@@ -72,13 +74,9 @@ function projectResult(group, members, itemMap, row, report) {
     if (row.task) {
         group.nativeTasks = [row.task, ...(row.linkedTasks || [])].map(({ id, state, progress }) =>
             ({ id, state, ...(Number.isFinite(progress) && { progress }) }));
-        group.checks.push({ id: 'native-build', title: '原生构建', status: row.task.state === 'success' ? 'passed'
-            : row.task.state === 'failed' ? 'failed' : 'unknown', expected: 'success', actual: row.task.state });
     }
+    applyVerification(group, row, verification);
     if (row.linkedTasks?.some(t => t.state === 'failed')) { group.status = 'failed'; group.reason ||= '联动任务失败'; }
-    if (row.artifactCheck) group.checks.push({ id: row.artifactCheck.file ? 'artifact.entry' : 'artifact.index-html',
-        title: row.artifactCheck.title || 'Web 入口 index.html',
-        status: row.artifactCheck.status, expected: '非空普通文件', actual: row.artifactCheck.size ?? row.artifactCheck.reason });
     const aliases = templates.caseTemplate({ ...report.identity, adapter: 'creator' + report.identity?.creatorVersion?.[0] });
     const explicitRemote = members.some(m => m.selection.steps.some(step => step.purpose === 'remote'));
     for (const member of members) {
@@ -113,7 +111,7 @@ export async function executeGroups(state, plan, session, artifacts, checkpoint)
             members: unit.members });
         const rows = report.execution?.cases || [];
         const row = rows.length === 1 && rows[0].platform.platformId === unit.selection.platform.platformId ? rows[0] : undefined;
-        projectResult(group, unit.members, itemMap, row, report);
+        projectResult(group, unit, itemMap, row, report);
         if (row?.preserveWindow) task.actualTarget.preserveWindow = true;
         unsafe = dispatch.executionHold(report);
         const readFailed = !unsafe && report.detachOnly;
@@ -126,10 +124,15 @@ export async function executeGroups(state, plan, session, artifacts, checkpoint)
         const base = (plan.targetItemId ? 'targets/' + plan.targetItemId + '/' : '') + 'groups/' + group.groupId;
         const entry = { groupId: group.groupId, instanceIds: unit.members.map(m => m.member.instanceId), report };
         let archiveError;
-        if (row?.artifactCheck?.status === 'passed') {
+        // Raw signing properties, game metadata and arbitrary platform files
+        // stay in the project. The record retains their checked values and digest.
+        if (row?.artifactCheck?.status === 'passed' && !row.artifactCheck.generic
+            && !['proj/gradle.properties', 'manifest.json'].includes(row.artifactCheck.file)) {
             try {
                 if (!/^[a-z0-9][\w.-]{0,199}$/i.test(row.task.id)) throw new Error('原生任务编号无效');
-                const file = row.artifactCheck.file || 'index.html';
+                const primary = group.checks.find(check => ['artifact.index-html', 'artifact.entry'].includes(check.id));
+                if (primary && primary.status !== 'passed') throw new Error(primary.reason);
+                const file = primary?.expected || 'index.html';
                 const path = base + '/' + row.task.id + '/' + file;
                 entry.entrySnapshot = await snapshotEntry(directory, plan.target.projectPath, row, path, file);
                 group.evidence.push({ title: '本组入口文件快照', path });

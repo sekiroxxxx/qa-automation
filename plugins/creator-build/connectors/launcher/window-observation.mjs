@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { deadline, withDeadline } from './common.mjs';
-import { controlOwners, observeDocument } from './observed-controls.mjs';
+import { controlOwners, observeDocument, visibleLoginPrompt } from './observed-controls.mjs';
 
 // Observe the main editor and the possible local Builder window. An Editor 2
 // Builder can place its form in a child frame of that window.
@@ -19,8 +19,15 @@ export function windowObservation(isEditorWindow, { childFrames = false, entries
   }
   async function read(frame, action = 'read') {
     if (!frame || frame.isDetached?.()) return;
-    return withDeadline(() => frame.evaluate(observeDocument, { key, action }), deadline(1800), 'window-observation')
+    const until = deadline(1800);
+    const state = await withDeadline(() => frame.evaluate(observeDocument, { key, action }), until, 'window-observation')
       .catch(() => undefined);
+    if (action !== 'read' || !state?.modalVisible) return state;
+    // Classification can improve the hint, never invalidate an observed dialog.
+    try {
+      const loginPending = await withDeadline(() => frame.evaluate(visibleLoginPrompt), until, 'window-observation');
+      return { ...state, loginPending: loginPending === true };
+    } catch { return state; }
   }
   async function inspectLocal(active, installing = false) {
     const windows = selected(active);
@@ -36,8 +43,13 @@ export function windowObservation(isEditorWindow, { childFrames = false, entries
       if (!installing && row.state?.tracked === false && row.state.ready) {
         // Establish a guard for the current local document. The native quit
         // flow remains responsible for its own save/confirmation handling.
-        row.state = await read(row.frame, 'install');
-        row.required ||= row.state?.builder === true;
+        const installed = await read(row.frame, 'install');
+        if (!installed) continue;
+        row.required ||= installed.builder === true;
+        row.state = { ...installed, loginPending: row.state.loginPending,
+          modalVisible: row.state.modalVisible || installed.modalVisible,
+          modified: row.state.modified || installed.modified,
+          inputObserved: row.state.inputObserved || installed.inputObserved };
       }
     }
     return local;
@@ -81,8 +93,8 @@ export function windowObservation(isEditorWindow, { childFrames = false, entries
       if (humanEditing) reasons.push('input-observed');
       const modified = rows.some(row => row.state?.modified);
       if (modified) reasons.push('modified');
-      const loginPending = rows.some(row => row.state?.modalVisible);
-      if (loginPending) reasons.push('modal-visible');
+      const loginPending = rows.some(row => row.state?.loginPending);
+      if (rows.some(row => row.state?.modalVisible)) reasons.push('modal-visible');
       const safeToClose = reasons.length === 0;
       return { automationOwned: true, safeToClose, reasons, humanEditing: humanEditing || modified, loginPending };
     },

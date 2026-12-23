@@ -12,6 +12,7 @@ import { executeVersions } from '../plugin/version-execution.mjs';
 import { WorkbenchSession } from '../plugin/session.mjs';
 import { createPlugin } from '../plugin/index.mjs';
 import creator2Build from '../executor/adapters/creator2/frozen-build.js';
+import outputs from '../executor/core/evidence/build-output-path.js';
 import observation from '../executor/core/execution/builder-observation.js';
 import submission from '../executor/core/execution/task-submission.js';
 import { assertBuilderIdle, readSessionQueue } from '../executor/index.mjs';
@@ -91,7 +92,8 @@ test('multi-version execution freezes version order and separates identical nati
         return { status: 'passed', identity: { creatorVersion: expectedTarget.version, projectPath: expectedTarget.projectPath },
             buildSubmitted: true, tasks: { idle: true }, execution: { cases: [{
                 platform, outcome: 'passed', task: { id: '42', state: 'success', outputPath, parameters: actual },
-                configuration: { saved: actual }, artifactCheck: { path, status: 'passed', size: name.length },
+                submission: { status: 'submitted', receipt: { id: '42', parameters: { ...actual } } },
+                configuration: { saved: actual }, artifactCheck: { path, nativeTaskId: '42', status: 'passed', size: name.length },
             }] } };
     });
     assert.equal(plan.preview.canStart, true, plan.preview.reason);
@@ -497,7 +499,8 @@ test('confirmed partial restoration identifies the remaining field without chang
 });
 
 test('panel closure holds the next group without erasing a verified terminal result', async t => {
-    const root = await mkdtemp(join(tmpdir(), 'creator-closed-group-'));
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'creator-closed-group-')));
+    const target = { version: identity.creatorVersion, projectPath: root, platformIds: [platform.platformId] };
     t.after(() => rm(root, { recursive: true, force: true }));
     for (const scenario of ['passed', 'failed', 'lost-audit', 'wrong-receipt', 'pending-link']) {
         const parameters = { md5Cache: true, [width]: 960 };
@@ -505,6 +508,14 @@ test('panel closure holds the next group without erasing a verified terminal res
             task: { id: 'one', builderPlatform: platform.platformId, state: scenario === 'failed' ? 'failed' : 'success', parameters },
             submission: { status: 'submitted', receipt: { id: scenario === 'wrong-receipt' ? 'other' : 'one', parameters } },
             configuration: { saved: parameters, controls: parameters } };
+        if (scenario !== 'failed') {
+            const outputPath = join(root, 'build', scenario);
+            const before = outputs.captureArtifacts(root, { platformId: platform.platformId, outputPath }, target.version);
+            await mkdir(outputPath, { recursive: true });
+            await writeFile(join(outputPath, 'index.html'), 'current');
+            row.task.outputPath = outputPath;
+            row.artifactCheck = outputs.checkBuildArtifact(root, row.task, before);
+        }
         if (scenario === 'pending-link') row.linkedTasks = [{ id: 'link', state: 'running' }];
         const ids = scenario === 'pending-link' ? ['one', 'link'] : ['one'];
         const summary = values => observation.summarizeTasks(values, values.length);
@@ -514,7 +525,7 @@ test('panel closure holds the next group without erasing a verified terminal res
         const report = { identity, pageClosed: true, holdReason: 'Builder 页面已关闭', buildSubmitted: true, tasks,
             execution: { status: 'finished', cases: [row] } };
         let calls = 0;
-        const plan = preparePreview(grouped(), { platformIds: [platform.platformId] }, () => async () => { calls++; return report; });
+        const plan = preparePreview(grouped(), target, () => async () => { calls++; return report; });
         const task = newTask(plan, '0.1.0');
         const hold = await executeGroups({ task, abort: new AbortController(), directory: join(root, scenario) }, plan, {}, [], () => {});
         assert.ok(hold);
@@ -549,7 +560,8 @@ for (const scenario of ['overwrite','first-failed','stop','unknown','missing-evi
                     configuration:{saved} }]} };
             return { identity, status:'passed', buildSubmitted:true, tasks:{idle:true}, execution:{cases:[{
                 platform,outcome:'passed',task:{id,state:'success',outputPath,parameters:saved},configuration:{saved},
-                artifactCheck:{status:'passed',path:file,size:bytes.length},
+                submission:{status:'submitted',receipt:{id,parameters:{...saved}}},
+                artifactCheck:{status:'passed',nativeTaskId:id,path:file,size:bytes.length},
             }]} };
         };
         const plan=preparePreview(grouped(),target,factory), task=newTask(plan,'0.1.0'), artifacts=[];
@@ -568,8 +580,8 @@ for (const scenario of ['overwrite','first-failed','stop','unknown','missing-evi
                 assert.equal(archived.entrySnapshot.originalPath,file);
                 assert.equal(archived.groupId,g.groupId);
             }
-            assert.deepEqual(task.items[0].checks.map(c=>c.actual),[true,true]);
-            assert.deepEqual(task.items[1].checks.map(c=>c.actual),[960,960]);
+            assert.deepEqual(task.items[0].checks.map(c=>c.actual),[true,true,true]);
+            assert.deepEqual(task.items[1].checks.map(c=>c.actual),[960,960,960]);
         } else if (scenario==='first-failed') {
             assert.deepEqual(dispatches,[true,false]); assert.equal(task.outcome,'failed');
             assert.deepEqual(task.groups.map(g=>g.status),['failed','passed']);

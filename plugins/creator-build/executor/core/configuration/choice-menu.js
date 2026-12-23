@@ -78,9 +78,10 @@ async function withChoiceMenu(control, frame, key, visit, authorize) {
                         }
                     }
                     await listbox.waitFor({ state: 'hidden' });
-                } else {
-                    await authorize?.();
-                    await control.press('Escape');
+                } else if (await control.getAttribute('aria-expanded') !== 'false') {
+                    // With no verified listbox, sending a key could affect an
+                    // unrelated control and be recorded as unattributed input.
+                    throw new Error('Choice menu state unavailable');
                 }
                 if (await control.getAttribute('aria-expanded') === 'true') throw new Error('Choice menu remains open');
                 if ((await control.innerText()).trim() !== selected) {

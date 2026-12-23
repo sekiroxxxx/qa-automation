@@ -143,11 +143,6 @@ export async function executeVersions(state, plan, sessions, artifacts, checkpoi
         }
         if (session) {
             const preserving = Boolean(unsafe);
-            if (automatic && !detachOnly && !preserving && !row.preserveWindow && !abort.signal.aborted) {
-                row.cleanupState = 'closing';
-                task.phase = { id: 'closing-creator', label: '回收 Creator ' + item.target.version + ' 窗口' };
-                checkpoint();
-            }
             try {
                 const settlement = !unsafe && !detachOnly && task.targetUses && sessions.settleTaskTarget
                     ? await sessions.settleTaskTarget({ requestId: task.requestId, taskId: task.id, targetItemId })
@@ -156,10 +151,17 @@ export async function executeVersions(state, plan, sessions, artifacts, checkpoi
                     row.retention = settlement;
                     if (settlement.sessionRef) row.sessionRef = settlement.sessionRef;
                 }
+                const canClose = !unsafe && !detachOnly && !row.preserveWindow &&
+                    (!task.targetUses || settlement?.status === 'not-requested');
+                if (automatic && canClose && !abort.signal.aborted) {
+                    row.cleanupState = 'closing';
+                    task.phase = { id: 'closing-creator', label: '回收 Creator ' + item.target.version + ' 窗口' };
+                    checkpoint();
+                }
                 const status = detachOnly && !unsafe ? await sessions.detachCurrent()
-                    : settlement?.retained ? session.status()
+                    : settlement?.retained || settlement?.status === 'closed' || settlement?.status === 'not-connected' ? session.status()
                     : unsafe || !automatic ? await sessions.release(unsafe, audit)
-                        : row.preserveWindow ? await sessions.handoff() : await sessions.closeCurrent();
+                        : canClose ? await sessions.closeCurrent() : await sessions.handoff();
                 if (!automatic) placeResult(row, status);
                 else if (status) {
                     row.sessionState = status.state;
@@ -167,7 +169,7 @@ export async function executeVersions(state, plan, sessions, artifacts, checkpoi
                     row.pid ??= status.pid;
                 }
                 row.cleanupState = settlement?.retained ? 'retained' : status?.state || 'not-needed';
-                if (!automatic && !unsafe && !detachOnly && row.verified && !row.preserveWindow && !settlement?.retained)
+                if (!automatic && canClose && row.verified)
                     finishedVersions.set(targetItemId, session);
             } catch (error) {
                 unsafe = error.message;
@@ -223,7 +225,7 @@ export async function executeVersions(state, plan, sessions, artifacts, checkpoi
         if (row.status === 'pending') row.reason ||= stopReason;
     }
     try {
-        const dashboard = await sessions.finishDashboard(Boolean(unsafe));
+        const dashboard = await sessions.finishDashboard(true);
         if (dashboard) task.actualTarget.dashboard = dashboard;
     } catch (error) {
         unsafe = error.message;

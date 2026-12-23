@@ -116,13 +116,30 @@ test('stop after creation preserves the receipt but cannot start the editor', as
 for (const [reason, outcome] of [['template_unavailable', 'blocked'], ['lost-reply', 'unknown'], ['wrong-install', 'unknown']]) {
     test('creation result and original request remain distinct: ' + reason, async t => {
         const { service, request, options, calls, sessions } = await fixture(t);
+        request.requestId = 'internal-creation-request';
         const projects = service();
         if (reason === 'wrong-install') options.override = { creatorPath: '/other' };
         else options.beforeCreate = () => { throw Object.assign(new Error(reason), { reasonCode: reason }); };
         const result = await projects.create(request);
         assert.equal(result.items[0].values.status, outcome);
         assert.equal(Boolean(sessions.uncertain), outcome === 'unknown');
+        if (outcome === 'unknown') {
+            assert.match(sessions.uncertain, /核对/);
+            assert.ok(!sessions.uncertain.includes(request.requestId));
+            assert.equal(sessions.pending.audit.requestId, request.requestId);
+            assert.equal((await projects.status({ requestId: request.requestId })).items[0].values.requestId, request.requestId);
+        }
         assert.deepEqual(await projects.create(request), result);
         assert.deepEqual(calls, ['create']);
     });
 }
+
+test('Dashboard pending requests still block dispatch without exposing the internal request number', async () => {
+    const dashboard = { pendingOperation: true, pendingId: 'internal-dashboard-request', ensureConnected: async () => 'connected' };
+    const sessions = new CreatorSessions({ dashboard: async () => dashboard });
+    const path = '/test/Dashboard';
+    await assert.rejects(sessions.dashboardFor(path), { message: 'Dashboard 上一条请求仍待核实' });
+    await assert.rejects(sessions.dashboardFor(path), { message: 'Dashboard 原请求待核对' });
+    assert.equal(await sessions.dashboardFor(path, 'query'), dashboard);
+    assert.equal(dashboard.pendingId, 'internal-dashboard-request');
+});

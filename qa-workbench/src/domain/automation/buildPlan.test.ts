@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { requestSchema, type AutomationRecord } from "@qa/automation-contracts";
+import {
+  requestSchema,
+  type AutomationRecord,
+  type TaskPreview,
+} from "@qa/automation-contracts";
 import { buildDraftSchema, sameReplay, type BuildDraft } from "./buildDraft.js";
 import {
   creatorMode,
@@ -498,6 +502,61 @@ function mixed() {
 }
 const expand = (draft: BuildDraft) =>
   effectiveInput(draft, descriptor, "selected-groups");
+
+test("a blocked project permits a fresh preview only for verified ready groups unless a global risk remains", () => {
+  const { draft, id } = mixed();
+  const original = structuredClone(draft);
+  const input = expand(draft);
+  assert.deepEqual(input.issues, []);
+  const [a, b, c] = input.request.collection.groups!;
+  const blocked = {
+    code: "CREATOR_PROJECT_PATH_UNAVAILABLE",
+    status: "blocked" as const,
+    reason: "工程路径不可用",
+    targetItemId: b.targetItemId,
+    groupId: b.groupId,
+  };
+  const plan: TaskPreview = {
+    id: "preview",
+    pluginId: input.request.collection.pluginId,
+    chainId: input.request.chainId,
+    requestId: input.request.requestId,
+    title: input.request.title,
+    selectedCount: 3,
+    resolvedCount: 2,
+    plannedSubmissions: 0,
+    items: [],
+    reason: blocked.reason,
+    canStart: false,
+    diagnostics: [blocked],
+    groups: [a, b, c].map(({ groupId, targetItemId }) => ({
+      targetItemId,
+      groupId,
+      status: groupId === b.groupId ? "blocked" : "ready",
+      plannedSubmissions: groupId === b.groupId ? 0 : 1,
+    })),
+  };
+  const reduced = subsetForPreview(input, plan, descriptor)!;
+  assert.notEqual(reduced.input.request.requestId, input.request.requestId);
+  assert.deepEqual(reduced.input.request.collection.groups, [a, c]);
+  assert.deepEqual(
+    reduced.input.origin.targets?.map((t) => t.targetItemId),
+    ["A", id],
+  );
+  assert.deepEqual(
+    reduced.input.origin.members?.map((m) => m.groupId),
+    [a.groupId, c.groupId],
+  );
+  assert.deepEqual(reduced.omitted, ["Creator 3.8.7 · " + b.title]);
+  requestSchema.parse(reduced.input.request);
+  assert.deepEqual(draft, original);
+  plan.diagnostics!.push({
+    code: "CREATOR_PREVIEW_BLOCKED",
+    status: "blocked",
+    reason: "现场待确认",
+  });
+  assert.equal(subsetForPreview(input, plan, descriptor), undefined);
+});
 
 test("V4 keeps independent revisions, explicit false, round order and source mappings through persistence, save and replay", () => {
   const { draft, id } = mixed();

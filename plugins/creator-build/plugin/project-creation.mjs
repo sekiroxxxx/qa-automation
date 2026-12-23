@@ -3,7 +3,7 @@ import { readFile, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { writeJson } from './results.mjs';
+import { writeJson } from '../shared/json.mjs';
 import { assertProjectCreationAllowed, projectIdentity } from '../connectors/launcher/project.mjs';
 
 const templateTitles = { 'hello-world': 'Hello World', gi: 'GI' };
@@ -70,7 +70,7 @@ export function projectCreationActions({ dataDirectory, sessions, exclusive }) {
                 const record = JSON.parse(readFileSync(join(directory(), name), 'utf8'));
                 if (!validId(record.request.requestId) || filename(record.request.requestId) !== name) throw new Error();
                 if (['creating','unknown'].includes(record.status))
-                    protect(record, '历史建项待核对 ' + record.request.requestId);
+                    protect(record, '历史建项待核对，请核对原目标路径和 Dashboard 登记');
             } catch { sessions.lifecycle.hold('建项凭据无法读取，请核对 ' + name); }
         }
     }
@@ -174,12 +174,12 @@ export function projectCreationActions({ dataDirectory, sessions, exclusive }) {
                     record = { ...record, status: unknown ? 'unknown' : error.outcome === 'stopped' ? 'stopped' : 'blocked',
                         reason: error.message, reasonCode: error.reasonCode };
                 }
-                if (record.status === 'unknown') protect(record, '工程创建请求 ' + requestId + ' 的结果不明，请核对 ' + expectedProjectPath + ' 和 Dashboard 登记');
+                if (record.status === 'unknown') protect(record, '工程创建结果不明，请核对 ' + expectedProjectPath + ' 和 Dashboard 登记');
                 try {
                     await writeJson(directory(), filename(requestId), record);
                 } catch (error) {
                     const reason = '建项结果未能保存，请核对原目标：' + error.message;
-                    protect(record, '工程创建请求 ' + requestId + ' 未能保存回执，请核对 ' + expectedProjectPath + ' 和 Dashboard 登记');
+                    protect(record, '工程创建未能保存回执，请核对 ' + expectedProjectPath + ' 和 Dashboard 登记');
                     return result({ request, expectedProjectPath, status: 'unknown', reason });
                 }
                 return result(record);

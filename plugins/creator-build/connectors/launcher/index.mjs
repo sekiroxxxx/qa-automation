@@ -157,7 +157,7 @@ export async function connectDashboard({ dashboardPath, timeoutMs, dataDirectory
       await control.verify();
       if (!page || mainPage() !== page ||
           !await withDeadline(() => page.evaluate(dashboardWitness, { token, install }), until, 'dashboard-identity'))
-        throw new LaunchError('dashboard-identity', '原 Dashboard 页面已变化、存在登录弹窗或已由 QA 接手');
+        throw new LaunchError('dashboard-identity', '请检查原 Dashboard 页面是否已变化、存在待处理的弹窗或已由 QA 接手');
     }
     async function inspect(until, initialSignal) {
       // The driver verifies the lease before reading the Dashboard version.

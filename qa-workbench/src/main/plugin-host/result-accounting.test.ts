@@ -8,9 +8,12 @@ import type {
   PluginDescriptor,
 } from "@qa/automation-contracts";
 import { PluginHost } from "./index.js";
+import { startRef } from "./start-ledger.js";
 import {
   accountResults,
   confirmedScope,
+  receiptSchema,
+  sameConfirmedScope,
   validateGroupPlan,
 } from "./result-accounting.js";
 
@@ -117,6 +120,194 @@ function sample(): AutomationRecord {
     ],
   };
 }
+
+test("flat execution checks survive confirmation and archive replay, including false and zero", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "qa-flat-checks-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const options = {
+    dataDirectory: join(root, "data"),
+    outputDirectory: join(root, "out"),
+    pluginsDirectory: join(root, "plugins"),
+    nodePath: process.execPath,
+  };
+  const record = sample();
+  const { request, preview, task } = record;
+  request.collection.cases = request.collection.groups!.flatMap((group) => group.members);
+  delete request.collection.groups;
+  delete preview.groups;
+  delete preview.expectedItems;
+  delete task.groups;
+  const checks = [
+    { id: "native-build", title: "原生构建", required: true },
+    { id: "value", title: "字段", required: true, expected: "由执行器判定" },
+  ];
+  preview.items = request.collection.cases.map(({ instanceId: id }) => ({
+    id, title: id, status: "ready", verification: { checks },
+  }));
+  for (const [index, row] of task.items.entries()) {
+    delete row.groupId;
+    row.id = row.instanceId!;
+    row.nativeTasks = [{ id: "native-" + index, state: "success" }];
+    row.checks = [
+      { id: "native-build", title: "原生构建", status: "passed", actual: "success" },
+      { id: "value", title: "字段", status: "passed", expected: "由执行器判定", actual: index ? false : 0 },
+    ];
+  }
+  const dir = join(options.pluginsDirectory, task.pluginId);
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "qa-plugin.json"), JSON.stringify({ id: task.pluginId, entry: "p.mjs" }));
+  await writeFile(join(dir, "p.mjs"), `
+    const record = ${JSON.stringify(record)};
+    export function createPlugin() { return {
+      describe: async () => ({ ...record.plugin, kind: "qa-automation-plugin", protocolVersion: 1,
+        chains: [{ id: "chain", title: "", description: "", revision: "1", selectionMode: "cases",
+          supportsGroupVerification: true, targetSchema: {}, targetDefaults: {}, cases: record.cases, presets: [] }] }),
+      preview: async ({requestId}) => {
+        const p = structuredClone(record.preview);
+        if (requestId === "missing") delete p.items[0].verification;
+        return {...p, requestId};
+      },
+      start: async () => record.task, list: async () => [], detail: async () => ({task:record.task, logs:""}),
+      stop: async () => {}, shutdown: async () => {}
+    } }`);
+  const host = new PluginHost(options);
+  assert.deepEqual((await host.load()).errors, []);
+  await assert.rejects(host.preview(task.pluginId, { ...request, requestId: "missing" }), /验证清单/);
+  const plan = await host.preview(task.pluginId, request);
+  assert.equal((await host.start(task.pluginId, plan.id)).outcome, "passed");
+  const original = await host.confirmedStart(startRef(plan));
+  assert.deepEqual(original?.origin?.executions.map((e) => e.instanceId), task.items.map((i) => i.id));
+  await host.shutdown();
+  const ref = { pluginId: task.pluginId, taskId: task.id };
+  const path = join(options.outputDirectory, task.pluginId, task.id);
+  await mkdir(path, { recursive: true });
+  const save = () => writeFile(join(path, "record.json"), JSON.stringify(record));
+  await save();
+  const reader = new PluginHost({ ...options, pluginsDirectory: join(root, "offline") });
+  await reader.load();
+  assert.equal((await reader.detail(ref)).task.outcome, "passed");
+  task.items[0].nativeTasks[0].state = "failed";
+  await save();
+  const contradictory = await reader.detail(ref);
+  assert.equal(contradictory.task.outcome, "unknown");
+  assert.deepEqual(contradictory.task.items.map((i) => i.status), ["unknown", "passed"]);
+  assert.match(contradictory.task.errors.join(), /原生任务状态与通过结论不一致/);
+  assert.equal(contradictory.record?.task.outcome, "passed");
+  task.items[0].nativeTasks[0].state = "success";
+  delete task.items[0].checks[1].actual;
+  await save();
+  const incomplete = await reader.detail(ref);
+  assert.equal(incomplete.task.outcome, "unknown");
+  assert.deepEqual(incomplete.task.items.map((i) => i.status), ["unknown", "passed"]);
+  assert.match(incomplete.task.errors.join(), /缺少实测值/);
+  for (const item of preview.items) delete item.verification;
+  await save();
+  assert.match((await reader.detail(ref)).task.errors.join(), /确认的计划不一致/);
+  await reader.shutdown();
+});
+
+test("a verification-capable manual preview must declare every runnable group", () => {
+  const { request, preview } = sample();
+  const check = () => validateGroupPlan(request, preview, undefined, true);
+  validateGroupPlan(request, preview); // The legacy chain made no such promise.
+  assert.throws(check, /缺少验证清单：B/);
+  const verification = { checks: [{ id: "native-build", title: "原生构建", required: true }] };
+  preview.groups![0].verification = verification;
+  assert.throws(check, /缺少验证清单：A/);
+  preview.canStart = false;
+  check();
+  preview.canStart = true;
+  preview.groups![1].verification = verification;
+  check();
+});
+
+test("only unique passing checks in the confirmed group satisfy its verification after a restart", () => {
+  const { request, preview, task } = sample();
+  const native = { id: "native-build", title: "原生构建", required: true };
+  const field = { id: "md5", title: "MD5", required: true, expected: false };
+  preview.groups![0].verification = {
+    checks: [native, field, { id: "optional", title: "可选", required: false }],
+    uncovered: ["未覆盖的内容"],
+  };
+  const frozen = confirmedScope(request, preview, false)!;
+  const scope = receiptSchema.shape.scope.parse(JSON.parse(JSON.stringify(frozen)));
+  assert.ok(sameConfirmedScope(frozen, scope));
+  field.expected = true;
+  assert.equal(sameConfirmedScope(frozen, confirmedScope(request, preview, false)), false);
+  delete preview.groups![0].verification;
+  assert.equal(sameConfirmedScope(scope, confirmedScope(request, preview, false)), false);
+  const build = { id: native.id, title: native.title, status: "passed" as const, actual: "success" };
+  const result = { id: field.id, title: field.title, status: "passed" as const, expected: false, actual: false };
+  const [b, a] = task.groups!;
+  b.checks = [result, build];
+  b.nativeTasks = [{ id: "42", state: "success" }];
+  assert.equal(accountResults(task, scope), task);
+  task.items[0].status = "failed";
+  assert.equal(accountResults(task, scope).outcome, "unknown");
+  task.items[0].status = "passed";
+  a.checks = [result]; // A different group or an item cannot fill the gap in B.
+  task.items[0].checks = [result];
+  for (const checks of [
+    [build], [build, result, result], [build, { ...result, expected: true }],
+    [build, { ...result, actual: undefined }],
+    [build, { ...result, status: "failed" as const }],
+    [build, { ...result, status: "skipped" as const }],
+  ]) {
+    b.checks = checks;
+    const audited = accountResults(task, scope);
+    assert.equal(audited.outcome, "unknown");
+    assert.deepEqual(audited.groups!.map((g) => g.status), ["unknown", "passed"]);
+    assert.match(audited.errors.join(), /组B.*MD5/);
+    assert.equal(b.status, "passed");
+    assert.equal(accountResults(task, scope, undefined, false), task);
+  }
+  task.outcome = b.status = "failed";
+  assert.equal(accountResults(task, scope), task);
+});
+
+test("a verified group must have its own consistent native task records", () => {
+  const { request, preview, task } = sample();
+  const native = { id: "native-build", title: "原生构建", expected: "success" };
+  const group = task.groups![0];
+  preview.groups![0].verification = { checks: [{ ...native, required: true }] };
+  const scope = confirmedScope(request, preview, false);
+  group.checks = [{ ...native, status: "passed", actual: "success" }];
+  const successes = [{ id: "42", state: "success" }, { id: "43", state: "success" }];
+  group.nativeTasks = successes;
+  assert.equal(accountResults(task, scope), task);
+  task.items[0].nativeTasks = successes; // Member records cannot complete a group.
+  for (const nativeTasks of [
+    undefined,
+    [],
+    [{ ...successes[0], id: "" }],
+    [successes[0], successes[0]],
+    [{ ...successes[0], state: "failed" }, successes[1]],
+    [successes[0], { ...successes[1], state: "running" }],
+  ]) {
+    group.nativeTasks = nativeTasks;
+    const audited = accountResults(task, scope);
+    assert.equal(audited.outcome, "unknown");
+    assert.deepEqual(audited.groups!.map((g) => g.status), ["unknown", "passed"]);
+    assert.match(audited.errors.join(), /组B.*原生构建.*原生任务/);
+    assert.equal(group.status, "passed");
+    assert.equal(accountResults(task, scope, undefined, false), task);
+  }
+  group.nativeTasks = [{ id: "42", state: "failed" }];
+  group.checks[0].actual = "failed";
+  assert.match(accountResults(task, scope).errors.join(), /原生任务状态与通过结论不一致/);
+  delete preview.groups![0].verification!.checks[0].expected;
+  delete group.checks[0].expected;
+  const withoutExpected = confirmedScope(request, preview, false);
+  const failed = accountResults(task, withoutExpected);
+  assert.equal(failed.outcome, "unknown");
+  assert.match(failed.errors.join(), /原生任务状态与通过结论不一致/);
+  group.nativeTasks = [{ id: "42", state: "passed" }];
+  group.checks[0].actual = "passed";
+  assert.equal(accountResults(task, withoutExpected), task);
+  group.nativeTasks[0].state = "failed";
+  delete preview.groups![0].verification;
+  assert.equal(accountResults(task, confirmedScope(request, preview, false)), task);
+});
 
 test("a runnable grouped preview accounts for each selected member, independently of submission count", () => {
   const { request, preview } = sample();
@@ -230,8 +421,14 @@ test("a confirmed grouped scope survives backend truncation, restart and plugin 
     pluginsDirectory: join(root, "plugins"),
     nodePath: process.execPath,
   };
-  const canonical = sample(),
-    truncated = structuredClone(canonical),
+  const canonical = sample();
+  const native = { id: "native-build", title: "原生构建", expected: "success" };
+  canonical.preview.groups![1].verification = {
+    checks: [{ ...native, required: true }],
+  };
+  canonical.task.groups![1].checks = [{ ...native, status: "passed", actual: "success" }];
+  canonical.task.groups![1].nativeTasks = [{ id: "42", state: "success" }];
+  const truncated = structuredClone(canonical),
     ref = { pluginId: "fixture", taskId: "run" };
   truncated.task.targetQueue = { itemsKey: "versions", itemIdKey: "versionId" };
   truncated.task.items.shift();
@@ -327,6 +524,15 @@ test("a confirmed grouped scope survives backend truncation, restart and plugin 
   assert.equal(changed.record?.task.items.length, 2);
   assert.equal(changed.task.phase.label, "结果不完整");
   assert.match(changed.task.errors.join("；"), /归档/);
+  const stripped = structuredClone(canonical);
+  delete stripped.preview.groups![1].verification;
+  delete stripped.task.groups![1].checks;
+  await writeFile(join(path, "record.json"), JSON.stringify(stripped));
+  const incomplete = await check.detail(ref);
+  assert.equal(incomplete.task.outcome, "unknown");
+  assert.match(incomplete.task.errors.join(), /原生构建.*缺少结果/);
+  assert.equal(incomplete.record?.task.outcome, "passed");
+  await assert.rejects(check.stop(ref), /未持有/);
   const tampered = structuredClone(canonical);
   tampered.task.items[0].caseId = "wrong-case-id";
   await writeFile(join(path, "record.json"), JSON.stringify(tampered));

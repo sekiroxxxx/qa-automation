@@ -52,6 +52,16 @@ try {
   const build = await readJson(join(directory, "build-info.json"));
   assert.equal(build.platform, platform);
   assert.equal(build.arch, arch);
+  // The delivery identifies the full release, including its prerelease tag.
+  // Electron Packager writes the numeric appVersion into the runtime package.
+  const appVersion = build.version.split(/[-+]/)[0];
+  assert.match(appVersion, /^\d+\.\d+\.\d+$/);
+  assert.ok(
+    entries[0].name.startsWith(
+      `QA-Workbench-${build.version}-${platform}-${arch}-`,
+    ),
+  );
+  assert.ok(entries[0].name.endsWith("-" + build.buildId));
   const bundle = join(directory, "QA Workbench.app");
   const resources =
     platform === "darwin"
@@ -67,7 +77,7 @@ try {
   const app = join(resources, "app");
   assert.deepEqual(await readJson(join(app, "build-info.json")), build);
   const pkg = await readJson(join(app, "package.json"));
-  assert.equal(pkg.version, build.version);
+  assert.equal(pkg.version, appVersion);
   assert.equal(pkg.main, "dist-electron/main/index.js");
   await access(join(app, pkg.main));
   await access(join(app, "dist-electron/preload/index.cjs"));
@@ -147,10 +157,7 @@ try {
       ).trim();
     assert.equal(plist("CFBundleIdentifier"), "com.pinktest.qa-workbench");
     assert.equal(plist("CFBundleExecutable"), "QA-Workbench");
-    assert.equal(
-      plist("CFBundleShortVersionString"),
-      build.version.split(/[-+]/)[0],
-    );
+    assert.equal(plist("CFBundleShortVersionString"), appVersion);
     assert.equal(plist("QAWorkbenchBuildId"), build.buildId);
   }
 

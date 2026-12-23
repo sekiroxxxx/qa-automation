@@ -1,3 +1,4 @@
+import { writeJson } from '../shared/json.mjs';
 import { randomUUID } from 'node:crypto';
 import { readFile, readdir, realpath } from 'node:fs/promises';
 import { join, isAbsolute } from 'node:path';
@@ -5,7 +6,7 @@ import { assertInteractive } from '../executor/lifecycle.mjs';
 import { createAdmissionStore } from '../executor/storage/admissions.mjs';
 import { submissionJournal } from '../executor/storage/submissions.mjs';
 import { newPreviewId } from '../executor/application/preview-permits.mjs';
-import { finishTaskUses, refreshTaskUses, supportsTaskUses } from '../executor/application/task-uses.mjs';
+import { finishTaskUses, refreshTaskUses, supportsTaskUses, verifyLive } from '../executor/application/task-uses.mjs';
 import { createCreatorApplication, prepareCases as observeCases, configureAndroidTools, prepareVersionBuild } from '../executor/index.mjs';
 import evidence from '../executor/core/evidence/builder-diagnostics.js';
 import androidApiLevel from '../executor/core/configuration/android-api-level.js';
@@ -16,7 +17,7 @@ import { inspectAndroidToolPaths, androidToolsResult, queryAndroidTools } from '
 import { androidToolsAction, chainId, pluginId, definitionFor, describe, normalizeTarget, preparePreview } from './cases.mjs';
 import { activeQueueReason, CreatorSessions } from '../executor/session.mjs';
 import { connectionEvidence, executionEvidence } from '../executor/recovery.mjs';
-import { applyProgress, applyReport, archivedDetail, archivedTask, newTask, publishReport, taskLogs, verifyLive, writeJson } from './results.mjs';
+import { applyProgress, applyReport, archivedDetail, archivedTask, newTask, publishReport, taskLogs } from './results.mjs';
 import { connectChain, connectionPreview } from './connect-definition.mjs';
 import { ConnectionRun, newConnectTask } from './connect-run.mjs';
 import { executeGroups } from './group-execution.mjs';
@@ -245,10 +246,12 @@ export function createPlugin(context, { sessions, prepare = observeCases, prepar
             if (!plan.targets) {
                 const ref = { requestId: task.requestId, taskId: task.id, targetItemId: plan.singleTargetItemId };
                 const settlement = session && !unsafe && !detachOnly && plan.singleTargetItemId && await sessions.settleTaskTarget?.(ref);
+                // A missing or unconfirmed attachment never authorizes closing the current window.
+                const canClose = settlement?.status === 'not-requested' && !task.actualTarget?.preserveWindow &&
+                    !report?.execution?.cases?.some(row => row.preserveWindow);
                 const status = detachOnly && session ? await sessions.detachCurrent()
                     : settlement?.retained || settlement?.status === 'closed' ? session.status()
-                    : settlement && !report?.execution?.cases?.some(row => row.preserveWindow) && !task.actualTarget?.preserveWindow
-                        ? await sessions.closeCurrent() : await sessions.release(unsafe, audit);
+                    : canClose ? await sessions.closeCurrent() : await sessions.release(unsafe, audit);
                 if (session && status) task.actualTarget = { ...task.actualTarget, ...actualTarget(status) };
                 if (settlement) Object.assign(task.actualTarget, { retention: settlement,
                     cleanupState: settlement.retained ? 'retained' : status?.state,
@@ -275,7 +278,18 @@ export function createPlugin(context, { sessions, prepare = observeCases, prepar
             } catch (error) {
                 artifacts.push({ id: 'builder-result', title: '原始 Builder 执行记录', kind: 'result', error: error.message });
                 task.errors.push('原始执行记录写入失败：' + error.message);
-                for (const item of task.items) item.evidence = [{ title: 'Builder 执行记录', error: error.message }];
+                if (task.outcome === 'passed') {
+                    task.outcome = 'failed';
+                    task.phase = { id: 'failed', label: '原始执行记录写入失败' };
+                }
+                for (const item of task.items) {
+                    item.evidence = item.evidence.filter(entry => entry.path !== 'builder-result.json');
+                    item.evidence.push({ title: 'Builder 执行记录', error: error.message });
+                    if (item.status === 'passed') {
+                        item.status = 'failed';
+                        item.reason = '原始执行记录写入失败';
+                    }
+                }
             }
         }
         task.finishedAt = new Date().toISOString();
@@ -361,6 +375,7 @@ export function createPlugin(context, { sessions, prepare = observeCases, prepar
                 if (chain.id === chainId) {
                     chain.supportsDiagnostics = true;
                     chain.supportsDiscoveryReuse = true;
+                    chain.supportsGroupVerification = true;
                     if (operations.supports('resolvePreparation')) chain.supportsSessionRefs = true;
                     chain.setupActions.push(...structuredClone(operations.descriptors));
                     if (sessions.lifecycle) for (const [id, title] of Object.entries({

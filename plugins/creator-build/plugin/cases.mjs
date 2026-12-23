@@ -1,9 +1,10 @@
 import { newPreviewId } from '../executor/application/preview-permits.mjs';
 import { rejectedMember } from './diagnostics.mjs';
 import { isAbsolute } from 'node:path';
-import { realpath } from 'node:fs/promises';
+import { realpath, stat } from 'node:fs/promises';
 import digest from '../executor/core/content-digest.js';
 import credibility from '../executor/core/configuration/case-credibility.js';
+import verificationRules from '../executor/core/evidence/artifact-verification.js';
 import agc from '../executor/core/configuration/agc-material.js';
 import { lockedRemoteValue } from '../executor/core/configuration/main-bundle-configuration.js';
 import { createCaseExecution } from '../executor/index.mjs';
@@ -92,6 +93,16 @@ export function describe(version) {
         }] };
 }
 
+async function projectDirectory(path) {
+    try {
+        const directory = await realpath(path);
+        if ((await stat(directory)).isDirectory()) return directory;
+    } catch (error) {
+        if (!['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP'].includes(error.code)) throw error;
+    }
+    throw Object.assign(new Error(`工程路径不可用，请重新选择工程：${path}`), { code: 'CREATOR_PROJECT_PATH_UNAVAILABLE' });
+}
+
 export async function normalizeTarget(target) {
     if (!target || !['dashboard', 'direct'].includes(target.launchMode) || !/^[23]\.\d+\.\d+(?:[-+].*)?$/.test(target.version))
         throw new Error('请选择启动方式并填写 Creator 2.x 或 3.x 的实际版本');
@@ -102,9 +113,10 @@ export async function normalizeTarget(target) {
     if (!Array.isArray(platformIds) || new Set(platformIds).size !== platformIds.length
         || platformIds.some(id => typeof id !== 'string' || !platformIdPattern.test(id)))
         throw new Error('请填写不重复的有效平台 ID，或留空获取全部');
+    // Resolve shared installations before attributing a failure to a single project.
     return { launchMode: target.launchMode, version: target.version, creatorPath: await realpath(target.creatorPath),
-        projectPath: await realpath(target.projectPath), platformIds: [...platformIds],
         ...(target.launchMode === 'dashboard' && { dashboardPath: await realpath(target.dashboardPath) }),
+        projectPath: await projectDirectory(target.projectPath), platformIds: [...platformIds],
         ...(target.creationReceiptId !== undefined && { creationReceiptId: target.creationReceiptId }),
         ...(target.agcServiceConfigPath !== undefined && { agcServiceConfigPath: target.agcServiceConfigPath }),
         ...(target.replaceAgcServiceConfig !== undefined && { replaceAgcServiceConfig: target.replaceAgcServiceConfig }) };
@@ -158,7 +170,7 @@ function stepsFor(member, definition) {
         const schema = properties[purpose];
         const type = schema.type === 'integer' ? 'number' : schema.type;
         if (typeof target !== type || schema.enum && !schema.enum.includes(target)
-            || type === 'string' && !credibility.validText(target, schema)
+            || type === 'string' && !credibility.validText(target, schema, purpose)
             || type === 'number' && !credibility.validNumber(target, { ...schema, integer: schema.type === 'integer' }))
             throw Object.assign(new Error('字段取值不符合定义：' + purpose), { code: 'CREATOR_FIELD_INVALID', fieldId: purpose });
         return { purpose, target };
@@ -231,11 +243,13 @@ function buildGroup(input, request, target, ids, makeExecution, preview) {
             const first = group.members[0];
             const merged = stepsFor({ parameters: Object.fromEntries(values) }, first.definition);
             group.selection = { platform: first.selection.platform, ...merged };
+            group.verification = verificationRules.verificationFor(target.version, group.selection);
             materialHint = previewMaterial(group.selection, target);
             group.execute = makeExecution({ cases: [group.selection] }, { expectedTarget: target });
         } catch (error) { reason = error.message; rejectedMember(preview, error, undefined, input); }
     }
     preview.groups.push({ groupId, title, status: reason ? 'blocked' : 'ready', plannedSubmissions: reason ? 0 : 1,
+        ...(!reason && { verification: group.verification }),
         ...((reason || materialHint) && { reason: reason || materialHint }) });
     for (const item of items) {
         if (reason) { item.status = 'blocked'; item.reason ||= '本组受阻：' + reason; }
@@ -280,8 +294,9 @@ export function preparePreview(request, target, makeExecution = createCaseExecut
                 if (platforms.has(id)) throw new Error('本轮每个平台支持一个构建组合');
                 platforms.add(id);
                 const hint = previewMaterial(row.selection, target);
+                row.verification = verificationRules.verificationFor(target.version, row.selection);
                 members.push(row);
-                preview.items.push({ id: member.instanceId, title: row.definition.title, status: 'ready', ...(hint && { reason: hint }) });
+                preview.items.push({ id: member.instanceId, title: row.definition.title, status: 'ready', verification: row.verification, ...(hint && { reason: hint }) });
             } catch (error) {
                 rejectedMember(preview, error, member);
                 preview.items.push({ id: member.instanceId, title: member.caseId, status: 'blocked', reason: error.message });

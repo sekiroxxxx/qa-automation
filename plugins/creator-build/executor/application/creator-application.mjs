@@ -5,6 +5,7 @@ import { confirmations } from './confirmation.mjs';
 
 function targetsOf(plan) {
     if (plan.queue) return plan.queue.map(target => ({ targetItemId: target.versionItemId, target }));
+    // Preserve omission: only the registry knows whether a prepared window is shared.
     if (plan.targets) return plan.targets.map(({ targetItemId, target, project, creationRequestId }) => {
         const { retainAfterBuild } = plan.request.target.versionItems.find(row => row.versionItemId === targetItemId);
         if (retainAfterBuild !== undefined && typeof retainAfterBuild !== 'boolean') throw new Error('构建后保留意愿无效');
@@ -60,8 +61,9 @@ export function createCreatorApplication({ sessions, store, planFor, verifyRecei
         return owner.done;
     }
 
-    const dependencies = plan => targetsOf(plan).map(item => item.target);
-    const stamp = plan => sessions.stamp ? sessions.stamp(dependencies(plan)) : sessions.revision;
+    const stamp = dependencies => sessions.stamp ? sessions.stamp(dependencies) : sessions.revision;
+    const changed = ({ dependencies, revision }) => shuttingDown ||
+        sessions.pendingFor?.(dependencies) || stamp(dependencies) !== revision;
     function controlled(id, source, action) {
         return sessions.lifecycle ? sessions.lifecycle.run(id, action, source) : action();
     }
@@ -79,8 +81,7 @@ export function createCreatorApplication({ sessions, store, planFor, verifyRecei
         if (shuttingDown) throw new Error('执行器正在退出');
     }
 
-    function checkedTargets(plan) {
-        const targets = targetsOf(plan);
+    function checkTargetSupport(plan, targets) {
         const retain = plan.request.target.retainAfterBuild;
         if (retain !== undefined && retain !== false && (retain !== true || !plan.singleTargetItemId))
             throw new Error('请在对应的 Creator 版本项上指定构建后保留');
@@ -88,7 +89,6 @@ export function createCreatorApplication({ sessions, store, planFor, verifyRecei
         if (targets.some(row => row.retainAfterBuild) &&
             (!supportsTaskUses(sessions) || !sessions.settleTaskTarget || !sessions.sessionAction))
             throw new Error('当前版本不支持构建后保留，请更新执行器');
-        return targets;
     }
 
     async function preview(input, scope) {
@@ -103,9 +103,12 @@ export function createCreatorApplication({ sessions, store, planFor, verifyRecei
                 try {
                     await exclusive(async () => {
                         bindSingleTarget(plan, scope);
-                        const targets = checkedTargets(plan);
-                        await checkPlan(targets.map(item => item.target));
-                        permits.issue(ticket, plan, stamp(plan), plan.queue ? [] : confirmed.referencesFor(targets, scope));
+                        const targets = targetsOf(plan);
+                        checkTargetSupport(plan, targets);
+                        const dependencies = targets.map(item => item.target);
+                        await checkPlan(dependencies);
+                        permits.issue(ticket, { plan, targets, dependencies, revision: stamp(dependencies),
+                            references: plan.queue ? [] : confirmed.referencesFor(targets, scope) });
                     });
                     return result;
                 } catch (error) {
@@ -124,13 +127,13 @@ export function createCreatorApplication({ sessions, store, planFor, verifyRecei
         }
     }
 
-    async function admit({ plan, revision }) {
-        const targets = checkedTargets(plan);
+    async function admit(permit) {
+        const { plan, targets, dependencies } = permit;
+        checkTargetSupport(plan, targets);
         const check = () => {
-            if (shuttingDown || sessions.pendingFor?.(dependencies(plan)) || stamp(plan) !== revision)
-                throw new Error('执行现场已变化，请重新预览');
+            if (changed(permit)) throw new Error('执行现场已变化，请重新预览');
         };
-        await checkPlan(targets.map(item => item.target), true);
+        await checkPlan(dependencies, true);
         check();
         await store.assertUnused(plan.preview.requestId);
         check();
@@ -185,7 +188,7 @@ export function createCreatorApplication({ sessions, store, planFor, verifyRecei
                 run.task.errors.push(error.message);
                 run.stop();
             }
-            if (shuttingDown || sessions.pendingFor?.(dependencies(permit.plan)) || stamp(permit.plan) !== permit.revision) run.stop();
+            if (changed(permit)) run.stop();
             accepted.resolve(initial);
             await run.execute();
         }));

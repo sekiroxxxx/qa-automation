@@ -81,6 +81,39 @@ function fixture() {
         status: () => ({ state: state.connected ? 'connected' : 'disconnected' }) } };
 }
 
+test('a verified login prompt blocks the first write and a stopped probe never resumes readiness', async () => {
+    const { session, events } = fixture();
+    session.loginPending = () => true;
+    await assert.rejects(openBuilder(session), error => error.preserve && error.outcome === 'blocked' &&
+        /原窗口完成登录.*重新获取用例/.test(error.message));
+    const controller = new AbortController();
+    const pending = Promise.withResolvers();
+    session.loginPending = () => pending.promise;
+    const opening = openBuilder(session, { signal: controller.signal });
+    await new Promise(resolve => setImmediate(resolve));
+    controller.abort();
+    await assert.rejects(opening, /RUN_STOP_REQUESTED/);
+    pending.resolve(false);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(events, []);
+});
+
+test('a late login read after the extension deadline cannot restart the editor probe', async t => {
+    const { session } = fixture();
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 });
+    const pending = Promise.withResolvers();
+    session.loginPending = () => pending.promise;
+    let reads = 0;
+    session.page.evaluate = () => { reads++; };
+    const opening = openBuilder(session);
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(8000);
+    await assert.rejects(opening, { code: 'LAUNCH_TIMEOUT', message: 'BUILDER_EXTENSION_NOT_READY' });
+    pending.resolve(false);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(reads, 0);
+});
+
 test('a single slow asset query can finish after 51s and reuse the restored Builder without a second open', async t => {
     const { session, state, events } = fixture();
     const ready = Promise.withResolvers();
