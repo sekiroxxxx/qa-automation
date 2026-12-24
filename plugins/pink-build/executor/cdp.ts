@@ -1,5 +1,9 @@
 import { errorMessage, waitFor, WaitTimeoutError } from "./common.js";
 
+export function ambiguousPanel(error: unknown) {
+  return /^(?:Error: )?可见 Builder 面板不唯一(?:\r?\n\s+at\b|$)/.test(errorMessage(error));
+}
+
 // Retry only reads. CDP may include the Error prefix and the renderer stack.
 export async function waitForPanel<T>(
   description: string,
@@ -13,8 +17,7 @@ export async function waitForPanel<T>(
     try {
       return await read();
     } catch (error) {
-      if (!/^(?:Error: )?可见 Builder 面板不唯一(?:\r?\n\s+at\b|$)/.test(errorMessage(error)))
-        throw error;
+      if (!ambiguousPanel(error)) throw error;
       ambiguity = error;
       return undefined;
     }

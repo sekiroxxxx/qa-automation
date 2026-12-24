@@ -97,7 +97,6 @@ export async function engineSelection(project?: string): Promise<{
 async function connectProcess(
   options: ConnectionOptions,
   signal: AbortSignal,
-  onLaunch: (pid: number, mode: "started" | "attached") => void,
   attachOnly: boolean,
 ) {
   const endpoint = `http://127.0.0.1:${options.port}`;
@@ -141,7 +140,6 @@ async function connectProcess(
     pid = await pinkHost.launchPink(options.pink, options.project, options.port);
     mode = "started";
   }
-  onLaunch(pid, mode);
   signal.throwIfAborted();
   const startedAt = await pinkHost.processStamp(pid);
   await waitFor(
@@ -328,18 +326,47 @@ export async function startSession(
   };
   const use = await claimInstallation(options.pink, taskId);
   let browser: Browser | undefined;
-  let removeWatch: (() => Promise<void>) | undefined;
-  let started = false;
+  let installing: Promise<unknown> | undefined;
+  let removeWatch: (() => Promise<unknown>) | undefined;
+  async function disconnect(settled: boolean, primary?: { stage: string; error: unknown }) {
+    const failures: { stage: string; error: unknown }[] = [];
+    const record = (stage: string) => (error: unknown) => {
+      failures.push({ stage, error });
+    };
+    // The install may have reached the page before cancellation. Even if its
+    // acknowledgement times out, still attempt removal, disconnect and release.
+    const pending = installing;
+    if (pending)
+      await connectionStep("确认监听安装结果", () => pending.catch(() => {}), cleanupTimeout).catch(
+        record("确认监听安装"),
+      );
+    if (removeWatch)
+      await connectionStep("移除工作台编辑监听", removeWatch, cleanupTimeout).catch(
+        record("移除监听"),
+      );
+    const connection = browser;
+    if (connection)
+      await connectionStep("断开 PinK 控制连接", () => connection.close(), cleanupTimeout).catch(
+        record("断开连接"),
+      );
+    if (settled)
+      await use
+        .release(primary || failures.length ? "unused" : "settled")
+        .catch(record("释放使用权"));
+    else if (!failures.length) return use.release("unresolved");
+
+    if (!failures.length) return;
+    if (primary) failures.unshift(primary);
+    if (failures.length === 1) throw failures[0].error;
+    throw new AggregateError(
+      failures.map(({ error }) => error),
+      "PinK 清理连接时出错，失败步骤包括 " + failures.map(({ stage }) => stage).join("、"),
+      { cause: failures[0].error },
+    );
+  }
   try {
     signal.throwIfAborted();
-    const connection = await host.connectProcess(
-      options,
-      signal,
-      (_, mode) => {
-        started = mode === "started";
-      },
-      attachOnly,
-    );
+    const connection = await host.connectProcess(options, signal, attachOnly);
     browser = connection.browser;
     signal.throwIfAborted();
     const { pid, mode, startedAt, endpoint } = connection;
@@ -360,7 +387,7 @@ export async function startSession(
     await connectionStep("复核 PinK 进程", checkProcess, windowTimeout, signal);
     // Let the write finish before any cancellation cleanup touches the same file.
     signal.throwIfAborted();
-    await use.bind(instance, mode === "attached");
+    await use.bind(instance);
     let dialogBlocker: PinkDialogError | undefined;
     const observe = async (action: "install" | "verify" | "remove") => {
       const issue = await page.evaluate(observeWorkbench, { id: use.useId, action });
@@ -373,20 +400,8 @@ export async function startSession(
     const problem = await connectionStep(
       "安装工作台编辑监听",
       () => {
-        const installing = observe("install");
-        removeWatch = async () => {
-          // The command can have reached the page before its reply. Wait for it
-          // independently of the stop signal, then remove this session's marker.
-          try {
-            await connectionStep(
-              "确认监听安装结果",
-              () => installing.catch(() => {}),
-              cleanupTimeout,
-            );
-          } finally {
-            await connectionStep("移除工作台编辑监听", () => observe("remove"), cleanupTimeout);
-          }
-        };
+        installing = observe("install");
+        removeWatch = () => observe("remove");
         return installing;
       },
       windowTimeout,
@@ -412,20 +427,28 @@ export async function startSession(
       }
     };
     guards.set(page, () => verify(true));
+    const verifyFinalWindow = async () => {
+      if (invalid) throw dialogBlocker ?? new Error("本轮 PinK 连接已失效");
+      await connectionStep("收尾核对 PinK 进程", checkProcess, windowTimeout);
+      const current = await connectionStep(
+        "收尾核对 PinK 窗口",
+        () => assertWindowIdentity(page, options.project, options.pink),
+        windowTimeout,
+      );
+      if (
+        current.windowId !== instance.windowId ||
+        (await connectionStep("收尾核对人工操作", () => observe("verify"), windowTimeout))
+      )
+        throw new Error("PinK 收尾时窗口或人工操作状态发生变化");
+    };
     const finish = async (settled: boolean) => {
       try {
-        await checkProcess();
-        const current = await assertWindowIdentity(page, options.project, options.pink);
-        if (invalid || current.windowId !== instance.windowId || (await observe("verify")))
-          throw dialogBlocker ?? new Error("PinK 收尾时窗口或人工操作状态发生变化");
-      } finally {
-        try {
-          await observe("remove");
-        } finally {
-          await connection.browser.close();
-        }
+        if (settled) await verifyFinalWindow();
+      } catch (error) {
+        await disconnect(true, { stage: "收尾核验", error });
+        throw error;
       }
-      await use.release(settled ? "settled" : "unresolved");
+      await disconnect(settled);
     };
     return {
       pid,
@@ -440,21 +463,8 @@ export async function startSession(
       },
     };
   } catch (error) {
-    try {
-      const connection = browser;
-      try {
-        await removeWatch?.();
-      } finally {
-        if (connection)
-          await connectionStep("断开 PinK 控制连接", () => connection.close(), cleanupTimeout);
-      }
-      await use.release(started && !browser ? "unresolved" : "unused");
-    } catch (cleanup) {
-      const reason = cleanup instanceof Error ? cleanup.message : String(cleanup);
-      throw new AggregateError([error, cleanup], "PinK 接入收尾待核对，禁止重复执行：" + reason, {
-        cause: error,
-      });
-    }
+    // No session has been handed to a business caller yet.
+    await disconnect(true, { stage: "接入", error });
     throw error;
   }
 }

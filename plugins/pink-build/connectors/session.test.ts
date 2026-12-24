@@ -207,17 +207,30 @@ test("a dead worker cannot silently surrender the installation", async (t) => {
   assert.equal(state.launches, 0);
 });
 
-for (const reason of ["pending", "project", "process", "edit"]) {
-  test("no automatic takeover after " + reason, async (t) => {
+test("unresolved business retains the claim even after a second finish or restart", async (t) => {
+  const { acquire, state } = await fixture(t);
+  const first = await acquire("pending");
+  const pending = { code: "PINK_USAGE_UNRESOLVED" };
+  await assert.rejects(first.finish(false), pending);
+  await assert.rejects(first.finish(true), pending);
+  state.startedAt = "replacement";
+  await assert.rejects(acquire("next"), /收尾未确认/);
+  assert.equal(state.launches, 1);
+  assert.equal(state.disconnected, 1);
+});
+
+for (const reason of ["project", "process", "edit"]) {
+  test("an invalid session stops after " + reason + " and permits a fresh task", async (t) => {
     const { acquire, state, other, events } = await fixture(t);
     const first = await acquire("first");
     if (reason === "project") state.project = other;
     if (reason === "process") state.startedAt = "replacement";
     if (reason === "edit") events.get("input")!({ isTrusted: true });
-    if (reason !== "pending") await assert.rejects(verifyPageUse(first.page));
-    await assert.rejects(first.finish(reason !== "pending"));
-    await assert.rejects(acquire("next"), /收尾未确认/);
-    assert.equal(state.launches, 1);
+    await assert.rejects(verifyPageUse(first.page));
+    await assert.rejects(first.finish(true), /已失效/);
+    const next = await acquire("next", state.project);
+    await assert.rejects(verifyPageUse(first.page), /已释放/);
+    await next.finish(true);
   });
 }
 
@@ -226,7 +239,8 @@ test("uncommitted editor changes and PID reuse prevent attaching for input", asy
   state.dirty = true;
   await assert.rejects(acquire("dirty"), /未保存/);
   state.dirty = false;
-  await (await acquire("clean")).finish(true);
+  const clean = await acquire("clean");
   state.startedAt = "same PID another process";
-  await assert.rejects(acquire("replacement"), /进程、工程或窗口已变化/);
+  await assert.rejects(verifyPageUse(clean.page), /进程身份已变化/);
+  await assert.rejects(clean.finish(true), /已失效/);
 });

@@ -39,14 +39,12 @@ import { openPink } from "../connectors/index.js";
 
 export async function observeProject(pink, project, taskId, signal) {
   const session = await openPink({ pink, project, taskId, signal, attachOnly: false });
-  let settled = false;
   try {
     signal.throwIfAborted();
     const identity = await session.verify(true);
-    settled = true; // 本次只观察身份，没有提交或待恢复的操作。
     return { mode: session.mode, identity };
   } finally {
-    await session.finish(settled);
+    await session.finish(true); // 只读观察，即使读取失败也没有待恢复的业务操作。
   }
 }
 ```
@@ -63,8 +61,9 @@ export async function observeProject(pink, project, taskId, signal) {
 ### 使用和收尾
 
 1. `await session.verify()` 重查使用权、工程、程序、窗口和人工操作。重要观察及每次输入前用 `await session.verify(true)` 额外核对进程启动时间和端口归属。接入器不会自动检查每条 Playwright 指令。工作台重载、可信编辑事件、未保存修改或可见对话框会阻止继续。人工保护也可能拦截自动化编辑，不能关闭监听来绕过。
-2. 先等待业务操作终态、恢复现场并释放调用方自己的连接。只有确认没有未决操作、恢复与清理均已完成时才传 `finish(true)`。结论不明时传 `finish(false)`，它会断开控制连接、拒绝交接并报告错误。两种路径均须 `await`。收尾失败时停止派发，保留原始错误和收尾证据，按[同一安装的串行使用](../README.md#同一安装的串行使用)人工核对。
-3. 收尾只会执行一次，旧会话不能复用。下一调用方必须等前一方收尾成功，再以新的任务标识重新接入。即使端口或工程不同，同一用户目录下采用这一协议的调用方也不能并用同一安装。旧工具、其他系统用户和手动操作仍需协调。
+2. 等待业务操作终态，恢复现场并清理调用方的连接。确认无未决影响时调用 `await session.finish(true)`。弹窗、窗口关闭或身份变化仍会导致本次核验失败，接入器会尝试断开并释放本轮占用。独立新任务需重新核验。
+3. 提交结果不明或修改未确认恢复时调用 `await session.finish(false)`。使用记录保留，断开成功后抛出 `PINK_USAGE_UNRESOLVED`。若断开本身失败，报告实际错误。收尾只执行一次，不能再次调用来解除占用。
+4. 同一用户目录下，同一安装一次只能由一个任务使用。业务未决或执行进程被强制终止留下的 `.active` 须按[同一安装的串行使用](../README.md#同一安装的串行使用)人工核对。不能依据超时或 PID 消失自动清除。
 
 ### 工作台弹窗阻塞
 
@@ -81,17 +80,13 @@ export async function observeProject(pink, project, taskId, signal) {
 
 ### 取消接入
 
-在 `openPink` 返回前取消，接入器会停止后续接入步骤。等待工作台读取时可以取消，迟到的读取结果不会恢复接入。接入器会等待已发起的登记写入结束，尝试移除本轮编辑监听并断开控制连接。接入失败后的监听安装确认、移除、断开各自最多等待 2 秒。收尾未确认，或刚启动产品就失去连接且无法核实现场时，保留使用记录并阻止下次接入。即使迟到的清理操作成功，也需按上节人工核对。
+在 `openPink` 返回会话前取消或失败，业务操作尚未开始。接入器会等待已发起的登记写入结束，尝试移除本轮编辑监听、断开连接并释放本轮占用。清理异常会报告给调用方，迟到的读取结果不会恢复接入。已经启动的 PinK 可能仍在运行。
 
 如果已取得会话，取消信号不会在业务操作中途自动释放连接。调用方仍须按上节收尾。
 
-### 手动重启后无法交接
+### 独立任务与原实例交接
 
-正常收尾会留下 `.last`，供下一次连接已有实例时核对进程号、启动时间、工程和窗口号。手动重启 PinK 后，即使用同一个安装、工程和端口，原交接也会被拒绝。此时把 `attachOnly` 改为 `false` 仍会核对正在运行的实例。不要删除或修改 `.last`。
-
-1. 如还有占用或未确认的收尾，先按[同一安装的串行使用](../README.md#同一安装的串行使用)处理。需要补核原任务时，保留证据并人工核对，新实例不能证明原任务结果。
-2. 开始独立的新任务前，确认原操作已结束、无人使用，人工保存并正常退出该实例，确认端口已释放。不要手动重启。
-3. 仅在获准启动新实例时，使用新任务标识、已确认的安装和工程，调用上面的 `observeProject` 或等效的 `openPink({ …, attachOnly: false })`。确认本次 `mode` 为 `started`，并等待 `finish(true)` 成功后，再运行只接已有实例的示例。若收尾未确认，停止并保留现场。
+正常收尾留下的 `.last` 只作历史记录。手动重启后，独立新任务可重新核验当前实例，无需删除记录。`attachOnly: true` 仅禁止启动新进程。续接或补核原任务时，调用方还须像[交接示例](scenarios/usage.mjs)一样，在操作前对照原进程号、启动时间、程序、工程和窗口号，任何不符都要停止。
 
 ## 双端复验条件
 

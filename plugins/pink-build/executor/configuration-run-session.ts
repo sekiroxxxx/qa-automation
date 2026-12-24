@@ -3,10 +3,43 @@ import type { Builder } from "./builder.js";
 import type { ExecutionContext } from "./configuration-context.js";
 import { configurationErrorDetail } from "./configuration-diagnostics.js";
 import { ExecutionStop } from "./execution-stop.js";
+import type { ConfigurationStepCaseResult } from "./configuration-steps.js";
+
+/** Handoff depends on effects, not whether the assertions passed. */
+export function stepsSettled(result: {
+  cases: ConfigurationStepCaseResult[];
+  buildAttempted?: boolean;
+  buildSubmitted: boolean;
+  taskMayStillBeRunning?: boolean;
+}) {
+  if (result.taskMayStillBeRunning) return false;
+  const attempts = result.cases.flatMap((c) => c.tasks?.filter((t) => t.attempted) ?? []);
+  if ((result.buildAttempted || result.buildSubmitted) && !attempts.length) return false;
+  if (attempts.some((task) => !task.taskId || !task.collected)) return false;
+  return result.cases.every((c) => {
+    if (c.restoration === "failed" || c.restoration === "unsafe") return false;
+    if (["submission", "task"].includes(c.stopReason?.code ?? "") ||
+        c.steps.some((s) => s.error?.code === "submission" || s.error?.code === "task")) return false;
+    if (c.restoration === "passed") return true;
+    // A failed input may already have reached PinK, even if it never returned "changed".
+    const writes = c.steps.filter((s) => s.writeAttempted);
+    if (!writes.length) return true;
+    // Without a recovery contract a later assertion may fail after confirmed
+    // writes. The verified close or collection must follow the last write.
+    if (c.restoration !== "not-required" || c.lifecycle !== "finished" ||
+        writes.some((step) => step.outcome !== "passed")) return false;
+    return c.steps.slice(c.steps.indexOf(writes.at(-1)!) + 1).some((step) =>
+      (step.operation === "config.close" && step.outcome === "passed") ||
+      (step.operation === "build.submit" && c.tasks?.some((t) =>
+        t.reference === step.stepId && t.attempted && t.collected)),
+    );
+  });
+}
 
 export interface RunCleanup {
   resource: string;
   outcome: "passed" | "failed";
+  code?: string;
   reason?: string;
   diagnostic?: ReturnType<typeof configurationErrorDetail>;
 }
@@ -58,8 +91,11 @@ export class ConfigurationRunSession {
           this.cleanup.push({ resource, outcome: "passed" });
         } catch (error) {
           const diagnostic = configurationErrorDetail(error);
+          const unresolved = resource === "browser-connection" &&
+            (error as { code?: string } | null)?.code === "PINK_USAGE_UNRESOLVED";
           this.cleanup.push({
-            resource,
+            resource: unresolved ? "pink-usage" : resource,
+            ...(unresolved ? { code: "PINK_USAGE_UNRESOLVED" } : {}),
             outcome: "failed",
             reason: diagnostic.chain[0]?.message ?? "资源释放失败，不能计收尾通过",
             diagnostic,

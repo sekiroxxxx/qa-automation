@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { ExecutionContext } from "./configuration-context.js";
 import { ConfigurationOperations, type ConfigurationPort } from "./configuration-operations.js";
 import { runConfigurationSteps } from "./configuration-steps.js";
+import { stepsSettled } from "./configuration-run-session.js";
 import {
   configurationStepsPlan,
   validateConfigurationSteps,
@@ -253,6 +254,32 @@ function fixture(mode: Mode = "normal", savedOutputNames?: Map<string, string>) 
     },
   };
 }
+
+test("only a verified home isolates the first read failure, independently of handoff", async () => {
+  for (const mode of ["home", "unconfirmed", "stop"] as const) {
+    const doc = document(["web-desktop", "web-mobile", "android", "web-desktop"]);
+    if (mode === "stop") doc.cases[0].onFailure = "stop";
+    const f = fixture();
+    let opens = 0;
+    const result = await runConfigurationSteps(load(doc), {
+      ...f.env,
+      openConfiguration: async (platform) => {
+        if (platform !== "web-desktop") return f.env.openConfiguration(platform);
+        opens++;
+        throw new Error("可见 Builder 面板不唯一");
+      },
+      confirmHomeAfterOpenFailure: async () => mode === "home",
+    });
+    assert.equal(opens, 1);
+    assert.equal(result.outcome, "failed");
+    assert.equal(result.cases[0].failure?.code, "context");
+    assert.equal(stepsSettled(result), true);
+    assert.deepEqual(result.cases.map((c) => c.outcome), mode === "home"
+      ? ["failed", "passed", "passed", "skipped"]
+      : ["stopped", "skipped", "skipped", "skipped"]);
+    assert.deepEqual(f.tasks.map((t) => t.platform), mode === "home" ? ["web-mobile", "android"] : []);
+  }
+});
 
 test("named groups settle before the next one and keep field failures and task evidence separate", async () => {
   const doc = document(["web-desktop"]);

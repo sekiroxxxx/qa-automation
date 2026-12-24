@@ -25,6 +25,7 @@ type Outcome = "passed" | "failed" | "blocked" | "stopped" | "skipped" | "not-ap
 export interface ConfigurationStepResult {
   stepId: string;
   field?: string;
+  writeAttempted?: true;
   taskParameterChecks?: Array<{
     field: string;
     phase: "submission" | "terminal";
@@ -78,6 +79,8 @@ export interface ConfigurationStepsEnvironment {
   session: ExecutionContext;
   /** Supplies an already verified UI adapter; no startup or build API is part of this executor. */
   openConfiguration(platform: string): Promise<ConfigurationOperations>;
+  /** Read only. Never navigate away from an unverified page. */
+  confirmHomeAfterOpenFailure?(platform: string, cause: unknown): Promise<boolean>;
   checkCapabilities?(
     operations: ConfigurationOperations,
     steps: readonly BuildStep[],
@@ -192,6 +195,8 @@ async function runCase(
         continue;
       }
     }
+    const context = operations.context;
+    const revision = context.revision;
     try {
       out.startedAt = new Date().toISOString();
       if (step.op !== "restore") checkExecutionStop(env.stopSignal);
@@ -260,6 +265,7 @@ async function runCase(
           .captureFailure(c.caseId, out)
           .catch(() => ({ unavailable: "失败现场采集异常，保留错误链并继续既定恢复/停止处理" }));
     } finally {
+      if (context.revision !== revision) out.writeAttempted = true;
       out.finishedAt = new Date().toISOString();
       if (step.op === "restore" && recovery)
         out.restorationTrace = structuredClone(recovery.restorationTrace);

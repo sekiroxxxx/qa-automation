@@ -20,7 +20,7 @@ export interface OpenPinkOptions {
   port?: number;
   taskId: string;
   signal: AbortSignal;
-  /** Require an already running instance. Never start a replacement. */
+  /** Never launch. A continuation must also compare the original process and window. */
   attachOnly?: boolean;
   /** Process connection evidence only. The window is verified before openPink resolves. */
   onLaunch?: (launch: PinkLaunch) => void;

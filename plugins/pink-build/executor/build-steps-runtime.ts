@@ -242,5 +242,5 @@ export async function createStepBuildPort(
       }
     },
   };
-  return { port, initialization, stop: () => observer.stop() };
+  return { port, initialization, poll: () => observer.poll(), stop: () => observer.stop() };
 }

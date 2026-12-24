@@ -272,7 +272,7 @@ test(
 
 for (const pending of ["install", "remove", "disconnect"]) {
   test(
-    "unconfirmed " + pending + " keeps the claim even after its late reply",
+    "cancelled " + pending + " reports cleanup failure without holding a business claim",
     { timeout: 5000 },
     async (t) => {
       const { target, hooks, controller, state } = await fixture(t);
@@ -299,18 +299,21 @@ for (const pending of ["install", "remove", "disconnect"]) {
         (error) =>
           error instanceof AggregateError &&
           error.cause === controller.signal.reason &&
-          /收尾待核对/.test(error.message),
+          /清理连接时出错/.test(error.message),
       );
+      hooks.afterEvaluate = hooks.disconnect = undefined;
+      const next = await retry();
       reply.resolve();
       await new Promise(setImmediate);
-      await assert.rejects(retry(), /收尾未确认/);
-      assert.equal(state.connections, 1);
-      assert.equal(state.disconnects, 1);
+      await assert.rejects(retry(), /正在使用/);
+      await next.finish(true);
+      assert.equal(state.connections, 2);
+      assert.equal(state.disconnects, 2);
     },
   );
 }
 
-test("a cancelled new launch with no browser remains unresolved", async (t) => {
+test("a cancelled launch before any business access permits a fresh attachment", async (t) => {
   const { target, controller, state, pid } = await fixture(t);
   state.running = false;
   state.owner = undefined;
@@ -318,18 +321,27 @@ test("a cancelled new launch with no browser remains unresolved", async (t) => {
     controller.abort();
     return pid;
   });
-  await assert.rejects(openPink(target), /保留现场/);
-  await assert.rejects(openPink({ ...target, signal: new AbortController().signal }), /收尾未确认/);
+  await assert.rejects(openPink(target), { name: "AbortError" });
   assert.equal(state.connections, 0);
+  state.running = true;
+  state.owner = pid;
+  const next = await openPink({
+    ...target,
+    signal: new AbortController().signal,
+    attachOnly: true,
+  });
+  await next.finish(true);
 });
 
-test("manual restart cannot replace the last handoff, a fresh controlled launch can", async (t) => {
+test("manual restart permits a fresh task but attach-only never starts a missing instance", async (t) => {
   const { target, state } = await fixture(t);
   const attach = () => openPink({ ...target, taskId: "reader", attachOnly: true });
   await (await attach()).finish(true);
   state.startedAt = "manual restart";
-  await assert.rejects(attach(), /进程、工程或窗口已变化/);
-  await assert.rejects(openPink(target), /进程、工程或窗口已变化/);
+  const restarted = await openPink({ ...target, taskId: "after-restart" });
+  assert.equal(restarted.startedAt, state.startedAt);
+  assert.equal(restarted.mode, "attached");
+  await restarted.finish(true);
   state.owner = undefined;
   state.running = false;
   await assert.rejects(attach(), /不能启动新实例/);
@@ -346,7 +358,7 @@ test("manual restart cannot replace the last handoff, a fresh controlled launch 
 });
 
 test("two independent readers run the published example on the same existing instance", async (t) => {
-  const { target, state, pid, executable } = await fixture(t);
+  const { target, state, pid, executable, hooks } = await fixture(t);
   const { inspectExistingPink } = await import(
     new URL("../../connectors/scenarios/usage.mjs", import.meta.url).href
   );
@@ -362,10 +374,26 @@ test("two independent readers run the published example on the same existing ins
   assert.equal(state.launches, 0);
   assert.equal(state.connections, 2);
   assert.equal(state.disconnects, 2);
+  const inspect = () => inspectExistingPink(target.pink, target.project);
+  state.startedAt = "manual restart";
   state.windowId++;
-  await assert.rejects(inspectExistingPink(target.pink, target.project), /窗口已变化/);
-  assert.equal(state.connections, 3);
-  assert.equal(state.disconnects, 3);
+  assert.equal((await inspect()).instance.startedAt, state.startedAt);
+  for (const key of ["windowId", "startedAt"]) {
+    hooks.disconnect = async () => {
+      hooks.disconnect = undefined;
+      if (key === "windowId") state.windowId++;
+      else state.startedAt = "different process";
+    };
+    await assert.rejects(inspect(), { name: "AssertionError" });
+  }
+  hooks.afterEvaluate = async (_, result) => {
+    if (result === "complete") throw new Error("read failed");
+  };
+  await assert.rejects(inspect(), /read failed/);
+  hooks.afterEvaluate = undefined;
+  await inspect();
+  assert.equal(state.connections, state.disconnects);
+  assert.equal(state.launches, 0);
 });
 
 test("attach-only, occupied ports, a running product and cancellation never fall back to launch", async (t) => {
@@ -463,7 +491,7 @@ test("a PinK filename without matching product metadata cannot start or attach",
   assert.equal(state.connections, 0);
 });
 
-test("only settled work permits handoff and a new session always revalidates the original process", async (t) => {
+test("sessions stay exclusive and recheck port ownership before input", async (t) => {
   const { target, state, executable, pid } = await fixture(t);
   state.owner = undefined;
   state.running = false;
@@ -479,9 +507,11 @@ test("only settled work permits handoff and a new session always revalidates the
   assert.equal(second.mode, "attached");
   assert.notEqual(first.page, second.page);
   await assert.rejects(first.verify(true), /已释放/);
-  await second.finish(true);
-  state.startedAt = "reused PID";
-  await assert.rejects(openPink(next), /进程、工程或窗口已变化/);
+  state.owner = 999;
+  await assert.rejects(second.verify(true), /端口归属已变化/);
+  await assert.rejects(second.finish(true), /已失效/);
+  state.owner = pid;
+  await (await openPink(next)).finish(true);
   assert.equal(state.launches, 1);
 });
 
@@ -536,7 +566,7 @@ test("trust signals must agree in one visible dialog and only a fixed reason lea
 
 for (const stage of ["verify", "finish"]) {
   test(
-    "workspace trust detected at " + stage + " survives cleanup and blocks handoff",
+    "workspace trust detected at " + stage + " fails the run but permits fresh verification",
     async (t) => {
       const { target, state, window } = await fixture(t);
       const session = await openPink(target);
@@ -550,23 +580,42 @@ for (const stage of ["verify", "finish"]) {
       await assert.rejects(session.finish(true), blocked);
       assert.equal(getEventListeners(window, "input").length, 0);
       assert.equal(state.disconnects, 1);
-      await assert.rejects(openPink({ ...target, attachOnly: true }), /收尾未确认/);
-      assert.equal(state.connections, 1);
+      if (stage === "finish") await assert.rejects(openPink(target), blocked);
+      state.dialogs = [];
+      await (await openPink({ ...target, attachOnly: true })).finish(true);
     },
   );
 }
 
-for (const reason of ["dialog", "owner", "unsettled"]) {
-  test("no handoff after " + reason, async (t) => {
-    const { target, state } = await fixture(t);
+for (const settled of [true, false]) {
+  test("disconnect errors are distinct from business holds, settled=" + settled, async (t) => {
+    const { target, hooks } = await fixture(t);
     const session = await openPink(target);
-    if (reason === "dialog") state.dialogs = [dialog()];
-    if (reason === "owner") state.owner = 999;
-    if (reason !== "unsettled") await assert.rejects(session.verify(true));
-    await assert.rejects(session.finish(reason !== "unsettled"));
-    await assert.rejects(session.finish(true));
-    await assert.rejects(openPink({ ...target, attachOnly: true }), /收尾未确认/);
-    assert.equal(state.connections, 1);
-    assert.equal(state.disconnects, 1);
+    const failure = new Error("disconnect failed");
+    hooks.disconnect = async () => {
+      throw failure;
+    };
+    await assert.rejects(session.finish(settled), (error) => error === failure);
+    hooks.disconnect = undefined;
+    if (settled) await (await openPink(target)).finish(true);
+    else await assert.rejects(openPink(target), /收尾未确认/);
   });
 }
+
+test("a closed window fails final verification without holding a settled installation", async (t) => {
+  const { target, hooks, state } = await fixture(t);
+  const session = await openPink(target);
+  const closed = new Error("window closed");
+  const removal = new Error("remove failed");
+  hooks.afterEvaluate = async (action) => {
+    throw action === "remove" ? removal : closed;
+  };
+  await assert.rejects(session.finish(true), (error) => {
+    assert.ok(error instanceof AggregateError && error.cause === closed);
+    assert.deepEqual(error.errors, [closed, removal]);
+    return true;
+  });
+  assert.equal(state.disconnects, 1);
+  hooks.afterEvaluate = undefined;
+  await (await openPink(target)).finish(true);
+});

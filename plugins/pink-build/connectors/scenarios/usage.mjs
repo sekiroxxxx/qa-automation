@@ -11,14 +11,13 @@ async function identify(target) {
     signal: AbortSignal.timeout(120_000),
     attachOnly: true,
   });
-  let settled = false;
   try {
     const { executable, project, windowId } = await session.verify(true);
     const { pid, startedAt } = session;
-    settled = true;
     return { executable, project, windowId, pid, startedAt };
   } finally {
-    await session.finish(settled);
+    // Both readers leave no business operation pending, even on a failed observation.
+    await session.finish(true);
   }
 }
 
@@ -33,17 +32,15 @@ async function inspectWorkbench(target, expected) {
       assert.equal(startedAt, expected.startedAt);
     },
   });
-  let settled = false;
   try {
     const { executable, project, windowId } = await session.verify(true);
     assert.equal(executable, expected.executable);
     assert.equal(project, expected.project);
     assert.equal(windowId, expected.windowId);
     const readyState = await session.page.evaluate(() => document.readyState);
-    settled = true;
     return { mode: session.mode, readyState };
   } finally {
-    await session.finish(settled);
+    await session.finish(true);
   }
 }
 

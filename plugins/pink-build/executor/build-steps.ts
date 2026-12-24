@@ -1,6 +1,7 @@
 import { ConfigurationOperationError } from "./configuration-context.js";
 import { checkExecutionStop } from "./execution-stop.js";
 import { configurationErrorDetail } from "./configuration-diagnostics.js";
+import { stepsSettled } from "./configuration-run-session.js";
 import {
   configurationEqual,
   type ConfigurationOperations,
@@ -190,6 +191,7 @@ export async function runBuildSteps(
   const hasBuild = ready.some((c) => c.steps.some((s) => s.op === "build.submit"));
   if (hasBuild && !env.build) throw new Error("v2 构建步骤缺少任务观察及 UI 提交适配");
   const cases: ConfigurationStepCaseResult[] = [];
+  const stoppedPlatforms = new Set<string>();
   const owned = new Set<string>();
   const ownedSubmissions = new Map<string, Submission>();
   const groups: Array<
@@ -313,6 +315,15 @@ export async function runBuildSteps(
       if (stopped) break;
       const c = document.cases.find((c) => c.caseId === id)!;
       const result = results.get(id)!;
+      if (stoppedPlatforms.has(c.platform ?? c.target?.representativePlatform ?? "")) {
+        result.failure = {
+          code: "platform-stopped",
+          reason: "该平台首次打开配置页失败，本轮不再输入",
+          disposition: "blocked",
+        };
+        await finishCase(result);
+        continue;
+      }
       result.outcome = "passed";
       result.lifecycle = "running";
       result.startedAt = new Date().toISOString();
@@ -507,9 +518,9 @@ export async function runBuildSteps(
         submit?.op === "build.submit" ? submit.verification : undefined,
       );
     };
-    const failure = async (out: ConfigurationStepResult, error: unknown) => {
+    const failure = async (out: ConfigurationStepResult, error: unknown, local = false) => {
       const typed = error instanceof ConfigurationOperationError ? error : undefined;
-      const disposition = typed?.disposition ?? "failed";
+      const disposition = local ? "failed" : typed?.disposition ?? "failed";
       const secrets = [
         ...(caseInputs?.secrets ?? []),
         ...[...(original?.restore ?? [])].flatMap(([field, value]) =>
@@ -521,7 +532,9 @@ export async function runBuildSteps(
       out.diagnostic = configurationErrorDetail(error, secrets);
       out.error = {
         code: typed?.code ?? "operation",
-        reason: typed?.message ?? "步骤失败，详见脱敏底层原因",
+        reason: local
+          ? `${c.platform} 首次打开配置页时定位失败，字段未执行，本轮跳过该平台后续用例`
+          : typed?.message ?? "步骤失败，详见脱敏底层原因",
         disposition,
       };
       out.outcome = disposition === "stop" ? "stopped" : disposition;
@@ -532,7 +545,7 @@ export async function runBuildSteps(
         result.stopReason = out.error;
       }
       if (c.onFailure === "stop") result.stopFollowingCases = true;
-      if (typed && ["context", "submission", "task"].includes(typed.code))
+      if (!local && typed && ["context", "submission", "task"].includes(typed.code))
         unsafe = unsafeContext = true;
       if (
         out.operation === "restore" ||
@@ -576,6 +589,12 @@ export async function runBuildSteps(
     };
     const execute = async (step: BuildStep, out: ConfigurationStepResult, cleanup: boolean) => {
       out.startedAt = new Date().toISOString();
+      // beginMutation advances the original page revision before the UI call,
+      // even if the action throws or rebinds the page. Preconditions do not.
+      const context = active?.operations.context;
+      const revision = context?.revision;
+      let opening = false;
+      let choiceUnavailable = false;
       try {
         if (!cleanup) checkExecutionStop(env.stopSignal);
         await publish();
@@ -724,7 +743,9 @@ export async function runBuildSteps(
               active.id = step.id;
               out.output = { platform: c.platform, mode: "reused" };
             } else {
+              opening = true;
               const operations = await env.openConfiguration(requirePlatform());
+              opening = false;
               if (operations.context.session !== env.session || operations.platform !== c.platform)
                 throw new ConfigurationOperationError(
                   "context",
@@ -1412,21 +1433,58 @@ export async function runBuildSteps(
         }
         out.outcome = "passed";
       } catch (error) {
-        // Opening may have left an unverified modal behind; never continue to another case.
+        choiceUnavailable =
+          (step.op === "set" ||
+            (step.op === "config.prepare" && step.field === "packages.huawei-agc.apiLevel")) &&
+          revision !== undefined && context?.revision === revision + 1 &&
+          error instanceof ConfigurationOperationError &&
+          error.code === "precondition" && error.disposition === "blocked" &&
+          error.diagnostic?.phase === "choice-unavailable-before-input";
+        // Only an initial, read-only open may be isolated. A pending sibling must
+        // still enter the existing collection barrier without any further input.
+        let local = false;
+        if (
+          opening && !cleanup && out === result.steps[0] && c.platform &&
+          (!(error instanceof ConfigurationOperationError) || error.code === "context") &&
+          c.onFailure !== "stop" && env.confirmHomeAfterOpenFailure &&
+          !env.stopSignal?.aborted && !uncertain && !unsafeContext &&
+          ![...ownedSubmissions.values()].some((s) => !s.terminal) &&
+          stepsSettled({ cases, buildAttempted: attempted, buildSubmitted: submitted })
+        ) {
+          try {
+            if (await env.confirmHomeAfterOpenFailure(c.platform, error)) {
+              await env.verifySource?.();
+              await inputs?.verify();
+              await env.session.verify();
+              checkTasks();
+              if (env.build?.source.tasks().some((task) => !isTerminal(task)))
+                throw new ConfigurationOperationError("task", "仍有活动任务，停止后续输入", "stop");
+              checkExecutionStop(env.stopSignal);
+              stoppedPlatforms.add(c.platform);
+              out.output = { homeVerified: true, stoppedPlatform: c.platform };
+              local = true;
+            }
+          } catch (cause) {
+            if (cause instanceof ConfigurationOperationError && cause.code === "task")
+              uncertain = true;
+            out.output = { homeVerified: false, verification: configurationErrorDetail(cause) };
+          }
+        }
         if (
           ["config.open", "builder.open", "builder.home"].includes(step.op) &&
           !(error instanceof ConfigurationOperationError)
         )
           error = new ConfigurationOperationError(
             "context",
-            step.op === "config.open"
+            local ? "本平台配置页未能确认" : step.op === "config.open"
               ? "配置页未能确认，停止后续输入"
               : "公共页面未能打开或收尾，停止后续输入",
             "stop",
             { cause: error },
           );
-        await failure(out, error);
+        await failure(out, error, local);
       } finally {
+        if (context?.revision !== revision && !choiceUnavailable) out.writeAttempted = true;
         out.finishedAt = new Date().toISOString();
         if (step.op === "restore" && original)
           out.restorationTrace = structuredClone(original.restorationTrace);

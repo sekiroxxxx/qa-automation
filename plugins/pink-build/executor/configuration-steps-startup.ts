@@ -3,7 +3,7 @@ import { createStepBuildPort } from "./build-steps-runtime.js";
 import { ConfigurationOperationError } from "./configuration-context.js";
 import { readFile, realpath, stat, mkdir, writeFile } from "node:fs/promises";
 import { type ExecutionStop, checkExecutionStop } from "./execution-stop.js";
-import { ConfigurationRunSession } from "./configuration-run-session.js";
+import { ConfigurationRunSession, stepsSettled } from "./configuration-run-session.js";
 import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 import type { Builder } from "./builder.js";
@@ -14,9 +14,11 @@ import {
   type LoadedConfigurationSteps,
 } from "./configuration-steps-contract.js";
 import { runConfigurationSteps, type ConfigurationStepCaseResult } from "./configuration-steps.js";
-import { openPink, engineSelection, resolvePinkInstallation } from "../connectors/index.js";
+import { openPink, engineSelection, resolvePinkInstallation, verifyPageUse } from "../connectors/index.js";
 import { sealPlan, valueHash, contentHash } from "./plan-integrity.js";
-import { type Options } from "./common.js";
+import { WaitTimeoutError, type Options } from "./common.js";
+import { ambiguousPanel } from "./cdp.js";
+import { builderEntryTab } from "./builder-entries.js";
 import { readForm, type FormView } from "./configuration-page.js";
 import { createResultCheckpoint, type CheckpointWriteError } from "./result-checkpoint.js";
 import { platformEntry } from "./platform-catalog.js";
@@ -278,6 +280,8 @@ export async function runConfigurationStepsFromStartup(
       ),
     );
   const before = await hashes();
+  let tasksBeforeOpen = before.tasks;
+  let unexpectedChange = false;
   const configuredEngine = await engineSelection(options.project);
   const run = new ConfigurationRunSession(stopControl);
   const stop = run.stop;
@@ -329,7 +333,8 @@ export async function runConfigurationStepsFromStartup(
       before.globalSettings === after.globalSettings &&
       before.projectSettings === after.projectSettings;
     data.engineSettingsUnchanged = engineUnchanged;
-    if (engineUnchanged && ((v2 && data.buildAttempted === true) || before.tasks === after?.tasks))
+    if (!unexpectedChange && engineUnchanged &&
+        ((v2 && data.buildAttempted === true) || before.tasks === after?.tasks))
       return true;
     data.outcome = "failed";
     warnings.push("任务文件存在非预期变化或引擎设置改变，需要核查");
@@ -381,9 +386,7 @@ export async function runConfigurationStepsFromStartup(
     run.ownBrowser({
       async close() {
         const intact = await checkProtectedFiles();
-        await connection.finish(
-          settled && intact && run.cleanup.every((entry) => entry.outcome === "passed"),
-        );
+        await connection.finish(settled && intact);
       },
     });
     const { page, identity } = connection;
@@ -597,6 +600,33 @@ export async function runConfigurationStepsFromStartup(
       evidenceKind: "runtime",
       preflight: executionPreflight,
       build: buildRuntime?.port,
+      confirmHomeAfterOpenFailure: async (platform, error) => {
+        const readFailure = error instanceof ConfigurationOperationError &&
+          error.code === "context" && error.diagnostic?.phase === "configuration-open" &&
+          (ambiguousPanel(error.cause) || error.cause instanceof WaitTimeoutError);
+        if (!readFailure && !ambiguousPanel(error)) return false;
+        const current = await hashes().catch(() => undefined);
+        unexpectedChange ||= !current || current.tasks !== tasksBeforeOpen ||
+          current.projectSettings !== before.projectSettings || current.globalSettings !== before.globalSettings;
+        if (unexpectedChange) return false;
+        const { binding } = routeFor(platform);
+        if (builder !== binding.builder) return false;
+        await verifyPageUse(page);
+        const tab = builderEntryTab(page, binding.entry);
+        if (await tab.count() !== 1 || await tab.getAttribute("aria-expanded") !== "true")
+          return false;
+        const home = await builder.discoverHome();
+        if (!home.ready || home.categoryId !== binding.home.categoryId ||
+            valueHash(home.cards) !== valueHash(binding.home.cards)) return false;
+        const controls = await builder.caseDom(readBuilderHome);
+        if (!controls.ready || controls.buttons.history.disabled !== false ||
+            (await builder.caseDom(readForm)).state !== "awaiting-dialog") return false;
+        if (await builder.caseDom((doc) =>
+          [...doc.querySelectorAll('.history-page,.pk-build-inner,[role="dialog"],.builder-application-page')]
+            .some((node) => node.getClientRects().length))) return false;
+        await buildRuntime?.poll();
+        return true;
+      },
       checkCapabilities: async (operations, steps) => {
         if (!(operations instanceof BuilderConfiguration))
           throw new Error("缺少运行时配置能力检查适配");
@@ -688,6 +718,10 @@ export async function runConfigurationStepsFromStartup(
       openConfiguration: async (platform) => {
         console.log(`[steps] 打开配置：${platform}`);
         const route = routeFor(platform);
+        // Completed builds may already have changed tasks.json. Compare the read-only
+        // open against its own starting point, never rebase the engine settings.
+        if (v2 && data.buildAttempted === true)
+          tasksBeforeOpen = await fileHash(protectedFiles.tasks);
         const previous = legacyConfiguration;
         legacyConfiguration = undefined;
         await previous?.close();
@@ -756,14 +790,7 @@ export async function runConfigurationStepsFromStartup(
       if (!result.stopped || cases.some((c) => c.stopReason?.code === "case-policy"))
         await legacyConfiguration.close();
     }
-    settled =
-      safe &&
-      !("taskMayStillBeRunning" in result && result.taskMayStillBeRunning) &&
-      cases.every(
-        (item) =>
-          !item.tasks?.some((task) => task.attempted && !task.collected) &&
-          !["context", "submission", "task"].includes(item.stopReason?.code ?? ""),
-      );
+    settled = stepsSettled(result);
   } catch (error) {
     data.fatal = error instanceof Error ? error.message : "步骤启动或收尾失败";
     data.fatalDiagnostic = configurationErrorDetail(error);
@@ -775,7 +802,9 @@ export async function runConfigurationStepsFromStartup(
     await run.finish(async (cleanup) => {
       for (const entry of cleanup)
         if (entry.outcome === "failed") {
-          warnings.push(`${entry.resource}释放失败`);
+          warnings.push(entry.code === "PINK_USAGE_UNRESOLVED"
+            ? `PinK 使用状态待核对：${entry.reason}`
+            : `${entry.resource}释放失败`);
           data.outcome = "failed";
         }
       await checkpoint.drain();

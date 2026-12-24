@@ -963,6 +963,7 @@ export class CaseForm {
         "precondition",
         `PinK 未提供可选的 API Level：${key} / ${String(target)}`,
         "blocked",
+        { diagnostic: { phase: "choice-unavailable-before-input" } },
       );
     if (key.endsWith(".appABIs") && current.kind === "array" && Array.isArray(target)) {
       const unavailable = target.find(
@@ -976,6 +977,7 @@ export class CaseForm {
           "precondition",
           `PinK 未提供可选的 ABI：${key} / ${String(unavailable)}`,
           "blocked",
+          { diagnostic: { phase: "choice-unavailable-before-input" } },
         );
     }
     const commitApi =

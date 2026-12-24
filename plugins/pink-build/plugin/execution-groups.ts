@@ -363,7 +363,8 @@ export function projectExecutionGroups(
     const row = byCase.get(unit.caseId);
     const raw = rawByCase.get(unit.caseId);
     const tasks = row?.tasks ?? [];
-    const verifiedUnit = unique && raw?.platform === unit.platform && row?.platform === unit.platform &&
+    const samePlatform = unique && raw?.platform === unit.platform && row?.platform === unit.platform;
+    const verifiedUnit = samePlatform &&
       (request.target.mode === "build"
         ? tasks.length === 1 && raw.tasks?.length === 1 && tasks[0].collected &&
           tasks[0].taskId === raw.tasks[0].taskId && tasks[0].state === "success"
@@ -382,14 +383,26 @@ export function projectExecutionGroups(
         if (check.id !== "success-card") return true;
         return verifiedUnit && checks.filter((entry) => entry.id === check.id).length === 1;
       });
-      const verified = verifiedUnit && plan?.platformId === item.platformId &&
-        plan.instanceId === item.instanceId && plan.groupId === item.groupId &&
+      const planned = plan?.platformId === item.platformId &&
+        plan.instanceId === item.instanceId && plan.groupId === item.groupId;
+      const verified = verifiedUnit && planned &&
         plan.verification?.checks.every((check) => {
           if (!check.required) return true;
           const results = checks.filter((result) => result.id === check.id);
           return results.length === 1 && results[0].status === "passed" && results[0].actual === check.expected;
         });
-      const status = failed?.status ??
+      // The platform failed before any field ran. This is not a field verdict.
+      const first = raw?.steps?.[0];
+      const openFailed = planned && samePlatform && nativeStatus === "failed" &&
+        raw.lifecycle === "finished" && raw.outcome === "failed" && !tasks.length && !raw.tasks?.length &&
+        first?.operation === "config.open" && first.trigger === "sequence" &&
+        first.outcome === "failed" && first.error?.code === "context" &&
+        row.failure?.code === "context" && row.failure.reason === first.error.reason &&
+        first.output && typeof first.output === "object" &&
+        "stoppedPlatform" in first.output && first.output.stoppedPlatform === unit.platform &&
+        "homeVerified" in first.output && first.output.homeVerified === true &&
+        raw.steps.slice(1).every((step) => step.outcome === "skipped" && !step.startedAt);
+      const status = openFailed ? "failed" : failed?.status ??
         (nativeStatus === "passed" || nativeStatus === "failed"
           ? verified ? "passed" : "unknown"
           : nativeStatus);
@@ -400,7 +413,7 @@ export function projectExecutionGroups(
           failed?.reason ??
           (status === "passed" ? undefined : row?.failure?.reason) ??
           (status === "unknown" ? "缺少该字段的执行或核验凭据" : undefined),
-        checks,
+        checks: openFailed ? [] : checks,
         nativeTasks: unit.group ? [] : tasks.map((task) => ({
           id: task.taskId, platformId: unit.platform, state: task.state || "未上报", progress: task.progress,
         })),
