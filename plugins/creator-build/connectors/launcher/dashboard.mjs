@@ -32,7 +32,7 @@ export async function dashboardRequest(input) {
     const editorAppPath = entry => {
       const file = real(entry?.file);
       if (!file) return null;
-      return isWin && /^cocoscreator.*\.exe$/i.test(path.basename(file)) ? path.dirname(file) : file;
+      return isWin && path.basename(file).toLowerCase() === 'cocoscreator.exe' ? path.dirname(file) : file;
     };
     const selectedEditor = entry => entry.version === version &&
       (same(editorAppPath(entry), appPath) || (Boolean(executable) && same(entry.file, executable)));

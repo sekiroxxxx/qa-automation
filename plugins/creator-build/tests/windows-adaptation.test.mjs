@@ -292,3 +292,66 @@ test('connectDashboard polls readDashboardOwner until the spawned process appear
     );
     assert.ok(queries >= 3, `expected polling >= 3 queries, got ${queries}`);
 });
+
+test('Windows dashboard list preserves custom Creator .exe filenames and keeps matching distinct from CocosCreator.exe', {
+    skip: process.platform !== 'win32',
+}, async t => {
+    const root = await realpath(await mkdtemp(nodePath.join(tmpdir(), 'creator-win-custom-exe-')));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const standardExe = nodePath.join(root, 'CocosCreator.exe');
+    const customExe = nodePath.join(root, 'CocosCreator-custom.exe');
+    await writeFile(standardExe, '');
+    await writeFile(customExe, '');
+    const records = [
+        { file: standardExe, version: '3.8.8', state: 'success', progress: 'finish', upgrading: false },
+        { file: customExe, version: '3.8.7', state: 'success', progress: 'finish', upgrading: false },
+    ];
+    const added = [];
+    const previousRequire = globalThis.require;
+    globalThis.require = name => ({
+        '@base/electron-base-ipc': {
+            send(channel, ...args) {
+                return {
+                    callback(cb) {
+                        if (channel === 'lib-editor:query') cb(null, records);
+                        else if (channel === 'lib-editor:add') {
+                            added.push(args[0]);
+                            cb(null, true);
+                        } else cb(new Error('unexpected channel ' + channel));
+                    },
+                };
+            },
+        },
+        fs: { realpathSync: value => value },
+        path: nodePath.win32,
+    })[name];
+    t.after(() => {
+        if (previousRequire === undefined) delete globalThis.require;
+        else globalThis.require = previousRequire;
+    });
+    const list = await dashboardRequest({ action: 'list', appPath: root, resourcesPath: root });
+    assert.deepEqual(list, [
+        { appPath: root, version: '3.8.8', ready: true },
+        { appPath: customExe, version: '3.8.7', ready: true },
+    ]);
+    const customMatch = await dashboardRequest({
+        action: 'register',
+        appPath: root,
+        executable: customExe,
+        resourcesPath: root,
+        version: '3.8.7',
+    });
+    assert.equal(customMatch.ready, true);
+    assert.deepEqual(added, []);
+    await assert.rejects(
+        dashboardRequest({
+            action: 'register',
+            appPath: root,
+            executable: standardExe,
+            resourcesPath: root,
+            version: '3.8.7',
+        }),
+        /另一份安装/,
+    );
+    assert.deepEqual(added, []);
+});

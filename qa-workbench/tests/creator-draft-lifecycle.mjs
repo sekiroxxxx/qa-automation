@@ -93,8 +93,11 @@ globalThis.window = {
 const draft = await import("../src/renderer/draftStore.ts");
 const { prepareBuildVersion } =
   await import("../src/renderer/features/automation/prepareBuildVersion.ts");
-const { useProjectCreationJournal, matchesCreationTarget } =
-  await import("../src/renderer/features/automation/projectCreation.ts");
+const {
+  useProjectCreationJournal,
+  matchesCreationTarget,
+  matchesCreatedReceipt,
+} = await import("../src/renderer/features/automation/projectCreation.ts");
 const { addBuildVersions } =
   await import("../src/domain/automation/buildTargets.ts");
 const { creationIsStale } =
@@ -551,5 +554,105 @@ test("R2/S1/S3: failed intent to sealed receipt and original preparation release
     );
     assert.equal(sends, 0);
     stop();
+  }
+});
+
+test("first-time project creation matches empty projectPath and re-read receipts without allowing mid-creation retargeting", () => {
+  const samples = [
+    {
+      name: "macOS",
+      dashboardPath: "/Applications/CocosDashboard.app",
+      creatorPath: "/Applications/Cocos/Creator/3.8.8/CocosCreator.app",
+      parentDirectory: "/Users/qa/projects",
+      createdPath: "/Users/qa/projects/creator-3-8-8",
+      receiptReadPath: "/Users/qa/projects/creator-3-8-8",
+      otherPath: "/Users/qa/projects/other",
+    },
+    {
+      name: "Windows",
+      dashboardPath: "D:\\CocosDashboard\\CocosDashboard.exe",
+      creatorPath:
+        "C:\\ProgramData\\cocos\\editors\\Creator\\3.8.8\\CocosCreator.exe",
+      parentDirectory: "D:\\creator",
+      createdPath: "D:\\creator\\creator-3-8-8",
+      receiptReadPath: "d:/creator/creator-3-8-8/",
+      otherPath: "D:\\creator\\other",
+    },
+  ];
+  for (const sample of samples) {
+    const baseTarget = {
+      launchMode: "dashboard",
+      dashboardPath: sample.dashboardPath,
+      creatorPath: sample.creatorPath,
+      version: "3.8.8",
+    };
+    const attempt = {
+      roundId: "round-1",
+      input: {
+        dashboardPath: sample.dashboardPath,
+        creatorPath: sample.creatorPath,
+        version: "3.8.8",
+        requestId: "req-1",
+        template: "hello-world",
+        parentDirectory: sample.parentDirectory,
+        projectName: "creator-3-8-8",
+      },
+      originalProjectPath: "",
+      expectedProjectPath: sample.createdPath,
+      result: {
+        requestId: "req-1",
+        status: "created",
+        creationReceiptId: "receipt-1",
+        projectPath: sample.createdPath,
+        version: "3.8.8",
+      },
+    };
+    // Empty/missing projectPath matches first-time creation
+    assert.equal(matchesCreationTarget(attempt, baseTarget), true, sample.name);
+    assert.equal(
+      matchesCreationTarget(attempt, { ...baseTarget, projectPath: "" }),
+      true,
+      sample.name,
+    );
+    // Receipt re-read matches even with originalProjectPath === ""
+    assert.equal(
+      matchesCreatedReceipt(attempt, {
+        ...baseTarget,
+        projectPath: sample.receiptReadPath,
+        creationReceiptId: "receipt-1",
+      }),
+      true,
+      sample.name,
+    );
+    // Changing to another project mid-creation must not match / overwrite
+    assert.equal(
+      matchesCreationTarget(attempt, {
+        ...baseTarget,
+        projectPath: sample.otherPath,
+      }),
+      false,
+      sample.name,
+    );
+    // Starting from a non-empty project and clearing or changing it must not match
+    const existingAttempt = {
+      ...attempt,
+      originalProjectPath: sample.createdPath,
+    };
+    assert.equal(
+      matchesCreationTarget(existingAttempt, {
+        ...baseTarget,
+        projectPath: "",
+      }),
+      false,
+      sample.name,
+    );
+    assert.equal(
+      matchesCreationTarget(existingAttempt, {
+        ...baseTarget,
+        projectPath: sample.otherPath,
+      }),
+      false,
+      sample.name,
+    );
   }
 });

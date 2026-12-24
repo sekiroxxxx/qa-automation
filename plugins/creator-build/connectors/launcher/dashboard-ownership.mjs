@@ -31,7 +31,11 @@ async function lock(hash) {
 }
 
 const digest = text => createHash('sha256').update(text).digest('hex');
-const installation = app => digest(normalizePathKey(app.executable));
+const installation = app => digest(
+  process.platform === 'win32'
+    ? normalizePathKey(app.executable.normalize())
+    : app.executable.normalize().toLowerCase(),
+);
 const journal = app => join(homedir(), '.creator-build', 'dashboard-operations', installation(app));
 const receiptName = id => digest(id) + '.receipt.json';
 

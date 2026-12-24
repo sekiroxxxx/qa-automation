@@ -89,6 +89,15 @@ export function matchesCreationTarget(
   target: BuildTarget,
 ) {
   const installation = projectInstallation(target);
+  const currentProject = String(target.projectPath ?? "");
+  const projectMatches =
+    currentProject === "" && attempt.originalProjectPath === ""
+      ? true
+      : samePath(
+          currentProject,
+          attempt.originalProjectPath,
+          pairPlatform(currentProject, attempt.originalProjectPath),
+        );
   return (
     !!installation &&
     sameInstallation(
@@ -102,11 +111,7 @@ export function matchesCreationTarget(
       pairPlatform(installation.creatorPath, attempt.input.creatorPath),
     ) &&
     installation.version === attempt.input.version &&
-    samePath(
-      String(target.projectPath ?? ""),
-      attempt.originalProjectPath,
-      pairPlatform(target.projectPath, attempt.originalProjectPath),
-    )
+    projectMatches
   );
 }
 
