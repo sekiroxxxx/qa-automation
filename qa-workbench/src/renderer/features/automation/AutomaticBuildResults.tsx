@@ -21,6 +21,19 @@ import {
 import { agcSummary } from "./BuildMaterials";
 
 import { statusLabels } from "./presentation";
+import { samePath } from "../../../shared/platformPaths.js";
+
+const sameProject = (left: string, right: string) =>
+  samePath(
+    left,
+    right,
+    left.includes("\\") ||
+      right.includes("\\") ||
+      /^[A-Za-z]:/.test(left.trim()) ||
+      /^[A-Za-z]:/.test(right.trim())
+      ? "win32"
+      : "darwin",
+  );
 
 type Platform = TargetDiscovery["platforms"][number];
 type Artifact = AutomationRecord["artifacts"][number];
@@ -106,7 +119,8 @@ export function AutomaticBuildResults({
     discovery?.reason !== reason && discovery?.reason !== holdReason
       ? discovery?.reason
       : undefined;
-  const matchedProject = !!actualProject && actualProject === projectPath;
+  const matchedProject =
+    !!actualProject && sameProject(actualProject, projectPath);
   return (
     <div className="automatic-result">
       <section className="review-group" aria-label="当前查看的版本">
@@ -131,7 +145,9 @@ export function AutomaticBuildResults({
         <details
           className="creator-project-facts"
           open={
-            !!(observedProject && observedProject !== actualProject) ||
+            !!(
+              observedProject && !sameProject(observedProject, actualProject)
+            ) ||
             !!material.path ||
             !!materialChecks.length
           }
@@ -160,12 +176,13 @@ export function AutomaticBuildResults({
                 <dd className="fullpath">{actualProject}</dd>
               </div>
             )}
-            {observedProject && observedProject !== actualProject && (
-              <div>
-                <dt>现场观察到的路径</dt>
-                <dd className="fullpath">{observedProject}</dd>
-              </div>
-            )}
+            {observedProject &&
+              !sameProject(observedProject, actualProject) && (
+                <div>
+                  <dt>现场观察到的路径</dt>
+                  <dd className="fullpath">{observedProject}</dd>
+                </div>
+              )}
             {window && (
               <div>
                 <dt>Creator 窗口</dt>

@@ -1,8 +1,9 @@
 import { constants } from "node:fs";
 import { access, mkdir, stat } from "node:fs/promises";
-import { isAbsolute, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { z } from "zod";
 import { atomicWrite, json, readJson, Serial } from "./files.js";
+import { isAbsolutePath, normalizePathKey } from "../shared/platformPaths.js";
 import {
   settingsInputSchema,
   type WorkbenchSettings,
@@ -22,7 +23,7 @@ export function distinctDirectories(paths: string[]) {
     ...new Map(
       paths.map((path) => {
         const full = resolve(path);
-        return [process.platform === "win32" ? full.toLowerCase() : full, full];
+        return [normalizePathKey(full), full];
       }),
     ).values(),
   ];
@@ -61,15 +62,24 @@ export class SettingsStore {
   async read(): Promise<WorkbenchSettings> {
     const stored = await this.stored(),
       defaults = this.defaultValues();
+    const pluginsDirectory = stored.pluginsDirectory
+      ? resolve(stored.pluginsDirectory)
+      : defaults.pluginsDirectory;
+    const outputDirectory = stored.outputDirectory
+      ? resolve(stored.outputDirectory)
+      : defaults.outputDirectory;
+    const nodePath = stored.nodePath
+      ? resolve(stored.nodePath)
+      : defaults.nodePath;
     return {
       ...defaults,
-      pluginsDirectory: stored.pluginsDirectory || defaults.pluginsDirectory,
-      outputDirectory: stored.outputDirectory || defaults.outputDirectory,
-      nodePath: stored.nodePath || defaults.nodePath,
+      pluginsDirectory,
+      outputDirectory,
+      nodePath,
       outputDirectories: distinctDirectories([
         defaults.outputDirectory,
         ...(stored.outputDirectories || []),
-        stored.outputDirectory || defaults.outputDirectory,
+        outputDirectory,
       ]),
     };
   }
@@ -77,15 +87,16 @@ export class SettingsStore {
     return this.serial.run(async () => {
       const input = settingsInputSchema.parse(value);
       if (
-        !isAbsolute(input.outputDirectory) ||
-        !isAbsolute(input.pluginsDirectory)
+        !isAbsolutePath(input.outputDirectory) ||
+        !isAbsolutePath(input.pluginsDirectory)
       )
         throw new Error("请选择完整的本机目录路径");
       if (!(await stat(input.pluginsDirectory)).isDirectory())
         throw new Error("插件位置不是目录");
       if (
         input.nodePath &&
-        (!isAbsolute(input.nodePath) || !(await stat(input.nodePath)).isFile())
+        (!isAbsolutePath(input.nodePath) ||
+          !(await stat(input.nodePath)).isFile())
       )
         throw new Error("请选择 Node.js 程序的完整路径");
       const stored = await this.stored(),

@@ -16,7 +16,11 @@ async function source() {
       {
         name: "storage-fixture",
         resolveId(id) {
-          if (id.endsWith("/qa-storage-fixture")) return "qa-storage-fixture";
+          if (
+            id === "qa-storage-fixture" ||
+            /[\\/]qa-storage-fixture$/.test(id)
+          )
+            return "qa-storage-fixture";
         },
         load(id) {
           if (id !== "qa-storage-fixture") return;

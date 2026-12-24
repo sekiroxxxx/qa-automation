@@ -29,7 +29,10 @@ function resolveAgcPath(value, projectPath) {
     if (value.startsWith('project://') && projectPath) return resolve(projectPath, value.slice('project://'.length));
     if (value.startsWith('file://')) {
         try { return fileURLToPath(value); }
-        catch { return value.slice('file://'.length); }
+        catch {
+            const raw = value.slice('file://'.length);
+            return process.platform === 'win32' && /^\/[A-Za-z]:/.test(raw) ? raw.slice(1) : raw;
+        }
     }
     return value;
 }

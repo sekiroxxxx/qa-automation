@@ -4,6 +4,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   writeFile,
   rm,
   readdir,
@@ -23,7 +24,7 @@ const fixtures = await import(
   ).href
 );
 async function fixture(t: TestContext) {
-  const root = await mkdtemp(join(tmpdir(), "host-admission-"));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "host-admission-")));
   t.after(() => rm(root, { recursive: true, force: true }));
   const options = {
     pluginsDirectory: join(root, "plugins"),

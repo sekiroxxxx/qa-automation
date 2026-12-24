@@ -83,10 +83,10 @@ export function projectCreationActions({ dataDirectory, sessions, exclusive }) {
             const { canonical, request } = record;
             const proof = await sessions.dashboardProof(canonical.dashboardPath, id);
             if (proof?.stage !== 'project-create' || proof.id !== id ||
-                proof.target.project !== canonical.projectPath || proof.target.appPath !== canonical.creatorPath ||
+                !samePath(proof.target.project, canonical.projectPath) || !sameInstallation(proof.target.appPath, canonical.creatorPath) ||
                 proof.target.version !== request.version || proof.target.template !== request.template) return record;
             const result = proof.receipt;
-            if (result?.created === true && result.project === canonical.projectPath &&
+            if (result?.created === true && samePath(result.project, canonical.projectPath) &&
                 result.directoryIdentity === await projectIdentity(canonical.projectPath)) {
                 record.status = 'created';
                 record.receipt = { ...canonical, version: request.version, template: request.template,
@@ -163,8 +163,8 @@ export function projectCreationActions({ dataDirectory, sessions, exclusive }) {
                     });
                     returned = true;
                     const directoryIdentity = await projectIdentity(canonicalPath);
-                    if (receipt.projectPath !== canonicalPath || receipt.version !== version || receipt.template !== template ||
-                        receipt.creatorPath !== selectedCreator || receipt.dashboardPath !== selectedDashboard ||
+                    if (!samePath(receipt.projectPath, canonicalPath) || receipt.version !== version || receipt.template !== template ||
+                        !sameInstallation(receipt.creatorPath, selectedCreator) || !sameInstallation(receipt.dashboardPath, selectedDashboard) ||
                         (receipt.directoryIdentity && receipt.directoryIdentity !== directoryIdentity))
                         throw new Error('Dashboard 的建项回执与请求不一致');
                     record = { ...record, status: 'created', receipt: { ...receipt, directoryIdentity, firstOpen: true } };
@@ -219,7 +219,7 @@ export function projectCreationActions({ dataDirectory, sessions, exclusive }) {
         },
         async confirmFirstOpen(id, target, status) {
             const receipt = await service.receipt(id, target);
-            if (status.state !== 'connected' || status.actualVersion !== target.version || status.projectPath !== target.projectPath)
+            if (status.state !== 'connected' || status.actualVersion !== target.version || !samePath(status.projectPath, target.projectPath))
                 throw new Error('首次接入与原始建项回执不一致');
             if (!receipt.firstOpen) return;
             const record = await read(id);

@@ -6,8 +6,11 @@ import { test } from 'node:test';
 import { previewAutomaticBuild } from '../plugin/automatic-build.mjs';
 import { projectCreationActions } from '../plugin/project-creation.mjs';
 import { dashboardRequest } from '../connectors/launcher/dashboard.mjs';
+import { connectDashboard } from '../connectors/launcher/index.mjs';
+import { projectIdentity, readProject } from '../connectors/launcher/project.mjs';
 import { quoteWindowsArg } from '../connectors/launcher/windows.mjs';
 import { describe } from '../plugin/cases.mjs';
+import buildOutputPath from '../executor/core/evidence/build-output-path.js';
 import taskEvidence from '../executor/adapters/creator3/task-evidence.js';
 import agcMaterial from '../executor/core/configuration/agc-material.js';
 
@@ -74,6 +77,7 @@ test('Windows project creation receipt matches .exe target against directory rec
             async dashboardFor() {
                 return {
                     async createProjectFromTemplate() {
+                        await mkdir(expectedProject, { recursive: true });
                         return {
                             dashboardPath: dashDir,
                             creatorPath: creatorDir,
@@ -195,4 +199,159 @@ test('quoteWindowsArg escapes spaces, quotes, trailing backslashes, and empty va
     assert.equal(quoteWindowsArg('D:\\path with space\\'), '"D:\\path with space\\\\"');
     assert.equal(quoteWindowsArg('say "hi"'), '"say \\"hi\\""');
     assert.equal(quoteWindowsArg(''), '""');
+});
+
+test('Windows projectIdentity tolerates casing/slashes and readProject strips UTF-8 BOM', {
+    skip: process.platform !== 'win32',
+}, async t => {
+    const root = await realpath(await mkdtemp(nodePath.join(tmpdir(), 'creator-win-proj-')));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    await mkdir(nodePath.join(root, 'assets'), { recursive: true });
+    await writeFile(nodePath.join(root, 'package.json'), '\uFEFF{"creator":{"version":"3.8.8"}}\n', 'utf8');
+    const idCanonical = await projectIdentity(root);
+    const idMixed = await projectIdentity(root.toLowerCase().replace(/\\/g, '/'));
+    assert.equal(idMixed, idCanonical);
+    const prepared = await readProject(root, '3.8.8');
+    assert.equal(prepared.projectFlag, '--project');
+});
+
+test('Windows agc-material malformed file:// URL fallback never produces /C:/ paths', {
+    skip: process.platform !== 'win32',
+}, () => {
+    const material = agcMaterial.selectAgcMaterial({
+        projectPath: 'D:\\creator\\388_pro',
+        legacy: { target: 'file:///C:/foo/100%/agconnect-services.json' },
+    });
+    assert.equal(material.sourcePath.startsWith('/'), false);
+    assert.match(material.sourcePath, /^C:\/foo\/100%\/agconnect-services\.json$/);
+});
+
+test('Windows build-output-path handles case-insensitive generic output scanning and returns JSON-safe numeric sizes', {
+    skip: process.platform !== 'win32',
+}, async t => {
+    const root = await realpath(await mkdtemp(nodePath.join(tmpdir(), 'creator-win-out-')));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const existingDir = nodePath.join(root, 'build', 'Custom-Out');
+    await mkdir(existingDir, { recursive: true });
+    await writeFile(nodePath.join(existingDir, 'old.txt'), 'old-content');
+    const preparedPath = nodePath.join(root, 'build', 'custom-out');
+    const baseline = buildOutputPath.captureArtifacts(root, {
+        platformId: 'unknown-platform',
+        outputPath: preparedPath,
+    }, '3.8.8');
+    await writeFile(nodePath.join(existingDir, 'new.txt'), 'fresh-output');
+    const checked = buildOutputPath.checkBuildArtifact(root, {
+        id: 'task-1',
+        state: 'success',
+        builderPlatform: 'unknown-platform',
+        outputPath: preparedPath,
+    }, baseline);
+    assert.equal(checked.status, 'passed', checked.reason);
+    assert.equal(typeof checked.size, 'number');
+    assert.doesNotThrow(() => JSON.stringify(checked));
+});
+
+test('connectDashboard polls readDashboardOwner until the spawned process appears in the process table', async t => {
+    const root = await realpath(await mkdtemp(nodePath.join(tmpdir(), 'creator-dash-poll-')));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const app = { appPath: root, resourcesPath: root, executable: nodePath.join(root, 'Dashboard.exe'), version: '2.2.2' };
+    let queries = 0;
+    const spawned = { pid: 54321, parent: process.pid };
+    const row = {
+        pid: spawned.pid,
+        parent: spawned.parent,
+        startedAt: '2026-12-23T10:00:00.000Z',
+        executablePath: app.executable,
+        command: `"${app.executable}"`,
+    };
+    const host = {
+        readApp: async () => app,
+        processes: async () => {
+            queries++;
+            return queries >= 3 ? [row] : [];
+        },
+        isExecutable: (entry, exe) => entry.executablePath === exe,
+        samePath: (a, b) => a.toLowerCase() === b.toLowerCase(),
+        ownedProcess: async owner => (owner.pid === row.pid ? row : null),
+        spawnWithCdp: async () => spawned,
+        waitForOwnedCdp: async () => 'http://127.0.0.1:9222',
+    };
+    const page = {
+        url: () => 'file:///' + nodePath.join(root, 'dashboard-render/static/html/main.html').replace(/\\/g, '/'),
+        isClosed: () => false,
+        evaluate: async () => { throw new Error('stop-after-bind'); },
+    };
+    const browser = {
+        isConnected: () => true,
+        contexts: () => [{ pages: () => [page] }],
+        close: async () => {},
+    };
+    await assert.rejects(
+        connectDashboard({ dashboardPath: app.executable, dataDirectory: root, timeoutMs: 4000 }, host, async () => browser),
+        error => !/Dashboard 在接入前退出/.test(error.message),
+    );
+    assert.ok(queries >= 3, `expected polling >= 3 queries, got ${queries}`);
+});
+
+test('Windows dashboard list preserves custom Creator .exe filenames and keeps matching distinct from CocosCreator.exe', {
+    skip: process.platform !== 'win32',
+}, async t => {
+    const root = await realpath(await mkdtemp(nodePath.join(tmpdir(), 'creator-win-custom-exe-')));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const standardExe = nodePath.join(root, 'CocosCreator.exe');
+    const customExe = nodePath.join(root, 'CocosCreator-custom.exe');
+    await writeFile(standardExe, '');
+    await writeFile(customExe, '');
+    const records = [
+        { file: standardExe, version: '3.8.8', state: 'success', progress: 'finish', upgrading: false },
+        { file: customExe, version: '3.8.7', state: 'success', progress: 'finish', upgrading: false },
+    ];
+    const added = [];
+    const previousRequire = globalThis.require;
+    globalThis.require = name => ({
+        '@base/electron-base-ipc': {
+            send(channel, ...args) {
+                return {
+                    callback(cb) {
+                        if (channel === 'lib-editor:query') cb(null, records);
+                        else if (channel === 'lib-editor:add') {
+                            added.push(args[0]);
+                            cb(null, true);
+                        } else cb(new Error('unexpected channel ' + channel));
+                    },
+                };
+            },
+        },
+        fs: { realpathSync: value => value },
+        path: nodePath.win32,
+    })[name];
+    t.after(() => {
+        if (previousRequire === undefined) delete globalThis.require;
+        else globalThis.require = previousRequire;
+    });
+    const list = await dashboardRequest({ action: 'list', appPath: root, resourcesPath: root });
+    assert.deepEqual(list, [
+        { appPath: root, version: '3.8.8', ready: true },
+        { appPath: customExe, version: '3.8.7', ready: true },
+    ]);
+    const customMatch = await dashboardRequest({
+        action: 'register',
+        appPath: root,
+        executable: customExe,
+        resourcesPath: root,
+        version: '3.8.7',
+    });
+    assert.equal(customMatch.ready, true);
+    assert.deepEqual(added, []);
+    await assert.rejects(
+        dashboardRequest({
+            action: 'register',
+            appPath: root,
+            executable: standardExe,
+            resourcesPath: root,
+            version: '3.8.7',
+        }),
+        /另一份安装/,
+    );
+    assert.deepEqual(added, []);
 });

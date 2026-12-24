@@ -1,4 +1,5 @@
-import { writeJson } from '../shared/json.mjs';
+import { safeRemove, withWindowsRetry, writeJson } from '../shared/json.mjs';
+import { samePath } from '../shared/platform-paths.mjs';
 import { verifyLive } from '../executor/application/task-uses.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { collectEvidence } from './diagnostics.mjs';
@@ -18,28 +19,31 @@ async function snapshotEntry(directory, project, row, relativePath, file) {
         throw new Error('入口文件核验不属于本组原生任务');
     const source = join(row.task.outputPath, file);
     paths.assertProjectOutput(project, dirname(source), { mustExist: true });
-    if (source !== check.path) throw new Error('入口文件与本组任务目录不匹配');
+    if (!samePath(source, check.path)) throw new Error('入口文件与本组任务目录不匹配');
     const destination = join(directory, relativePath), temporary = destination + '.' + randomUUID() + '.tmp';
     await mkdir(dirname(destination), { recursive: true });
-    const handle = await open(check.path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const handle = await open(check.path, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
     const hash = createHash('sha256');
     let size = 0;
     try {
-        const before = await handle.stat();
-        if (!before.isFile() || before.size !== check.size || !before.size) throw new Error('入口文件核对后已变化');
+        const before = await handle.stat({ bigint: true });
+        if (!before.isFile() || Number(before.size) !== check.size || !before.size) throw new Error('入口文件核对后已变化');
         const meter = new Transform({ transform(chunk, encoding, callback) {
             size += chunk.length; hash.update(chunk); callback(null, chunk);
         } });
         await pipeline(handle.createReadStream(), meter, createWriteStream(temporary, { flags: 'wx' }));
-        const after = await lstat(check.path);
-        if (size !== check.size || after.ino !== before.ino || after.dev !== before.dev || after.mtimeMs !== before.mtimeMs)
+        const after = await lstat(check.path, { bigint: true });
+        if (after.isSymbolicLink() || size !== check.size || after.ino !== before.ino || after.dev !== before.dev || after.mtimeNs !== before.mtimeNs)
             throw new Error('采集期间入口文件已变化');
         const sha256 = hash.digest('hex');
         if (check.sha256 !== undefined && check.sha256 !== sha256)
             throw new Error('入口文件内容与本组原生任务核验时的摘要不一致');
-        await rename(temporary, destination);
+        await withWindowsRetry(() => rename(temporary, destination));
         return { path: relativePath, originalPath: check.path, size, sha256 };
-    } finally { await handle.close(); await rm(temporary, { force: true }); }
+    } finally {
+        await handle.close().catch(() => {});
+        await safeRemove(temporary).catch(() => {});
+    }
 }
 
 function groupProgress(task, group, progress) {

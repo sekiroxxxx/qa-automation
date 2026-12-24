@@ -4,6 +4,14 @@ import type { SetupActionResult } from "@qa/automation-contracts";
 import type { BuildTarget } from "./buildStudioModel";
 import { targetFingerprint } from "../../../domain/automation/targetDrafts";
 import { message } from "./presentation";
+import { sameInstallation, samePath } from "../../../shared/platformPaths.js";
+
+const pairPlatform = (left: unknown, right: unknown) => {
+  const isWin = (value: unknown) =>
+    typeof value === "string" &&
+    (value.includes("\\") || /^[A-Za-z]:/.test(value.trim()));
+  return isWin(left) || isWin(right) ? "win32" : "darwin";
+};
 
 const field = z.string().min(1);
 const templateSchema = z.enum(["hello-world", "gi"]);
@@ -81,11 +89,29 @@ export function matchesCreationTarget(
   target: BuildTarget,
 ) {
   const installation = projectInstallation(target);
+  const currentProject = String(target.projectPath ?? "");
+  const projectMatches =
+    currentProject === "" && attempt.originalProjectPath === ""
+      ? true
+      : samePath(
+          currentProject,
+          attempt.originalProjectPath,
+          pairPlatform(currentProject, attempt.originalProjectPath),
+        );
   return (
-    installation?.dashboardPath === attempt.input.dashboardPath &&
-    installation.creatorPath === attempt.input.creatorPath &&
+    !!installation &&
+    sameInstallation(
+      installation.dashboardPath,
+      attempt.input.dashboardPath,
+      pairPlatform(installation.dashboardPath, attempt.input.dashboardPath),
+    ) &&
+    sameInstallation(
+      installation.creatorPath,
+      attempt.input.creatorPath,
+      pairPlatform(installation.creatorPath, attempt.input.creatorPath),
+    ) &&
     installation.version === attempt.input.version &&
-    String(target.projectPath ?? "") === attempt.originalProjectPath
+    projectMatches
   );
 }
 
@@ -97,7 +123,11 @@ export function matchesCreatedReceipt(
   return (
     result.status === "created" &&
     result.creationReceiptId === target.creationReceiptId &&
-    result.projectPath === target.projectPath &&
+    samePath(
+      result.projectPath,
+      target.projectPath,
+      pairPlatform(result.projectPath, target.projectPath),
+    ) &&
     matchesCreationTarget(attempt, {
       ...target,
       projectPath: attempt.originalProjectPath,
@@ -208,7 +238,14 @@ export function useProjectCreationJournal(storage: string, ownerId: string) {
           if (
             stored.result.creationReceiptId !==
               attempt.result.creationReceiptId ||
-            stored.result.projectPath !== attempt.result.projectPath
+            !samePath(
+              stored.result.projectPath,
+              attempt.result.projectPath,
+              pairPlatform(
+                stored.result.projectPath,
+                attempt.result.projectPath,
+              ),
+            )
           )
             throw new Error("建项回执与原结果不一致，保留原记录。");
         }

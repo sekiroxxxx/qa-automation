@@ -4,6 +4,7 @@ import { lstat, readFile, realpath } from 'node:fs/promises';
 import fields from './core/configuration/case-fields.js';
 import { inspectControllerProcess, processes } from '../connectors/launcher/host.mjs';
 import { projectIdentity } from '../connectors/launcher/project.mjs';
+import { samePath } from '../shared/platform-paths.mjs';
 import digest from './core/content-digest.js';
 import { isDeepStrictEqual } from 'node:util';
 import history from './core/evidence/history-checks.js';
@@ -47,7 +48,7 @@ function savedTasks(session, count) {
 
 async function agcMatches(project, write) {
     const destination = join(project, 'settings', 'agconnect-services.json');
-    if (await realpath(destination) !== destination || !(await lstat(destination)).isFile()) return false;
+    if (!samePath(await realpath(destination), destination) || !(await lstat(destination)).isFile()) return false;
     return createHash('sha256').update(await readFile(destination)).digest('hex') === write.sha256;
 }
 
@@ -62,7 +63,7 @@ async function checkConfiguration(session, audit, closed) {
     const { builder } = await modern.openBuilder(session, { existingOnly: true, until: Date.now() + 3000 });
     if (write.kind === 'agc') {
         const state = await builder.readAgcConfig(write.platformId);
-        return state?.valid === true && state.path === join(session.project, 'settings', 'agconnect-services.json') &&
+        return state?.valid === true && samePath(state.path, join(session.project, 'settings', 'agconnect-services.json')) &&
             await agcMatches(session.project, write) ? 'safe' : 'unknown';
     }
     if (!['fields','restore'].includes(write.kind) || !write.keys?.length) return 'unknown';
@@ -75,7 +76,7 @@ async function checkConfiguration(session, audit, closed) {
 // A missing audit is not equivalent to an empty task list.
 export async function checkRecovery(session, audit, closed) {
     const { identity, stage } = audit;
-    if (identity?.creatorVersion !== session.version || identity?.projectPath !== session.project) return 'unknown';
+    if (identity?.creatorVersion !== session.version || !samePath(identity?.projectPath, session.project)) return 'unknown';
     if (stage === 'idle' && audit.native) {
         if (!closed && !history.queueIsIdle(await readSessionQueue(session))) return 'unknown';
         return savedTasks(session, 1).idle ? 'safe' : 'unknown';
@@ -173,7 +174,7 @@ export async function checkHistorical(row, current, outputDirectory, list = proc
     if (present) return 'unknown';
     if (audit?.configurationPending) {
         if (stage !== 'configuration' || source.dispatch !== 'not-submitted' ||
-            audit.identity?.projectPath !== projectPath || audit.identity?.creatorVersion !== version) return 'unknown';
+            !samePath(audit.identity?.projectPath, projectPath) || audit.identity?.creatorVersion !== version) return 'unknown';
         return checkConfiguration({ project: projectPath, version }, audit, true);
     }
     if (['builder-opening','handoff','close','android-tools'].includes(stage) ||
@@ -185,7 +186,7 @@ export async function checkHistorical(row, current, outputDirectory, list = proc
     const admission = JSON.parse(await readFile(join(outputDirectory, source.taskId, 'admission.json'), 'utf8'));
     if (admission.taskId !== source.taskId || admission.requestId !== source.requestId ||
         !((admission.targets ?? [{ target: admission.target }]).some(({ targetItemId, target }) =>
-            targetItemId === source.targetItemId && target?.projectPath === projectPath && target.version === version)))
+            targetItemId === source.targetItemId && samePath(target?.projectPath, projectPath) && target.version === version)))
         return 'unknown';
     const read = async name => JSON.parse(await readFile(join(directory, name + '.json'), 'utf8'));
     const [intent, receipt] = await Promise.all([read('intent'), read('receipt')]);

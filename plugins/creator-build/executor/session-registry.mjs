@@ -1,9 +1,27 @@
 import { pathKey, separate } from './lifecycle.mjs';
+import { isAbsolutePath, sameInstallation, samePath } from '../shared/platform-paths.mjs';
 import { randomUUID } from 'node:crypto';
-import { isAbsolute, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
 const projectKey = path => pathKey(path) ?? path?.normalize().toLowerCase();
+const sameTarget = (left, right) => {
+    if (!left || !right) return false;
+    return left.launchMode === right.launchMode &&
+        left.version === right.version &&
+        left.creationReceiptId === right.creationReceiptId &&
+        left.template === right.template &&
+        samePath(left.projectPath, right.projectPath) &&
+        sameInstallation(left.creatorPath, right.creatorPath) &&
+        (left.dashboardPath === undefined && right.dashboardPath === undefined ||
+            sameInstallation(left.dashboardPath, right.dashboardPath));
+};
+const sameReservation = (left, right) =>
+    left.targetItemId === right.targetItemId &&
+    left.retainAfterBuild === right.retainAfterBuild &&
+    left.defaultRetain === right.defaultRetain &&
+    left.creationRequestId === right.creationRequestId &&
+    sameTarget(left.target, right.target);
 
 function requireId(value, field) {
     if (typeof value !== 'string' || !value.trim()) throw new Error('缺少有效的 ' + field);
@@ -16,7 +34,7 @@ function targetIdentity(target) {
     const { launchMode, version, creatorPath, dashboardPath, projectPath, creationReceiptId } = target;
     if (!['direct', 'dashboard'].includes(launchMode)) throw new Error('启动方式无效');
     function path(value) {
-        if (typeof value !== 'string' || !isAbsolute(value)) throw new Error('使用登记需要目标绝对路径');
+        if (typeof value !== 'string' || !isAbsolutePath(value)) throw new Error('使用登记需要目标绝对路径');
         return resolve(value);
     }
     return { launchMode, version: requireId(version, 'version'), creatorPath: path(creatorPath),
@@ -96,12 +114,13 @@ export class SessionRegistry {
         if (!Array.isArray(targets) || !targets.length) throw new Error('任务需要至少一个使用目标');
         const items = targets.map(item => reservation(item, targets.length === 1));
         if (new Set(items.map(item => item.targetItemId)).size !== items.length) throw new Error('任务目标项重复');
-        if (confirmation && confirmation.rows.some(row => !isDeepStrictEqual(row.target,
+        if (confirmation && confirmation.rows.some(row => !sameTarget(row.target,
             items.find(item => item.targetItemId === row.owner.targetItemId)?.target)))
             throw new Error('登记目标与确认引用不一致');
         const prior = this.#requests.get(requestId);
         if (prior || this.#tasks.has(taskId)) {
-            if (!prior || prior.taskId !== taskId || prior.previewId !== previewId || !isDeepStrictEqual(items, prior.items))
+            if (!prior || prior.taskId !== taskId || prior.previewId !== previewId ||
+                items.length !== prior.items.length || items.some((item, i) => !sameReservation(item, prior.items[i])))
                 throw new Error('任务或请求号已用于不同的目标登记');
             return [...prior.rows.values()].map(snapshot);
         }
@@ -203,7 +222,7 @@ export class SessionRegistry {
         if (!row || row.status !== 'ready' || row.releaseRequested) return [];
         const { targetItemId, bindingRev, requestId } = row.owner;
         if (!targets.some(item => item.targetItemId === targetItemId && item.bindingRev === bindingRev &&
-            isDeepStrictEqual(targetIdentity(item.target), row.target))) return [];
+            sameTarget(targetIdentity(item.target), row.target))) return [];
         return [{ targetItemId, preparationRequestId: requestId, sessionId: row.sessionId, referenceId: row.referenceId }];
     }
 
@@ -281,7 +300,7 @@ export class SessionRegistry {
                 throw new Error('建项回执并非本次登记的创建请求');
             delete actual.creationReceiptId;
         }
-        if (!isDeepStrictEqual(expected, actual) || (target.template && row.target.template !== target.template))
+        if (!sameTarget(expected, actual) || (target.template && row.target.template !== target.template))
             throw new Error('实际接入目标与已登记目标不一致');
         const usage = this.beginTaskTarget(row);
         row.dispatched = true;
@@ -291,7 +310,7 @@ export class SessionRegistry {
     #instance(session, target) {
         const status = session.status();
         if (status.state !== 'connected' || status.actualVersion !== target.version ||
-            status.projectPath !== target.projectPath || (status.processState && status.processState !== 'running'))
+            !samePath(status.projectPath, target.projectPath) || (status.processState && status.processState !== 'running'))
             throw new Error('现场尚未核实版本和工程');
         return this.#recordInstance(session, target, status);
     }
@@ -300,7 +319,7 @@ export class SessionRegistry {
     // readiness. This never verifies access to the editor or its Builder.
     #ownedInstance(session, target) {
         const status = session.status();
-        if (!Number.isSafeInteger(status.pid) || status.pid <= 0 || status.projectPath !== target.projectPath ||
+        if (!Number.isSafeInteger(status.pid) || status.pid <= 0 || !samePath(status.projectPath, target.projectPath) ||
             ['closed', 'handed-off', 'unbound'].includes(status.state) || status.processState === 'closed' ||
             (status.actualVersion !== undefined && status.actualVersion !== target.version))
             throw new Error('原进程身份已失效或与目标不一致');
@@ -313,7 +332,7 @@ export class SessionRegistry {
             instance = { sessionId: randomUUID(), projectPath: target.projectPath, version: target.version, pid: status.pid };
             this.#instances.set(session, instance);
         }
-        if (instance.projectPath !== target.projectPath || instance.version !== target.version || instance.pid !== status.pid)
+        if (!samePath(instance.projectPath, target.projectPath) || instance.version !== target.version || instance.pid !== status.pid)
             throw new Error('现场身份发生变化');
         return instance;
     }
@@ -349,7 +368,7 @@ export class SessionRegistry {
         const target = targetIdentity(input.target);
         const existing = this.#preparations.get(owner.requestId);
         if (existing) {
-            if (!isDeepStrictEqual(existing.owner, owner) || !isDeepStrictEqual(existing.target, target) ||
+            if (!isDeepStrictEqual(existing.owner, owner) || !sameTarget(existing.target, target) ||
                 existing.retain !== (input.retain === true))
                 throw new Error('取例请求号与原目标冲突');
             return preparationSnapshot(existing);
@@ -358,12 +377,12 @@ export class SessionRegistry {
         const key = JSON.stringify([owner.draftId, owner.targetItemId]);
         const binding = this.#bindings.get(key);
         if (binding && (binding.owner.bindingRev > owner.bindingRev ||
-            (binding.owner.bindingRev === owner.bindingRev && !isDeepStrictEqual(binding.target, target))))
+            (binding.owner.bindingRev === owner.bindingRev && !sameTarget(binding.target, target))))
             throw new Error('取例请求的目标关联已过期或有冲突');
         if (binding?.status === 'instance') binding.status = 'released';
         const previous = this.#lastReady.get(owner.draftId);
         if (previous && (previous.owner.targetItemId !== owner.targetItemId ||
-            previous.owner.bindingRev !== owner.bindingRev || !isDeepStrictEqual(previous.target, target))) {
+            previous.owner.bindingRev !== owner.bindingRev || !sameTarget(previous.target, target))) {
             if (!previous.retain) releasePreparation(previous);
             this.#lastReady.delete(owner.draftId);
         }
@@ -402,7 +421,7 @@ export class SessionRegistry {
         const row = this.#preparations.get(requestId);
         if (!row) return false;
         if (row.status !== 'preparing' || row.owner.targetItemId !== targetItemId ||
-            !isDeepStrictEqual(row.target, targetIdentity(target))) throw new Error('取例请求已处理或目标不一致');
+            !sameTarget(row.target, targetIdentity(target))) throw new Error('取例请求已处理或目标不一致');
         return true;
     }
 
@@ -412,7 +431,7 @@ export class SessionRegistry {
         const owner = preparationOwner(input);
         const row = this.#preparations.get(owner.requestId);
         if (!row || !isDeepStrictEqual(row.owner, owner) ||
-            (input.target && !isDeepStrictEqual(row.target, targetIdentity(input.target)))) throw new Error('取例请求归属不一致');
+            (input.target && !sameTarget(row.target, targetIdentity(input.target)))) throw new Error('取例请求归属不一致');
         if (row.status !== 'preparing') return preparationSnapshot(row);
         if (!session) {
             row.status = 'failed';
@@ -445,7 +464,7 @@ export class SessionRegistry {
         const row = this.#preparations.get(owner.requestId);
         const key = JSON.stringify([owner.draftId, owner.targetItemId]);
         if (!session || !row || row.managementInvalid || row !== this.#bindings.get(key) || !isDeepStrictEqual(row.owner, owner) ||
-            row.status !== 'failed' || !isDeepStrictEqual(row.target, targetIdentity(input.target))) return;
+            row.status !== 'failed' || !sameTarget(row.target, targetIdentity(input.target))) return;
         const { sessionId } = this.#ownedInstance(session, row.target);
         Object.assign(row, { status: 'instance', managementOnly: true, sessionId, referenceId: randomUUID(), observedAt: new Date().toISOString() });
         return preparationSnapshot(row);
@@ -511,7 +530,7 @@ export class SessionRegistry {
                 (targetUses !== undefined && !Array.isArray(targetUses))) return 'pending';
             for (const row of entry.rows) {
                 const usage = batch.rows.get(row.owner.targetItemId);
-                if (!usage || !isDeepStrictEqual(usage.target, row.target)) return 'pending';
+                if (!usage || !sameTarget(usage.target, row.target)) return 'pending';
                 // Publication can fail *after* in-memory registration. A rolled
                 // back row cannot prove acceptance without the original receipt.
                 if (targetUses !== undefined || usage.status === 'released') {

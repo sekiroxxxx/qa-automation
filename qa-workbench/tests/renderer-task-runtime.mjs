@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, writeFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, writeFile, rm } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -443,7 +443,9 @@ for (const lost of ["host", "renderer"]) {
       lost +
       " response, one plugin submission only",
     async (t) => {
-      const root = await mkdtemp(join(tmpdir(), "qa-renderer-start-"));
+      const root = await realpath(
+        await mkdtemp(join(tmpdir(), "qa-renderer-start-")),
+      );
       t.after(() => rm(root, { recursive: true, force: true }));
       const f = fixture(),
         dir = join(root, "plugins", "sample");

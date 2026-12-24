@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { mkdtemp, mkdir, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { CreatorSessions } from '../executor/session.mjs';
 import { createPlugin } from '../plugin/index.mjs';
 
-const target = name => ({ launchMode: 'direct', version: '3.8.8', creatorPath: '/test/Creator.app', projectPath: '/' + name });
+const target = name => ({ launchMode: 'direct', version: '3.8.8', creatorPath: resolve('/test/Creator.app'), projectPath: resolve('/' + name) });
 const safe = { automationOwned: true, humanEditing: false, loginPending: false, safeToClose: true, reasons: [] };
 const stop = { taskId: 'T', requestId: 'start' };
 const key = targetItemId => ({ ...stop, targetItemId });

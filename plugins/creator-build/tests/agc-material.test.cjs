@@ -26,7 +26,7 @@ test('AGC import rebinds the explicit Android package; later invalidation must n
     await writeFile(sourcePath, '{}');
     const key = 'packages.android.packageName', id = 'field-package:android:packageName', target = 'com.example.explicit';
     const platform = { categoryId: 'native', platformId: 'huawei-agc' };
-    const identity = { adapter: 'creator3', creatorVersion: '3.8.8', os: 'darwin', builderUiVersion: 'test',
+    const identity = { adapter: 'creator3', creatorVersion: '3.8.8', os: process.platform, builderUiVersion: 'test',
         builderWebVersion: 'test', projectPath };
     const plan = freezePlan({ identity, mode: 'build', scope: [platform], cases: [{
         id: 'agc', platform, intent: { steps: [{ purpose: key, target }], agcMaterial: { sourcePath } },
