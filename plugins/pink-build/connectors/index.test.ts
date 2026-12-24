@@ -387,6 +387,24 @@ test("attach-only, occupied ports, a running product and cancellation never fall
   assert.equal(state.connections, 0);
 });
 
+test("an unreadable PinK process blocks launch but not a verified port owner", async (t) => {
+  const { target, state, pid, executable } = await fixture(t);
+  t.mock.method(pinkHost, "mainProcesses", async () => [
+    { ProcessId: 999, ExecutablePath: null },
+    ...(state.running ? [{ ProcessId: pid, ExecutablePath: executable }] : []),
+  ]);
+  state.running = false;
+  state.owner = undefined;
+  await assert.rejects(openPink(target), /无法读取.*999/);
+  state.owner = 999;
+  await assert.rejects(openPink(target), /无法读取.*999/);
+  state.running = true;
+  state.owner = pid;
+  await (await openPink(target)).finish(true);
+  assert.equal(state.launches, 0);
+  assert.equal(state.connections, 1);
+});
+
 test("reject invalid inputs before probing the host", async (t) => {
   const { target, executable } = await fixture(t);
   const probe = t.mock.method(pinkHost, "mainProcesses", async () =>

@@ -1,5 +1,6 @@
 import type { Page } from "playwright-core";
 import { Builder } from "./builder.js";
+import { waitForPanel } from "./cdp.js";
 import { readForm } from "./configuration-page.js";
 import { WaitTimeoutError, waitFor } from "./common.js";
 import { ConfigurationOperationError, type ExecutionContext } from "./configuration-context.js";
@@ -214,7 +215,10 @@ export async function discoverBuilderRoutes(
     };
     // Own the connection immediately, including when a later readiness check fails.
     await register(binding);
-    if ((await builder.caseDom(readForm)).state !== "awaiting-dialog")
+    const view = await waitForPanel(
+      "检查构建入口配置页", () => builder.caseDom(readForm), Math.min(timeoutMs, 10_000), signal,
+    );
+    if (view.state !== "awaiting-dialog")
       throw new ConfigurationOperationError(
         "context",
         "构建入口中存在未归属配置页，保留原页面",
@@ -226,7 +230,7 @@ export async function discoverBuilderRoutes(
     await builder.home(() => session.verify());
     let previous = "";
     try {
-      binding.home = await waitFor(
+      binding.home = await waitForPanel(
         "当前构建入口的平台首页",
         async () => {
           const home = await builder.discoverHome();

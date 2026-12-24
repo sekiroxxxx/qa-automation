@@ -282,6 +282,26 @@ test("ambiguous active frames fail with readiness evidence before installation",
   assert.equal(f.clicks(), 0);
 });
 
+test("home waits through a double mount and a lingering history page without replaying back", async (t) => {
+  const f = await fixture(t);
+  const doc = f.active();
+  doc.history = true;
+  const query = doc.querySelectorAll;
+  const visible = { getClientRects: () => [{}] };
+  const host = { shadowRoot: { querySelector: () => visible } };
+  let reads = 0;
+  f.afterNextInput(() => {
+    doc.querySelectorAll = (selector) => {
+      if (selector === "div" && ++reads === 1) return [host, host];
+      if (selector === ".history-page" && reads === 2) return [visible];
+      return query(selector);
+    };
+  });
+  await f.builder.home();
+  assert.ok(reads >= 3);
+  assert.equal(f.clicks(), 1);
+});
+
 test("late empty history uses the current panel and waits through a double mount", async (t) => {
   const f = await fixture(t);
   await f.builder.installProbe();

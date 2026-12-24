@@ -1,5 +1,5 @@
 import type { Page } from "playwright-core";
-import { builderDocument, Cdp } from "./cdp.js";
+import { builderDocument, Cdp, waitForPanel } from "./cdp.js";
 import { randomUUID } from "node:crypto";
 import { readHistory, readTaskBatch, readSuccessCard, type HistoryView } from "./history-page.js";
 import { readForm, type FormView } from "./configuration-page.js";
@@ -218,7 +218,7 @@ export class Builder {
   async waitForReady(phase: string, signal = this.signal): Promise<void> {
     let frame: Awaited<ReturnType<Builder["frameState"]>> | undefined;
     try {
-      await waitFor(
+      await waitForPanel(
         "Builder 内部 UI 容器加载",
         async () => {
           const host = this.page.locator(`iframe[name="${this.hostName}"]`);
@@ -505,16 +505,18 @@ export class Builder {
     cardTarget?: string[] | PlatformCardTarget,
   ): Promise<number> {
     let previousPoint: { x: number; y: number } | undefined;
-    const point = await waitFor(
+    const point = await waitForPanel(
       `可点击的 ${label}`,
       async () => {
+        const last = previousPoint;
+        previousPoint = undefined;
         const current = await this.point(kind, label, uiLabel, choiceLabel, safeEdges, cardTarget);
         if (kind !== "platform") return current ?? undefined;
         const stable =
           current &&
-          previousPoint &&
-          Math.abs(current.x - previousPoint.x) < 1 &&
-          Math.abs(current.y - previousPoint.y) < 1;
+          last &&
+          Math.abs(current.x - last.x) < 1 &&
+          Math.abs(current.y - last.y) < 1;
         previousPoint = current ?? undefined;
         return stable ? current : undefined;
       },
@@ -1102,10 +1104,27 @@ export class Builder {
   }
 
   async home(beforeInput?: () => Promise<void>): Promise<void> {
-    const verify = () => this.verifyNavigation(beforeInput);
-    await verify();
-    if (await this.point("button", "编译与打包结果"))
-      await this.click("button", "编译与打包结果", undefined, undefined, verify);
+    await beforeInput?.();
+    const back = await waitForPanel(
+      "定位构建记录返回按钮",
+      async () => {
+        await this.verifyNavigation();
+        return this.point("button", "编译与打包结果");
+      },
+      10_000,
+      this.signal,
+    );
+    if (!back) return;
+    // After resolving coordinates never wait through a panel replacement.
+    await this.click("button", "编译与打包结果", undefined, undefined, () =>
+      this.verifyNavigation(beforeInput),
+    );
+    await waitForPanel(
+      "构建记录关闭并返回首页",
+      async () => (await this.onHomePage()) || undefined,
+      10_000,
+      this.signal,
+    );
   }
 
   async historySnapshot(readOnly = false): Promise<TaskSnapshot> {
@@ -1328,19 +1347,17 @@ export class Builder {
   async configurationPage(observeState?: (state: FormView["state"]) => void): Promise<FormView> {
     let previous = "";
     let stableAt = Date.now();
-    return waitFor(
+    return waitForPanel(
       "配置页字段加载稳定（允许校验提示和禁用的构建按钮）",
       async () => {
+        const last = previous;
+        previous = "";
         const view = await this.cdp.dom(readForm);
         observeState?.(view.state);
         if (view.state === "no-options") throw new Error("配置加载失败：该平台暂无可配置参数");
-        if (view.state !== "form") {
-          previous = "";
-          return undefined;
-        }
-        const signature = JSON.stringify(view);
-        if (signature !== previous) {
-          previous = signature;
+        if (view.state !== "form") return undefined;
+        previous = JSON.stringify(view);
+        if (previous !== last) {
           stableAt = Date.now();
           return undefined;
         }
@@ -1490,7 +1507,7 @@ export class Builder {
         onState?.(entry);
       }
     };
-    return waitFor(
+    return waitForPanel(
       "配置及构建按钮就绪",
       async () => {
         try {
@@ -1640,7 +1657,9 @@ export class Builder {
   }
 
   async closeConfiguration(beforeInput?: () => Promise<void>): Promise<void> {
-    if (!beforeInput && !(await this.point("close", "Close"))) {
+    if (!beforeInput && !(await waitForPanel(
+      "定位配置页关闭按钮", () => this.point("close", "Close"), 10_000, this.signal,
+    ))) {
       this.configurationGenerationValue++;
       return;
     }
@@ -1649,7 +1668,7 @@ export class Builder {
     } finally {
       this.configurationGenerationValue++;
     }
-    await waitFor(
+    await waitForPanel(
       "关闭配置弹窗",
       () =>
         this.cdp.dom((document) =>
@@ -1831,7 +1850,7 @@ export class Builder {
     let last = "";
     let stableSince = Date.now();
     let missingField: string | undefined;
-    return waitFor(
+    return waitForPanel(
       "专属选项基准就绪",
       async () => {
         const snapshot = await this.cdp.dom((document, fields) => {
@@ -1933,7 +1952,7 @@ export class Builder {
 
   async assertSpecialHidden(fields: SpecialField[]): Promise<void> {
     if (!fields.length) return;
-    await waitFor(
+    await waitForPanel(
       "条件控件隐藏",
       async () => {
         const hidden = await this.cdp.dom(
@@ -1978,7 +1997,7 @@ export class Builder {
   }> {
     let last = "";
     let stableSince = Date.now();
-    return waitFor(
+    return waitForPanel(
       "WebGPU预览提示联动",
       async () => {
         const snapshot = await this.cdp.dom((document, enabled) => {
@@ -2067,15 +2086,22 @@ export class Builder {
       : undefined;
   }
 
-  async showHistory(): Promise<void> {
-    const home = await this.cdp.dom(
+  private onHomePage() {
+    return this.cdp.dom(
       (document, labels) =>
+        ![".history-page", ".pk-build-inner"].some((selector) =>
+          [...document.querySelectorAll(selector)].some((element) => element.getClientRects().length),
+        ) &&
         Array.from(document.querySelectorAll<HTMLButtonElement>("button")).some(
           (button) =>
             button.getClientRects().length > 0 && labels.includes(button.innerText.trim()),
         ),
       builderUiLabels("button", "查看构建记录"),
     );
+  }
+
+  async showHistory(): Promise<void> {
+    const home = await waitForPanel("检查构建首页", () => this.onHomePage(), 10_000, this.signal);
     if (home) await this.click("button", "查看构建记录");
   }
 
@@ -2120,7 +2146,7 @@ export class Builder {
     await this.showHistory();
     const at = task.groupCreatedAt ?? task.createdAt;
     if (at === undefined) throw new Error("本次任务缺少批次时间，无法复核 UI");
-    const batch = await waitFor(
+    const batch = await waitForPanel(
       "本次唯一记录批次",
       () => this.cdp.dom(readTaskBatch, at, task.id),
       15_000,
@@ -2161,7 +2187,7 @@ export class Builder {
   }
 
   private async assertCaseKeyboardFocus(selector: string, descendants = false): Promise<void> {
-    await waitFor(
+    await waitForPanel(
       "构建配置控件取得键盘焦点（未发送按键）",
       async () => {
         const outer = await this.page.evaluate(

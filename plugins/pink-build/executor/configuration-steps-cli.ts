@@ -1,4 +1,5 @@
 import { defaultPinkDebugPort } from "../connectors/index.js";
+import { existsSync, realpathSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 import { readRunConfiguration } from "./offline-plan.js";
@@ -193,7 +194,12 @@ export async function runConfigurationStepsCli(args: string[]) {
     stop?.dispose();
   }
 }
-if (import.meta.main)
+
+const entry = process.argv[1];
+if (
+  import.meta.main ??
+  (entry && existsSync(entry) && realpathSync(entry) === import.meta.filename)
+)
   runConfigurationStepsCli(process.argv.slice(2)).catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : "步骤文件加载失败");
     process.exitCode = 2;

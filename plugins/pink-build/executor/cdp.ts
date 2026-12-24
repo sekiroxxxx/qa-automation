@@ -1,4 +1,30 @@
-import { errorMessage } from "./common.js";
+import { errorMessage, waitFor, WaitTimeoutError } from "./common.js";
+
+// Retry only reads. CDP may include the Error prefix and the renderer stack.
+export async function waitForPanel<T>(
+  description: string,
+  read: () => Promise<T | undefined>,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<T> {
+  let ambiguity: unknown;
+  const poll = async () => {
+    ambiguity = undefined;
+    try {
+      return await read();
+    } catch (error) {
+      if (!/^(?:Error: )?可见 Builder 面板不唯一(?:\r?\n\s+at\b|$)/.test(errorMessage(error)))
+        throw error;
+      ambiguity = error;
+      return undefined;
+    }
+  };
+  return waitFor(description, poll, timeoutMs, signal).catch((error: unknown) => {
+    // A still ambiguous page is not a failed card assertion.
+    if (ambiguity && error instanceof WaitTimeoutError && !signal.aborted) throw ambiguity;
+    throw error;
+  });
+}
 
 // Serialized with the CDP callbacks. Current PinK keeps inactive panels mounted.
 // Scope only the DOM reads to the visible Builder root. Window events and
@@ -21,7 +47,10 @@ export function builderDocument(doc: Document): Document {
   }
   return new Proxy(doc, {
     get(target, key) {
-      if (key === "querySelector" || key === "querySelectorAll" || key === "elementFromPoint") {
+      if (
+        key === "querySelector" || key === "querySelectorAll" ||
+        key === "getElementById" || key === "elementFromPoint"
+      ) {
         const root = currentRoot();
         return root[key].bind(root);
       }

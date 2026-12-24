@@ -119,7 +119,7 @@ export async function configurationStepsLaunchPlan(
   const contents = await readFile(manifest, "utf8");
   let projectPackage: unknown;
   try {
-    projectPackage = JSON.parse(contents);
+    projectPackage = JSON.parse(contents.replace(/^\uFEFF/, ""));
   } catch {
     throw new Error(`工程清单不是有效 JSON，请检查 ${manifest}`);
   }
@@ -127,7 +127,7 @@ export async function configurationStepsLaunchPlan(
     throw new Error(`工程清单应为 JSON 对象，请检查 ${manifest}`);
   const projectMarkers = ["pink", "creator"].filter((key) => Object.hasOwn(projectPackage, key));
   const productBytes = await readFile(productFile);
-  const product = JSON.parse(productBytes.toString("utf8"));
+  const product = JSON.parse(productBytes.toString("utf8").replace(/^\uFEFF/, ""));
   if (loaded.inputs?.preview.project && loaded.inputs.preview.project !== project)
     throw new Error("步骤场景与启动工程不一致，请重新加载步骤文件");
   if (!(await stat(project)).isDirectory()) throw new Error("工程路径不是目录");
@@ -210,6 +210,12 @@ async function fileHash(file: string) {
     throw error;
   }
 }
+function hasSensitiveControls(view: FormView) {
+  return [...view.fields, ...view.unkeyedFields].some((field) =>
+    field.controls.some((control) => control.redacted),
+  );
+}
+
 function formValues(view: FormView) {
   return {
     fields: view.fields
@@ -669,11 +675,7 @@ export async function runConfigurationStepsFromStartup(
             2,
           ),
         );
-        if (
-          [...view.fields, ...view.unkeyedFields].some((f) =>
-            f.controls.some((control) => control.redacted),
-          )
-        )
+        if (hasSensitiveControls(view))
           return { scene, unavailable: "页面含敏感控件，仅保存脱敏 DOM 现场，不截图" };
         const screenshot = `${stem}.png`;
         try {
@@ -734,17 +736,22 @@ export async function runConfigurationStepsFromStartup(
     }
     if (!v2 && safe && baseline && legacyConfiguration) {
       await legacyConfiguration.context.verify();
-      const after = formValues(await builder!.configurationPage());
+      const view = await builder!.configurationPage();
+      const after = formValues(view);
       data.configurationAfter = after;
       data.configurationRestored = valueHash(baseline) === valueHash(after);
       if (!data.configurationRestored) throw new Error("最终配置与原配置不一致，保留现场");
-      await page
-        .screenshot({ path: join(directory, "restored.png"), timeout: 5000 })
-        .catch(() => warnings.push("最终恢复现场截图不可用"));
+      const sensitive = hasSensitiveControls(view);
+      if (!sensitive)
+        await page
+          .screenshot({ path: join(directory, "restored.png"), timeout: 5000 })
+          .catch(() => warnings.push("最终恢复现场截图不可用"));
       for (const c of cases as Array<
         ConfigurationStepCaseResult & { screenshotOmittedReason?: string }
       >)
-        c.screenshotOmittedReason = "配置步骤未截图断言瞬间；最终恢复现场为同目录 restored.png";
+        c.screenshotOmittedReason = sensitive
+          ? "页面含敏感控件，未截取最终恢复现场"
+          : "配置步骤未截图断言瞬间；最终恢复现场为同目录 restored.png";
       // A policy stop after successful recovery is safe to close; hard failures retain the page.
       if (!result.stopped || cases.some((c) => c.stopReason?.code === "case-policy"))
         await legacyConfiguration.close();

@@ -2,7 +2,8 @@ import type { Builder } from "./builder.js";
 import { ExecutionContext, ConfigurationOperationError } from "./configuration-context.js";
 import { discoverScenes, type SceneCandidate } from "./case-inputs.js";
 import { TaskObserver } from "./task-observer.js";
-import { waitFor, WaitTimeoutError } from "./common.js";
+import { waitForPanel } from "./cdp.js";
+import { WaitTimeoutError } from "./common.js";
 import { fieldFingerprint } from "./existing-platforms.js";
 import { sensitiveConfigurationField } from "./configuration-steps-contract.js";
 import type { BuildStepsPort } from "./build-steps.js";
@@ -212,7 +213,7 @@ export async function createStepBuildPort(
         await bindings.find((binding) => binding.builder === builder)?.activate?.();
         await builder.revealTask(task);
         located = true;
-        await waitFor(
+        await waitForPanel(
           "本次卡片成功",
           () => builder.successText(task.outputName!, task.platform),
           15_000,

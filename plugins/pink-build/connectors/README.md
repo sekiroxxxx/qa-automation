@@ -30,7 +30,7 @@ node connectors/scenarios/usage.mjs "D:\Apps\PinK\PinK.exe" "D:\QA\sample" 9222
 
 ## 在自己的执行器中使用
 
-真实启动或接入前，`openPink` 会核对本机打包版的主程序和 `product.json`。macOS 的 `.app` 必须声明主程序 `PinK`，Windows 主程序须为 `PinK.exe`。安装目录可改名。元数据须有 `nameShort: "PinK"` 和非空的 `pinkVersion` 字符串。无需指定预期版本。离线预览仍可读取其他平台的安装信息。
+真实启动或接入前，`openPink` 会核对本机打包版的主程序和 `product.json`。macOS 的 `.app` 必须声明主程序 `PinK`，Windows 主程序须为 `PinK.exe`。安装目录可改名。元数据须有 `nameShort: "PinK"` 和非空的 `pinkVersion` 字符串。无需指定预期版本。离线预览时，macOS 可读取 Windows 安装信息。Windows 无法解析 `.app`，因为该步骤依赖 macOS 的 `PlistBuddy`。
 
 从 TypeScript 源码的同级业务目录导入 `../connectors/index.js`。下例在已获准启动的测试环境中使用，只有找不到可连接实例且通过运行实例检查时才会启动指定安装。
 

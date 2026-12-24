@@ -10,9 +10,21 @@ import { sameCanonicalPath } from "./workspace-identity.js";
 
 const run = promisify(execFile);
 
+async function runPowerShell(script: string) {
+  const command = `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$ErrorActionPreference = 'Stop'
+${script}`;
+  const { stdout } = await run(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-Command", command],
+    { windowsHide: true, timeout: 15_000, encoding: "utf8" },
+  );
+  return stdout.replace(/^\uFEFF/, "").trim();
+}
+
 interface PinkProcess {
   ProcessId: number;
-  ExecutablePath: string;
+  ExecutablePath?: string | null;
 }
 
 async function mainProcesses(executable: string): Promise<PinkProcess[]> {
@@ -30,15 +42,14 @@ async function mainProcesses(executable: string): Promise<PinkProcess[]> {
     return processes;
   }
 
-  const script = `@(Get-CimInstance Win32_Process -Filter "Name = 'PinK.exe'" | Where-Object { $_.CommandLine -notmatch '--type=|--node-ipc|bootstrap-fork|--clientProcessId' } | Select-Object ProcessId,ExecutablePath,CommandLine) | ConvertTo-Json -Compress`;
-  const { stdout } = await run(
-    "powershell.exe",
-    ["-NoProfile", "-NonInteractive", "-Command", script],
-    { windowsHide: true, timeout: 15_000 },
-  );
-  if (!stdout.trim()) return [];
-  const processes = JSON.parse(stdout) as PinkProcess | PinkProcess[];
-  return Array.isArray(processes) ? processes : [processes];
+  const stdout = await runPowerShell(`
+$items = @(Get-CimInstance Win32_Process -Filter "Name = 'PinK.exe'" -ErrorAction Stop |
+  Where-Object { -not $_.ExecutablePath -or $_.CommandLine -notmatch '--type=|--node-ipc|bootstrap-fork|--clientProcessId' } |
+  Select-Object ProcessId,ExecutablePath)
+ConvertTo-Json -InputObject $items -Compress`);
+  const processes = JSON.parse(stdout);
+  if (!Array.isArray(processes)) throw new Error("无法确认 PinK 进程列表");
+  return processes;
 }
 
 async function portOwner(port: number): Promise<number | undefined> {
@@ -56,16 +67,15 @@ async function portOwner(port: number): Promise<number | undefined> {
     return owners.length ? Number(owners[0].slice(1)) : undefined;
   }
 
-  const script = `Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique`;
-  const { stdout } = await run(
-    "powershell.exe",
-    ["-NoProfile", "-NonInteractive", "-Command", script],
-    { windowsHide: true, timeout: 15_000 },
-  ).catch((error: { stdout?: string; code?: number }) => {
-    if (error.code === 1 && !error.stdout?.trim()) return { stdout: "" };
-    throw error;
-  });
-  const owners = stdout.trim().split(/\s+/).filter(Boolean).map(Number);
+  // Filtering by port in the cmdlet itself can turn an unused port into a CIM error.
+  const stdout = await runPowerShell(`
+$owners = @(Get-NetTCPConnection -ErrorAction Stop |
+  Where-Object { $_.LocalPort -eq ${Number(port)} -and $_.State -eq 'Listen' } |
+  ForEach-Object { [uint32]$_.OwningProcess } | Sort-Object -Unique)
+ConvertTo-Json -InputObject $owners -Compress`);
+  const owners = JSON.parse(stdout);
+  if (!Array.isArray(owners) || owners.some((pid) => !Number.isInteger(pid) || pid <= 0))
+    throw new Error("无法确认调试端口归属");
   if (owners.length > 1) throw new Error("调试端口对应多个进程，无法确认实例归属");
   return owners[0];
 }
@@ -99,21 +109,16 @@ async function canLaunchAlongsideMacProcesses(executable: string, processes: Pin
 }
 
 async function processStamp(pid: number, port?: number) {
-  const { stdout } =
+  const stdout =
     process.platform === "darwin"
-      ? await run("/bin/ps", ["-p", String(pid), "-o", "lstart="], {
-          timeout: 5000,
-          env: { ...process.env, LC_ALL: "C" },
-        })
-      : await run(
-          "powershell.exe",
-          [
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`,
-          ],
-          { windowsHide: true, timeout: 15000 },
+      ? (
+          await run("/bin/ps", ["-p", String(pid), "-o", "lstart="], {
+            timeout: 5000,
+            env: { ...process.env, LC_ALL: "C" },
+          })
+        ).stdout
+      : await runPowerShell(
+          `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`,
         );
   if (!stdout.trim() || (port !== undefined && (await portOwner(port)) !== pid))
     throw new Error("PinK 进程或端口归属已变化");
@@ -156,12 +161,8 @@ if ($wasMinimized) { [void][PinkBuildWindow]::ShowWindowAsync($pinkProcess.MainW
 [void][PinkBuildWindow]::SetForegroundWindow($pinkProcess.MainWindowHandle)
 @{ ready = $true; restored = $wasMinimized } | ConvertTo-Json -Compress
 `;
-        const { stdout } = await run(
-          "powershell.exe",
-          ["-NoProfile", "-NonInteractive", "-Command", script],
-          { windowsHide: true, timeout: 15_000 },
-        );
-        if (!stdout.trim()) return undefined;
+        const stdout = await runPowerShell(script);
+        if (!stdout) return undefined;
         const state = JSON.parse(stdout) as { ready: boolean; restored: boolean };
         if (state.restored) console.log("[window] 已恢复最小化的指定 PinK 窗口");
         return state.ready ? true : undefined;

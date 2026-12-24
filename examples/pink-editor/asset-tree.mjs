@@ -50,10 +50,10 @@ export async function openTree({ page, endpoint, verify }) {
     page.locator("iframe:visible").evaluateAll((frames) => frames.map((frame) => frame.name));
   const names = await visibleNames();
   const matches = (await response.json()).filter((target) => {
-    if (target.type !== "iframe") return false;
-    const params = new URL(target.url).searchParams;
+    if (target?.type !== "iframe" || typeof target.url !== "string") return false;
+    const params = URL.parse(target.url)?.searchParams;
     return (
-      params.get("extensionId")?.toLowerCase() === "sud.pink-assets" &&
+      params?.get("extensionId")?.toLowerCase() === "sud.pink-assets" &&
       params.get("id") &&
       names.includes(params.get("id"))
     );
@@ -61,39 +61,75 @@ export async function openTree({ page, endpoint, verify }) {
   if (matches.length !== 1) throw Error(`需要一个可见的 PinK 资源面板，找到 ${matches.length} 个`);
   const name = new URL(matches[0].url).searchParams.get("id");
   const ws = new WebSocket(matches[0].webSocketDebuggerUrl);
+  const listeners = new AbortController();
+  const { signal } = listeners;
+  let id = 0;
+  let pending;
+  function disconnect() {
+    listeners.abort();
+    pending?.reject(Error("资源面板连接已断开"));
+  }
+  ws.addEventListener("close", disconnect, { signal });
+  ws.addEventListener("error", disconnect, { signal });
+  ws.addEventListener("open", () => pending?.resolve(), { once: true, signal });
+  // A notification and the reply can arrive in the same dispatch batch.
+  ws.addEventListener(
+    "message",
+    ({ data }) => {
+      if (!pending?.id) return;
+      try {
+        const message = JSON.parse(data);
+        if (message.id === pending.id) pending.resolve(message);
+      } catch (error) {
+        pending.reject(error);
+      }
+    },
+    { signal },
+  );
+
+  async function waitForReply(command) {
+    if (pending) throw Error("资源面板仍有请求待响应");
+    const reply = { id: command?.id, ...Promise.withResolvers() };
+    pending = reply;
+    const timer = setTimeout(() => reply.reject(Error("等待资源面板响应超时")), 5000);
+    try {
+      if (command) ws.send(JSON.stringify(command));
+      return await reply.promise;
+    } finally {
+      clearTimeout(timer);
+      pending = undefined;
+    }
+  }
+
   async function close() {
+    disconnect();
     if (ws.readyState === WebSocket.CLOSED) return;
     const closed = once(ws, "close", { signal: AbortSignal.timeout(3000) });
     ws.close();
     await closed;
   }
   try {
-    await once(ws, "open", { signal: AbortSignal.timeout(5000) });
+    await waitForReply();
   } catch (error) {
     await close();
     throw error;
   }
 
   // Issue one command at a time. Recovery always reads the live selection first.
-  let id = 0;
   async function evaluate(url, from) {
     await verify(true);
     if (!(await visibleNames()).includes(name)) throw Error("资源面板已切换或隐藏");
-    if (ws.readyState !== WebSocket.OPEN) throw Error("资源面板连接已断开");
+    if (signal.aborted || ws.readyState !== WebSocket.OPEN) throw Error("资源面板连接已断开");
     const expression = `(${inspect})(...${JSON.stringify(from ? [url, from] : [url])})`;
-    const signal = AbortSignal.timeout(5000);
-    ws.send(
-      JSON.stringify({ id: ++id, method: "Runtime.evaluate", params: { expression, returnByValue: true } }),
-    );
-    while (true) {
-      const [event] = await once(ws, "message", { signal });
-      const message = JSON.parse(event.data);
-      if (message.id !== id) continue;
-      if (message.error) throw Error(message.error.message);
-      const { result, exceptionDetails } = message.result;
-      if (exceptionDetails) throw Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
-      return result.value;
-    }
+    const message = await waitForReply({
+      id: ++id,
+      method: "Runtime.evaluate",
+      params: { expression, returnByValue: true },
+    });
+    if (message.error) throw Error(message.error.message);
+    const { result, exceptionDetails } = message.result;
+    if (exceptionDetails) throw Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+    return result.value;
   }
   return {
     read: (url) => evaluate(url),

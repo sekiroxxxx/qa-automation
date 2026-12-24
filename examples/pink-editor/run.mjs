@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { existsSync, realpathSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -129,7 +130,11 @@ export async function run(
   return { file, report };
 }
 
-if (import.meta.main) {
+const entry = process.argv[1];
+if (
+  import.meta.main ??
+  (entry && existsSync(entry) && realpathSync(entry) === import.meta.filename)
+) {
   const {
     values,
     positionals: [pink, project, ...extra],

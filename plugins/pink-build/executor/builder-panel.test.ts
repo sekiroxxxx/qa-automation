@@ -10,6 +10,7 @@ test("Builder reads the visible panel and keeps document observation during a tr
   const win = {};
   const hosts = [false, true].map((shown) => ({
     shadowRoot: {
+      getElementById: () => shown ? "active-id" : "stale-id",
       querySelector: (query: string) =>
         query === ".builder-panel-root" ? { getClientRects: () => shown ? [{}] : [] } : shown ? "active" : "stale",
     },
@@ -18,14 +19,17 @@ test("Builder reads the visible panel and keeps document observation during a tr
     defaultView: win,
     querySelectorAll: () => hosts,
     querySelector: () => "old-ui",
+    getElementById: () => "old-id",
   } as unknown as Document;
   assert.equal(builderDocument(doc).querySelector("button"), "active");
+  assert.equal(builderDocument(doc).getElementById("choices"), "active-id");
   hosts.push(hosts[1]);
   const transition = builderDocument(doc);
   assert.equal(transition.defaultView, win);
   assert.throws(() => transition.querySelector("button"), /不唯一/);
   hosts.length = 0;
   assert.equal(builderDocument(doc).querySelector("button"), "old-ui");
+  assert.equal(builderDocument(doc).getElementById("choices"), "old-id");
 });
 
 test("a modern history card must match native task, platform, output and visible success status", () => {

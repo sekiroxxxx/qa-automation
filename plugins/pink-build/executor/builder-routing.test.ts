@@ -400,6 +400,7 @@ test("opening a platform preserves existing dialogs on the target Builder, inclu
   let state: FormView["state"] = "form";
   const clicks: string[] = [];
   target.builder = Object.assign(Object.create(Builder.prototype) as Builder, {
+    signal: new AbortController().signal,
     caseDom: async () => ({ state }),
     closeConfiguration: async () => {
       clicks.push("close");

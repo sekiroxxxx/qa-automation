@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { existsSync, realpathSync } from "node:fs";
 import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -559,7 +560,11 @@ async function main(): Promise<void> {
   }
 }
 
-if (import.meta.main)
+const entry = process.argv[1];
+if (
+  import.meta.main ??
+  (entry && existsSync(entry) && realpathSync(entry) === import.meta.filename)
+)
   main().catch((error) => {
     console.error(errorMessage(error));
     process.exitCode = 2;

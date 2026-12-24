@@ -8,7 +8,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { loadConfigurationSteps } from "./configuration-steps-contract.js";
 import { getExecutorIdentity } from "./native-case-contract.js";
-import { sealPlan } from "./plan-integrity.js";
+import { contentHash, sealPlan } from "./plan-integrity.js";
 import { ConfigurationOperationError } from "./configuration-context.js";
 import {
   builderBlockReason,
@@ -54,11 +54,9 @@ test("launch plan binds JSON and exact installation/project before any UI connec
     await mkdir(join(root, "resources/app"), { recursive: true });
     await mkdir(join(root, "project"));
     await writeFile(join(root, "PinK.exe"), "offline-only-file");
-    await writeFile(
-      join(root, "resources/app/product.json"),
-      JSON.stringify({ pinkVersion: "fixture", commit: "fixture" }),
-    );
-    await writeFile(join(root, "project/package.json"), "{}");
+    const product = "\uFEFF" + JSON.stringify({ pinkVersion: "fixture", commit: "fixture" });
+    await writeFile(join(root, "resources/app/product.json"), product);
+    await writeFile(join(root, "project/package.json"), "\uFEFF{}");
     const loaded = await loadConfigurationSteps(
       new URL("../../fixtures/configuration-steps/basic.json", import.meta.url).pathname.replace(
         /^\/(\w:)/,
@@ -78,6 +76,7 @@ test("launch plan binds JSON and exact installation/project before any UI connec
     await verifyConfigurationStepsPlan(file, plan);
     assert.equal(plan.runtimeVerified, false);
     assert.equal(plan.buildSubmitted, false);
+    assert.equal(plan.startup.productSha256, contentHash(product));
     assert.deepEqual(plan.startup.projectMarkers, []);
     assert.deepEqual(plan.executor, await getExecutorIdentity());
     const multiFile = join(root, "multi.json");

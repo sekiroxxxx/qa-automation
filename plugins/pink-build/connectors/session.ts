@@ -107,18 +107,23 @@ async function connectProcess(
   signal.throwIfAborted();
   const owner = await pinkHost.portOwner(options.port);
   signal.throwIfAborted();
-  const sameExecutable = (p: (typeof processes)[number]) =>
-    sameCanonicalPath(resolve(p.ExecutablePath), options.pink);
+  const hasMatchingProcess = processes.some((p) => {
+    if (owner !== undefined && p.ProcessId !== owner) return false;
+    if (typeof p.ExecutablePath !== "string" || !p.ExecutablePath.trim())
+      throw new Error(
+        `无法读取 PinK 进程 ${p.ProcessId} 的程序路径，实例身份不明，请核对进程所属用户和权限。`,
+      );
+    return sameCanonicalPath(resolve(p.ExecutablePath), options.pink);
+  });
   let pid: number;
   let mode: "started" | "attached";
   if (owner !== undefined) {
-    const process = processes.find((p) => p.ProcessId === owner && sameExecutable(p));
-    if (!process) throw new Error("调试端口未由指定 PinK 主进程持有，请选择空闲端口");
+    if (!hasMatchingProcess) throw new Error("调试端口未由指定 PinK 主进程持有，请选择空闲端口");
     pid = owner;
     mode = "attached";
   } else {
     if (attachOnly) throw new Error("原 PinK 实例不存在，核对时不能启动新实例");
-    if (processes.some(sameExecutable)) {
+    if (hasMatchingProcess) {
       throw new Error(
         "指定 PinK 已运行但未开放所选调试端口。请保存并正常退出后重试；工具不会强制关闭实例。",
       );
