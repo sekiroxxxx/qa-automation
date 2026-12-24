@@ -6,9 +6,9 @@ import {
   matchesStableRevision,
   type StableCase,
 } from "../../../domain/automation/stableCases";
-import { statusLabels } from "../automation/presentation";
-import { isCreatorBuild } from "../automation/buildStudioModel";
-import { checkedDetail, refOf } from "../automation/taskStatus";
+import { statusLabels } from "./presentation";
+import { isCreatorBuild } from "./buildStudioModel";
+import { checkedDetail, refOf } from "./taskStatus";
 
 export function RunHistory({
   pluginId,

@@ -1,16 +1,14 @@
-import { studioUnits } from "./buildStudioModel";
+import { pathName, studioUnits } from "./buildStudioModel";
 import { buildVersionRows } from "./BuildVersionTargets";
 import { StudioIcon } from "./StudioIcon";
 import { BuildUnitList } from "./BuildStudioPanels";
-import { type StudioParts, pathName } from "./useBuildStudio";
-import { StudioInspector } from "./StudioInspector";
+import type { StudioParts } from "./useBuildStudio";
 
 export function PersonalInspector(
   props: StudioParts["studioInspector"] & { actions: React.ReactNode },
 ) {
   const {
     dashboardVersion,
-    showingScene,
     preview,
     dashboard,
     firstRead,
@@ -45,7 +43,6 @@ export function PersonalInspector(
     creatorBuild,
     actions,
   } = props;
-  if (showingScene) return <StudioInspector {...props} />;
   return (
     <aside className="studio-inspector">
       <div className="studio-inspector-scroll">

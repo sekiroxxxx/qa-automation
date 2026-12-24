@@ -1,4 +1,4 @@
-import { PreparationNotice } from "../creator/PreparationNotice";
+import { PreparationNotice } from "./PreparationNotice";
 import { adoptBuildCatalog } from "../../../domain/automation/buildTargets";
 import { preparationDiagnostics } from "./preparationDiagnostics";
 import { isPreparationStopped } from "./presentation";

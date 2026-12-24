@@ -9,7 +9,8 @@ import { StudioIcon } from "./StudioIcon";
 import { StablePicker } from "./StableCases";
 import { ConnectionMenu } from "../creator/ConnectionMenu";
 import { ExecutorInfo } from "../creator/ExecutorRecovery";
-import { type StudioParts, pathName } from "./useBuildStudio";
+import type { StudioParts } from "./useBuildStudio";
+import { pathName } from "./buildStudioModel";
 export function CreatorConfiguration({
   scene,
   tasks,

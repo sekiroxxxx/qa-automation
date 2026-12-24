@@ -412,3 +412,17 @@ export function loadBuildSelection(
     },
   };
 }
+
+export function pathName(value: unknown) {
+  return typeof value === "string"
+    ? (value.split(/[\\/]/).filter(Boolean).at(-1) ?? value)
+    : "";
+}
+export function metaFor(d: CaseDefinition) {
+  const ctx = d.source?.context;
+  return ctx
+    ? [ctx.creatorVersion, ctx.projectPath]
+        .filter((x) => typeof x === "string" && x)
+        .join(" · ")
+    : "";
+}

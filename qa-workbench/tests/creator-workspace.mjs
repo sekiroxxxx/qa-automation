@@ -77,15 +77,13 @@ const { CreatorStudio } =
 const { PersonalDialogs } =
   await import("../src/renderer/features/automation/PersonalDialogs.tsx");
 const { RunHistory } =
-  await import("../src/renderer/features/creator/RunHistory.tsx");
+  await import("../src/renderer/features/automation/RunHistory.tsx");
 const { CollectionSnapshot } =
   await import("../src/renderer/features/automation/CollectionSnapshot.tsx");
-const { AutomationWorkspace } =
+const { AutomationWorkspace, WorkspaceStudio } =
   await import("../src/renderer/features/automation/Workspace.tsx");
 const { useBuildStudio } =
   await import("../src/renderer/features/automation/useBuildStudio.tsx");
-const { PersonalBuildStudio } =
-  await import("../src/renderer/features/automation/PersonalBuildStudio.tsx");
 const { EnvironmentDialogs } =
   await import("../src/renderer/features/automation/EnvironmentDialogs.tsx");
 const { initializeDraftStore } = await import("../src/renderer/draftStore.ts");
@@ -451,7 +449,7 @@ test("prepared PinK cases use the PinK program and never enter Creator setup or 
   assert.deepEqual(calls, [
     { id: pink.id, request: { chainId, target: targetDefaults } },
   ]);
-  const html = draw(PersonalBuildStudio, props);
+  const html = draw(WorkspaceStudio, props);
   assert.match(html, /接入并获取用例/);
   assert.doesNotMatch(html, /Creator|Dashboard|data-v4/);
   const definition = {
@@ -462,7 +460,7 @@ test("prepared PinK cases use the PinK program and never enter Creator setup or 
       context: { projectPath: targetDefaults.projectPath },
     },
   };
-  const prepared = draw(PersonalBuildStudio, {
+  const prepared = draw(WorkspaceStudio, {
     ...props,
     chain: { ...chain, cases: [definition] },
   });
@@ -478,7 +476,7 @@ test("prepared PinK cases use the PinK program and never enter Creator setup or 
   assert.equal(parts.environmentDialogs.versionRows.length, 0);
   assert.equal(parts.shell.dashboardQueue, false);
   assert.equal(parts.studioActions.automaticAvailable, false);
-  const staticPink = draw(PersonalBuildStudio, {
+  const staticPink = draw(WorkspaceStudio, {
     ...props,
     chain: { ...chain, supportsPrepareCases: false },
   });

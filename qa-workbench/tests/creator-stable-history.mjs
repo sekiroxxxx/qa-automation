@@ -1,3 +1,4 @@
+import { registerHooks } from "node:module";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createElement } from "react";
@@ -6,8 +7,26 @@ import { caseTargetFixture } from "../../contracts/automation/tests/fixtures/cas
 import { hooks } from "./renderer-test-source.mjs";
 
 globalThis.window = { qa: {}, addEventListener() {} };
+const personalImports = [];
+const trace = registerHooks({
+  load(url, context, next) {
+    if (url.includes("/src/renderer/")) personalImports.push(url);
+    return next(url, context);
+  },
+});
+await import("../src/renderer/features/automation/PersonalBuildStudio.tsx");
+trace.deregister();
+test("the personal panel can load history without loading the Creator workspace or editor", () => {
+  const graph = personalImports.join("\n");
+  assert.match(graph, /automation\/RunHistory\.tsx/);
+  assert.doesNotMatch(
+    graph,
+    /\/creator\/|\/automation\/(?:Creator|BuildStudio\.tsx|useBuildStudio\.tsx)/,
+  );
+});
+
 const { RunHistory } =
-  await import("../src/renderer/features/creator/RunHistory.tsx");
+  await import("../src/renderer/features/automation/RunHistory.tsx");
 const { reportSource } =
   await import("../src/renderer/features/automation/stableSources.ts");
 hooks.deregister();

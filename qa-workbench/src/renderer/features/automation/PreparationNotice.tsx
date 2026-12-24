@@ -2,7 +2,7 @@ import type { PrepareCasesResult } from "@qa/automation-contracts";
 import {
   preparationDiagnostics,
   platformSummary,
-} from "../automation/preparationDiagnostics";
+} from "./preparationDiagnostics";
 
 export function PreparationNotice({
   result,
