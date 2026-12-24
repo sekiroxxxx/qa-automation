@@ -1,4 +1,4 @@
-import { RunHistory } from "../creator/RunHistory";
+import { RunHistory } from "./RunHistory";
 import { CreatorGroupEditor } from "./CreatorStudioParts";
 import { CreatorNav } from "./CreatorWorkspace";
 import { StudioActions } from "./StudioActions";
@@ -58,6 +58,7 @@ export function CreatorStudio({ parts }: { parts: StudioParts }) {
     editor,
     showingScene,
     platformDef,
+    transfer,
     railScope,
     platform,
     selectUnit,
@@ -171,6 +172,7 @@ export function CreatorStudio({ parts }: { parts: StudioParts }) {
                   <CreatorGroupEditor
                     key={railScope + ":" + platform?.id}
                     definition={platformDef}
+                    transfer={transfer}
                     editCell={(unit, key) => {
                       selectUnit(unit);
                       setFieldSearch(

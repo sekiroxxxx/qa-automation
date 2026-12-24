@@ -3,7 +3,13 @@ import { invalidatePreview } from "./taskRuntime";
 import { draftIdentity } from "../../../domain/automation/buildDraft";
 import { lazy, useState } from "react";
 import { useBuildWorkspace, type WorkspaceProps } from "./useWorkspace";
-import { PersonalBuildStudio } from "./PersonalBuildStudio";
+import { PersonalBuildStudio, type PersonalProps } from "./PersonalBuildStudio";
+import { useBuildStudio, type StudioProps } from "./useBuildStudio";
+import { EnvironmentDialogs } from "./EnvironmentDialogs";
+import { StudioFeedback } from "./StudioFeedback";
+import { StudioPreview } from "./StudioPreview";
+import { StudioInspector } from "./StudioInspector";
+import { CreatorStudio } from "./BuildStudio";
 import type { SavedCollection } from "../../../domain/automation/collections";
 import { readDraft, replaceStoredDraft } from "../../components/useDraft";
 import { Dialog } from "../../components/Dialog";
@@ -34,6 +40,26 @@ const SavedRunPreparation = lazy(() =>
 const TaskContinuation = lazy(() =>
   import("./TaskContinuation").then((m) => ({ default: m.TaskContinuation })),
 );
+
+// Route after loading the draft. A saved Creator revision and a personal
+// collection can share a chain, but neither panel should dispatch to the other.
+export function WorkspaceStudio(props: StudioProps & PersonalProps) {
+  const parts = useBuildStudio(props);
+  return parts.shell.creatorWorkflow ? (
+    <CreatorStudio parts={parts} />
+  ) : (
+    <PersonalBuildStudio
+      parts={parts}
+      feedback={<StudioFeedback {...parts.studioFeedback} />}
+      plan={<StudioPreview {...parts.studioPreview} />}
+      environment={<EnvironmentDialogs {...parts.environmentDialogs} />}
+      scene={<StudioInspector {...parts.studioInspector} />}
+      useSaved={props.useSaved}
+      useDraftInRound={props.useDraftInRound}
+      exit={props.exit}
+    />
+  );
+}
 
 export function AutomationWorkspace(props: WorkspaceProps) {
   const { recordsOnly, saved, save, openTask } = props;
@@ -333,7 +359,7 @@ export function AutomationWorkspace(props: WorkspaceProps) {
               openTask={openTask}
             />
           ) : studioProps ? (
-            <PersonalBuildStudio
+            <WorkspaceStudio
               key={studioKey}
               {...studioProps}
               useSaved={prepare}

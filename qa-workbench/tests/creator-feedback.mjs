@@ -348,3 +348,21 @@ test("one platform retains usable fields while unrelated platform and session fa
     /部分字段不可用/,
   );
 });
+
+test("only a ready unconfigured platform offers direct project inclusion", () => {
+  const html = renderToStaticMarkup(
+    createElement(CreatorCaseTree, {
+      current: "web",
+      query: "",
+      excluded: new Set(),
+      rows: [
+        { id: "web", title: "网页", groups: [], includeProject: () => {} },
+        { id: "old", title: "旧目录", groups: [] },
+        { id: "ios", title: "苹果", groups: [{ id: "g", title: "自定义" }] },
+      ],
+    }),
+  );
+  assert.match(html, /沿用工程配置选入 网页/);
+  assert.doesNotMatch(html, /沿用工程配置选入 (旧目录|苹果)/);
+  assert.match(html, /选入平台 苹果/);
+});

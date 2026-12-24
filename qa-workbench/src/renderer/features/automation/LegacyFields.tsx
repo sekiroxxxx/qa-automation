@@ -2,7 +2,8 @@ import { type BuildTarget } from "./buildStudioModel";
 import { StudioIcon } from "./StudioIcon";
 import { newMember } from "./ExecutionMembers";
 import { BuildFieldTable, BuildValue } from "./BuildStudioPanels";
-import { type StudioParts, pathName, metaFor } from "./useBuildStudio";
+import type { StudioParts } from "./useBuildStudio";
+import { pathName, metaFor } from "./buildStudioModel";
 export function LegacyFields({
   creatorWorkflow,
   only,

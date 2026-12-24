@@ -1,3 +1,7 @@
+import {
+  CombinationActions,
+  type TransferProps,
+} from "../creator/CombinationPicker";
 import { IconButton, SearchField } from "../../components/Controls";
 import type { ComponentProps } from "react";
 import type { CaseDefinition } from "@qa/automation-contracts";
@@ -8,6 +12,7 @@ import type { BuildUnit } from "./buildStudioModel";
 
 export function CreatorGroupEditor({
   definition,
+  transfer,
   units,
   active,
   excluded,
@@ -30,6 +35,7 @@ export function CreatorGroupEditor({
 }: {
   editCell: (unit: BuildUnit, key: string) => void;
   definition: CaseDefinition;
+  transfer?: TransferProps;
   units: BuildUnit[];
   active?: BuildUnit;
   excluded: boolean;
@@ -114,6 +120,13 @@ export function CreatorGroupEditor({
           )}
         </div>
       </div>
+      {transfer && (
+        <CombinationActions
+          transfer={transfer}
+          active={active?.id}
+          title={active?.title ?? ""}
+        />
+      )}
       {comparing ? (
         <BuildComparison
           units={units}

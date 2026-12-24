@@ -32,6 +32,7 @@ type PlatformRow = {
   title: string;
   category: (typeof categories)[number]["id"];
   groups: BuildUnit[];
+  includeProject?: () => void;
   selected: boolean;
   matches: boolean;
   hits: { key: string; title: string }[];
@@ -195,21 +196,32 @@ export function CreatorCaseTree({
                       data-active={current === row.id}
                     >
                       <div className="v4-platform" data-groups={!!items.length}>
-                        {!!items.length && (
+                        {(items.length > 0 || row.includeProject) && (
                           <input
                             type="checkbox"
-                            aria-label={"选入平台 " + row.title}
-                            checked={count === items.length}
+                            aria-label={
+                              (items.length
+                                ? "选入平台 "
+                                : "沿用工程配置选入 ") + row.title
+                            }
+                            title={
+                              items.length
+                                ? undefined
+                                : "沿用目标工程配置，选入本轮构建"
+                            }
+                            checked={!!items.length && count === items.length}
                             ref={(el) => {
                               if (el)
                                 el.indeterminate =
                                   count > 0 && count < items.length;
                             }}
-                            onChange={(e) =>
-                              groupSelection?.(
-                                items.map((g) => g.id),
-                                !e.target.checked,
-                              )
+                            onChange={
+                              row.includeProject ??
+                              ((e) =>
+                                groupSelection?.(
+                                  items.map((g) => g.id),
+                                  !e.target.checked,
+                                ))
                             }
                           />
                         )}

@@ -1,43 +1,40 @@
-import { RunHistory } from "../creator/RunHistory";
+import { RunHistory } from "./RunHistory";
 import { BuildProgressHeader } from "./BuildProgress";
 import { BuildComparison } from "./BuildStudioPanels";
 import { PersonalDirectory } from "./PersonalDirectory";
 import { GroupDialogs } from "./GroupDialogs";
-import { EnvironmentDialogs } from "./EnvironmentDialogs";
 import { CollectionDialogs } from "./CollectionDialogs";
 
-import { StudioFeedback } from "./StudioFeedback";
-import { StudioPreview } from "./StudioPreview";
 import { CatalogStatus } from "./CatalogStatus";
-import { CreatorStudio } from "./BuildStudio";
 import { LegacyFields } from "./LegacyFields";
 import { LegacyTarget } from "./LegacyTarget";
 import { CollectionLibrary } from "./CollectionLibrary";
 import { PersonalDialogs } from "./PersonalDialogs";
 import { PersonalInspector } from "./PersonalInspector";
-import {
-  type StudioProps,
-  type StudioParts,
-  useBuildStudio,
-} from "./useBuildStudio";
+import type { StudioParts } from "./useBuildStudio";
 import type { SavedCollection } from "../../../domain/automation/collections";
 import { freshMaterialTarget, selectedCollection } from "./buildStudioModel";
 
-type PersonalProps = {
+export type PersonalProps = {
   useSaved: (s: SavedCollection) => void;
   useDraftInRound: (s: SavedCollection) => void;
   exit: () => void;
 };
 
-// The multi-chain workbench owns the personal collection UI. Creator's
-// standalone entry never imports these panels, including their lazy chunks.
-export function PersonalBuildStudio(props: StudioProps & PersonalProps) {
-  const parts = useBuildStudio(props);
+export function PersonalBuildStudio(
+  props: PersonalProps & {
+    parts: StudioParts;
+    feedback: React.ReactNode;
+    plan: React.ReactNode;
+    environment: React.ReactNode;
+    scene: React.ReactNode;
+  },
+) {
+  const { parts } = props;
   const {
     region,
     tab,
     creatorBuild,
-    creatorWorkflow,
     page,
     preview,
     needsInstallation,
@@ -68,7 +65,6 @@ export function PersonalBuildStudio(props: StudioProps & PersonalProps) {
     firstRead,
     draft,
   } = parts.shell;
-  if (creatorWorkflow) return <CreatorStudio parts={parts} />;
   const actions = (
     <PersonalActions
       {...parts.studioActions}
@@ -124,9 +120,9 @@ export function PersonalBuildStudio(props: StudioProps & PersonalProps) {
             hidden={showComparison}
           >
             <LegacyTarget {...parts.legacyTarget} />
-            <StudioFeedback {...parts.studioFeedback} />
+            {props.feedback}
             {preview ? (
-              <StudioPreview {...parts.studioPreview} />
+              props.plan
             ) : (
               <>
                 {!creatorBuild &&
@@ -170,9 +166,12 @@ export function PersonalBuildStudio(props: StudioProps & PersonalProps) {
             )}
           </section>
         )}
-        {showInspector && (
-          <PersonalInspector {...parts.studioInspector} actions={actions} />
-        )}
+        {showInspector &&
+          (showingScene ? (
+            props.scene
+          ) : (
+            <PersonalInspector {...parts.studioInspector} actions={actions} />
+          ))}
         {creatorBuild &&
           page === "work" &&
           (showingScene ||
@@ -195,7 +194,7 @@ export function PersonalBuildStudio(props: StudioProps & PersonalProps) {
         </footer>
       )}
       <GroupDialogs {...parts.groupDialogs} />
-      <EnvironmentDialogs {...parts.environmentDialogs} />
+      {props.environment}
       <CollectionDialogs {...parts.collectionDialogs} creator={creatorBuild} />
       <PersonalDialogs parts={parts} />
     </section>

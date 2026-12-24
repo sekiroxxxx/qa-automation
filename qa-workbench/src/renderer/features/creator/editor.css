@@ -232,3 +232,43 @@
 .studio-comparison .hint {
   margin-block: 14px;
 }
+
+.combination-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin: 6px 0 12px;
+}
+.combination-actions > button {
+  padding: 0;
+  border: none;
+  font-size: 13px;
+  background: transparent;
+  color: var(--focus);
+}
+.combination-picker {
+  overflow-wrap: anywhere;
+}
+.combination-picker section {
+  border-top: 1px solid var(--divider);
+  padding-block: 14px 4px;
+}
+.combination-picker h3 {
+  font-size: 14px;
+  margin: 0 0 8px;
+}
+.combination-option {
+  padding: 8px 0;
+}
+.combination-option ul {
+  padding: 0 0 0 24px;
+  margin: 6px 0;
+}
+.combination-option li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 0;
+  font-size: 13px;
+}

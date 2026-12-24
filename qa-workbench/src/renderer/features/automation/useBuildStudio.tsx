@@ -1,4 +1,10 @@
 import {
+  catalogIssue,
+  applyCombinations,
+  type CombinationContext,
+  type CombinationEdit,
+} from "../../../domain/automation/creatorCombinations";
+import {
   usePlanNavigation,
   useReviewFocus,
 } from "../creator/usePlanNavigation";
@@ -64,6 +70,8 @@ import {
   freshMaterialTarget,
   isCreatorBuild,
   legacyRoundKey,
+  metaFor,
+  pathName,
   scopeOf,
   sameCreatorTarget,
   selectedCollection,
@@ -182,19 +190,6 @@ export type Modal =
   | "newRound"
   | "convertLegacy"
   | null;
-export function pathName(value: unknown) {
-  return typeof value === "string"
-    ? (value.split(/[\\/]/).filter(Boolean).at(-1) ?? value)
-    : "";
-}
-export function metaFor(d: CaseDefinition) {
-  const ctx = d.source?.context;
-  return ctx
-    ? [ctx.creatorVersion, ctx.projectPath]
-        .filter((x) => typeof x === "string" && x)
-        .join(" · ")
-    : "";
-}
 function startupTarget(
   creatorBuild: boolean,
   defaults: BuildTarget,
@@ -1029,6 +1024,54 @@ export function useBuildStudio({
     change({ ...data, collection });
     if (unitId) focus.setDraft(unitId);
   }
+  function transferGroups(
+    context: CombinationContext,
+    edits: CombinationEdit[],
+    snapshot: BuildDraft,
+  ) {
+    let result: ReturnType<typeof applyCombinations> | undefined;
+    draft.setDraft((previous) => {
+      if (JSON.stringify(previous) !== JSON.stringify(snapshot))
+        throw new Error("草稿已变化，请关闭后重新核对版本和字段。");
+      result = applyCombinations(previous, context, edits);
+      return result.draft;
+    });
+    if (!result) throw new Error("草稿暂不可写，请检查存储状态。");
+    resetPreview();
+    if (result.created) {
+      reveal(result.created, context.platform, platformDef, context.slot);
+      setQuery("");
+      setComparing(false);
+      setOnly(false);
+      setFieldSearch("");
+    }
+    setNotice(
+      (result.created
+        ? "已选入独立组合"
+        : "已更新 " + edits.length + " 个版本的组合") +
+        "，请重新预览本轮计划。",
+    );
+  }
+  function includeProject(definition: CaseDefinition, scopeId: string) {
+    const groupId = crypto.randomUUID();
+    const member = newMember(definition, true, false);
+    member.parameters = { useCurrentConfiguration: true };
+    const group = {
+      groupId,
+      scopeId,
+      title: "沿用工程配置",
+      members: [member],
+    };
+    change({
+      ...data,
+      collection: { ...c, cases: [], groups: [...asGroups(c, defs), group] },
+    });
+    reveal(groupId, scopeId, definition, version?.id);
+    setOnly(false);
+    setFieldSearch("");
+    setComparing(false);
+    setTab("edit");
+  }
   function followProject(value: boolean, confirmed = false) {
     if (!platformDef) return;
     const m = active?.members[0] ?? newMember(platformDef, true, false);
@@ -1525,6 +1568,22 @@ export function useBuildStudio({
       ].some((s) => s.toLowerCase().includes(term))
     );
   }
+  const canIncludeProject =
+    interactive &&
+    !stableMode &&
+    !stale &&
+    caseTargets &&
+    !catalogIssue(
+      bucket,
+      targetFingerprint(
+        version?.target ?? {
+          ...data.target,
+          platformIds: [],
+          [caseTargets.itemIdKey]: bucket?.targetItemId,
+        },
+        plugin.id,
+      ),
+    );
   const platformRows = platforms.map((row) => {
     const definitions = platformDefs(row.id);
     const definitionIds = new Set(
@@ -1537,6 +1596,13 @@ export function useBuildStudio({
     );
     return {
       ...row,
+      includeProject:
+        canIncludeProject &&
+        !groups.length &&
+        definitions.length === 1 &&
+        definitions[0].parameters.properties?.useCurrentConfiguration
+          ? () => includeProject(definitions[0], row.id)
+          : undefined,
       groups,
       selected: dynamicCases
         ? groups.some((unit) => !excluded.has(unit.id))
@@ -2549,6 +2615,25 @@ export function useBuildStudio({
       setPrep,
     },
     shell: {
+      transfer:
+        interactive &&
+        !stableMode &&
+        !stale &&
+        version &&
+        versionRows.length > 1 &&
+        platform &&
+        caseTargets
+          ? {
+              draft: roundDraft,
+              context: { descriptor: caseTargets, slot, platform: platform.id },
+              current: [
+                version.target.version,
+                version.target.projectPath,
+                platform.title,
+              ].join(" · "),
+              apply: transferGroups,
+            }
+          : undefined,
       region,
       tab,
       creatorBuild,
