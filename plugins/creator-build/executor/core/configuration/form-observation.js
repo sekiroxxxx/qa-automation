@@ -65,12 +65,12 @@ async function readFormPresentation(frame, controlIds) {
     return observation.fields;
 }
 
+const paintTabs = frame => frame.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
+
 async function readPlatformCards(frame, authorize) {
     const ready = frame.locator('.platform-card,.home-scroll,.home-scenario-coming-soon,.home-empty-platforms')
         .filter({ visible: true }).first();
-    const paint = () => frame.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
     const read = async () => {
-        await paint();
         await ready.waitFor({ state: 'visible' });
         if (await frame.locator('.home-empty-platforms [role="alert"]').filter({ visible: true }).count()) throw new Error('PLATFORM_CARDS_UNAVAILABLE');
         return frame.locator('.platform-card').evaluateAll(nodes => nodes.filter(node => node.getClientRects().length
@@ -78,50 +78,78 @@ async function readPlatformCards(frame, authorize) {
             label: ((node.querySelector('.platform-card-title') || {}).textContent || '').trim(),
         })));
     };
-    const cards = await read(), tabs = frame.locator('.home-tabs [role="tab"]').filter({ visible: true });
-    const labels = await tabs.allTextContents(), selected = [];
-    for (let index = 0; index < labels.length; index++) if (await tabs.nth(index).getAttribute('aria-selected') === 'true') selected.push(index);
+    await paintTabs(frame);
+    const cards = await read();
+    await visitSecondaryTabs(frame, authorize, async () => {
+        const pageCards = await read();
+        // The same card can occur on multiple tabs. Duplicates within one
+        // tab remain ambiguous even if the first tab had one match.
+        const previous = new Set(cards.map(card => card.label));
+        const seen = new Set();
+        for (const card of pageCards) {
+            if (!previous.has(card.label) || seen.has(card.label)) cards.push(card);
+            seen.add(card.label);
+        }
+    });
+    return cards;
+}
+
+// Only a successful card click transfers navigation to the form. A stopped
+// search still owns its last verified tab and must restore the original one.
+async function visitSecondaryTabs(frame, authorize, visit) {
+    const tabs = frame.locator('.home-tabs [role="tab"]').filter({ visible: true });
+    const labels = await tabs.allTextContents();
+    const selectedTabs = async () => {
+        const indices = [];
+        for (let index = 0; index < labels.length; index++)
+            if (await tabs.nth(index).getAttribute('aria-selected') === 'true') indices.push(index);
+        return indices;
+    };
+    const selected = await selectedTabs();
     if (selected.length > 1) throw new Error('PLATFORM_TABS_AMBIGUOUS');
     // No secondary selection is the current UI's unfiltered list.
-    if (!selected.length) return cards;
-    let owned = selected[0], failure;
+    if (!selected.length) return false;
+    let owned = selected[0], failure, opened = false;
     try {
         for (let index = 0; index < labels.length; index++) {
             if (index === owned) continue;
             if (JSON.stringify(await tabs.allTextContents()) !== JSON.stringify(labels)
                 || await tabs.nth(owned).getAttribute('aria-selected') !== 'true') throw new Error('PLATFORM_TABS_CHANGED');
             await authorize?.();
-            await tabs.nth(index).click(); owned = index;
-            if (await tabs.nth(index).getAttribute('aria-selected') !== 'true') throw new Error('PLATFORM_TABS_CHANGED');
-            const pageCards = await read();
-            // The same card can occur on multiple tabs. Duplicates within one
-            // tab remain ambiguous even if the first tab had one match.
-            const previous = new Set(cards.map(card => card.label));
-            const seen = new Set();
-            for (const card of pageCards) {
-                if (!previous.has(card.label) || seen.has(card.label)) cards.push(card);
-                seen.add(card.label);
+            try { await tabs.nth(index).click(); }
+            catch (error) {
+                // The click may have landed. Never assume the old tab is still owned.
+                throw Object.assign(error, { stopObservation: true, navigationChanged: true });
             }
+            owned = index;
+            if (await tabs.nth(index).getAttribute('aria-selected') !== 'true') throw new Error('PLATFORM_TABS_CHANGED');
+            await paintTabs(frame);
+            opened = await visit();
+            if (opened) return true;
         }
     } catch (error) { failure = error; throw error; }
     finally {
         try {
-            if (owned !== selected[0]) {
+            if (!opened && owned !== selected[0]) {
+                await authorize?.('restore');
+                const current = await selectedTabs();
                 if (JSON.stringify(await tabs.allTextContents()) !== JSON.stringify(labels)
-                    || await tabs.nth(owned).getAttribute('aria-selected') !== 'true') throw new Error('PLATFORM_TABS_CHANGED');
-                await authorize?.();
-                await tabs.nth(selected[0]).click(); await paint();
-                if (await tabs.nth(selected[0]).getAttribute('aria-selected') !== 'true') throw new Error('PLATFORM_TABS_RESTORE_FAILED');
+                    || current.length !== 1 || current[0] !== owned) throw new Error('PLATFORM_TABS_CHANGED');
+                await tabs.nth(selected[0]).click(); await paintTabs(frame);
+                const restored = await selectedTabs();
+                if (JSON.stringify(await tabs.allTextContents()) !== JSON.stringify(labels) ||
+                    restored.length !== 1 || restored[0] !== selected[0]) throw new Error('PLATFORM_TABS_RESTORE_FAILED');
             }
         } catch (cleanup) {
-            if (!failure) throw cleanup;
-            failure.details = { ...failure.details, navigationCleanup: { message: cleanup.message, code: cleanup.code } };
+            const error = failure || cleanup;
+            error.details = { ...error.details, navigationCleanup: { message: cleanup.message, code: cleanup.code } };
+            if (!failure) throw Object.assign(cleanup, { stopObservation: true });
         }
     }
-    return cards;
+    return false;
 }
 
-async function selectPlatformCard(frame, label, authorize) {
+async function selectPlatformCard(frame, label, authorize, authorizeRead) {
     const cards = () => frame.locator('.platform-card').filter({ has: frame.getByText(label, { exact: true }) }).filter({ visible: true });
     const click = async () => {
         if (await cards().count() > 1) throw new Error('PLATFORM_CARD_AMBIGUOUS: ' + label);
@@ -130,6 +158,10 @@ async function selectPlatformCard(frame, label, authorize) {
         await cards().click(); return true;
     };
     if (await click()) return;
+    if (authorizeRead) {
+        if (await visitSecondaryTabs(frame, authorizeRead, click)) return;
+        throw new Error('PLATFORM_CARD_UNAVAILABLE: ' + label);
+    }
     const tabs = frame.locator('.home-tabs [role="tab"]').filter({ visible: true });
     for (let index = 0; index < await tabs.count(); index++) {
         await authorize?.();

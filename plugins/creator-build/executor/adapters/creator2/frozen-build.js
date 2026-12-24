@@ -6,7 +6,7 @@ const { isDeepStrictEqual } = require('node:util');
 const { assertProjectOutput, assertTaskOutput } = require('../../core/evidence/build-output-path');
 const { isTerminalState } = require('../../core/evidence/history-checks');
 const { readFieldValue } = require('../../core/configuration/case-fields');
-const { matchesBuildPlatform, runtimePlatformId, taskFailureDetail, taskProgress } = require('../../core/execution/build-receipts');
+const { matchesBuildPlatform, matchTaskParameters, runtimePlatformId, taskFailureDetail, taskProgress } = require('../../core/execution/build-receipts');
 
 const { creator2Entries: artifactEntries } = require('../../core/evidence/artifact-verification');
 
@@ -127,7 +127,7 @@ function createBuildSession(projectPath, builder) {
             return { id: native.id, builderPlatform: prepared.platformId, nativePlatform: native.platform,
                 nativeState: native.state, apiState: api?.state, state, stage: native.stage,
                 progress: taskProgress(api?.progress), ...failure, parameters,
-                parametersMatch: linked ? undefined : isDeepStrictEqual(parameters, prepared.expected), outputPath,
+                parametersMatch: linked ? undefined : matchTaskParameters(prepared.expected, parameters), outputPath,
                 ...(artifactEntry && { artifactEntry: { ...artifactEntry } }),
                 reference: 'creator2.persisted-task.config' };
         },

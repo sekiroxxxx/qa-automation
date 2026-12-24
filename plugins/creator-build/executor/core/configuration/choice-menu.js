@@ -63,16 +63,19 @@ async function withChoiceMenu(control, frame, key, visit, authorize) {
             failure.stopObservation = true;
         throw failure;
     } finally {
-        if (opened && !picking && !failure?.stopObservation) {
+        if (opened && !picking && failure?.stopObservation) {
+            failure.choiceCleanupError = { code: 'UI_CHOICE_MENU_RESTORE_FAILED' };
+        } else if (opened && !picking) {
             try {
                 if (listbox) {
                     // A tooltip can consume Escape before the menu receives it.
                     if (await listbox.isVisible()) {
-                        await authorize?.();
+                        await authorize?.('restore');
                         // A searchable menu can close on blur while ownership is
                         // checked. Clicking a collapsed trigger would reopen it.
                         if (await control.getAttribute('aria-expanded') === 'true') {
-                            if (await control.getAttribute('aria-controls') !== association)
+                            if (await control.getAttribute('aria-controls') !== association ||
+                                await listbox.count() !== 1 || await listbox.getAttribute('role') !== 'listbox' || !await listbox.isVisible())
                                 throw new Error('Choice menu changed');
                             await control.click();
                         }
@@ -88,10 +91,10 @@ async function withChoiceMenu(control, frame, key, visit, authorize) {
                     throw new UiError('UI_CHOICE_INSPECTION_CHANGED_VALUE', 'Reading choices changed the selection: ' + key);
                 }
             } catch (error) {
-                if (error.stopObservation) throw error;
                 const cleanup = error instanceof UiError ? error
                     : new UiError('UI_CHOICE_MENU_RESTORE_FAILED', 'Choice inspection did not restore the menu state: ' + key);
                 cleanup.choiceCleanupError = { code: cleanup.code, message: cleanup.message };
+                if (error.stopObservation) throw Object.assign(error, { choiceCleanupError: cleanup.choiceCleanupError });
                 if (!failure) throw cleanup;
                 failure.choiceCleanupError = cleanup.choiceCleanupError;
             }

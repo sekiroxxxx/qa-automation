@@ -293,6 +293,31 @@ test('saved, admission and terminal values must separately satisfy frozen compre
     }
 });
 
+test('2.4.15 macOS: neither a saved package name nor a new main.js proves the native package name', t => {
+    const { createBuildSession } = require('../executor/adapters/creator2/frozen-build');
+    const expected = { packageName: 'com.cocos.mac' };
+    const f = fixture(t, '2.4.15', 'mac', expected);
+    const prepared = { platformId: 'mac', outputPath: f.task.outputPath, expected };
+    const build = createBuildSession(f.root, {});
+    const read = config => build.receipt({ id: 'mac-1', state: 'success', platform: 'mac', distPath: prepared.outputPath, config },
+        { state: 'success' }, prepared);
+    const before = f.capture();
+    f.write('main.js', 'startup');
+    f.evidence.submission.receipt = read({});
+    Object.assign(f.task, read({}));
+    const { checks, failure } = f.verify(before);
+    assert.equal(f.task.parametersMatch, undefined);
+    assert.equal(failure.status, 'unknown');
+    assert.deepEqual(checks.map(c => [c.id, c.status]), [
+        ['native-build', 'passed'], ['saved-parameters', 'passed'], ['native-admission', 'unknown'],
+        ['native-parameters', 'unknown'], ['artifact.entry', 'passed'], ['artifact.output', 'passed'],
+    ]);
+    assert.equal(read({ packageName: 'other' }).parametersMatch, false);
+    assert.equal(read(expected).parametersMatch, true);
+    prepared.expected = { ...expected, debug: false };
+    assert.equal(read({ debug: true }).parametersMatch, false, 'a missing package cannot hide a known difference');
+});
+
 test('unconfirmed generic output preserves the verdict without inventing an active native task', t => {
     const { executionHold, assessDispatch } = require('../executor/core/execution/dispatch-order');
     const f = fixture(t, '2.4.12', 'ios');

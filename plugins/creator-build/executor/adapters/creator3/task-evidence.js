@@ -69,7 +69,7 @@ function outputDirectory(projectPath, options) {
     }
     return path.join(buildRoot(projectPath, options.buildPath), options.outputName);
 }
-function readPackageSnapshot(projectPath, taskId, id) {
+function readPackageSnapshot(projectPath, taskId, id, lastRead = false) {
     if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error('CREATOR3_PACKAGE_ID_INVALID');
     const relative = 'profiles/v2/packages/' + id + '.json', file = path.join(projectPath, relative);
     let stored;
@@ -77,6 +77,9 @@ function readPackageSnapshot(projectPath, taskId, id) {
         stored = readJsonFileSync(file, { rejectSymlink: true, symlinkError: 'CREATOR3_PACKAGE_SNAPSHOT_SYMLINK' });
     } catch (error) {
         if (error.code === 'ENOENT') return;
+        // Only the independent parameter file is optional evidence. Never
+        // suppress a history, filesystem, ownership or path validation error.
+        if (lastRead && error instanceof SyntaxError && id.toLowerCase() !== 'builder') return { unreadable: true };
         throw error;
     }
     const location = stored.builder ? ['builder', 'taskOptionsMap', taskId] : ['taskOptionsMap', taskId];

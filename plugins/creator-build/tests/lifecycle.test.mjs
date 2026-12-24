@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CreatorSessions } from '../executor/session.mjs';
 import { createPlugin } from '../plugin/index.mjs';
+import { collectObservation } from '../executor/core/execution/builder-ui.js';
 
 async function fixture(t, observe) {
     const root = await realpath(await mkdtemp(join(tmpdir(), 'creator-life-')));
@@ -122,6 +123,50 @@ async function stopAtGate(f, gate) {
     await assert.rejects(f.setup('stopPreparation', { operationId: 'other' }));
     await f.setup('stopPreparation', { operationId: live.operationId });
     return done;
+}
+
+for (const mode of ['clean', 'takeover', 'restore', 'queue']) {
+    test('3.8.8 stop in the last platform read: ' + mode, async t => {
+        const gate = Promise.withResolvers();
+        const ids = ['gi-bytedance', 'gi-yalla'];
+        const catalog = { categories: [], platforms: ids.map(id => ({ id, title: id, categoryId: 'game', nativeEntry: true })) };
+        const f = await fixture(t, async (session, { signal }) => {
+            const identity = { adapter: 'creator3', creatorVersion: session.version, projectPath: session.project };
+            let state = { route: 'home', category: 'game' };
+            const adapter = {
+                navigation: async () => state,
+                openCategory() { state = { route: 'home', category: 'game' }; },
+                openForm(card) { state = { route: 'form', category: 'game', platform: card.id }; },
+                isForm: (current, card) => current.platform === card.id,
+                restore(initial) {
+                    if (mode === 'restore') throw new Error('restore failed');
+                    state = initial;
+                },
+            };
+            const result = await collectObservation({ signal, catalog, identity, platformIds: ids, registered: ids },
+                async method => {
+                    if (method === 'guard') return;
+                    assert.equal(method, 'form-observation');
+                    if (state.platform === ids[0]) throw new Error('BUILDER_ENGINE_PROFILE_FAILED');
+                    gate.resolve();
+                    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+                    if (mode === 'takeover') state = { route: 'history' };
+                    throw new Error('RUN_STOP_REQUESTED');
+                }, adapter);
+            assert.deepEqual(result.platforms.map(row => row.reason), ['BUILDER_ENGINE_PROFILE_FAILED', 'RUN_STOP_REQUESTED']);
+            return { ...result, identity, cases: [], buildSubmitted: false, tasks: { idle: true, unchanged: mode !== 'queue' } };
+        });
+        f.target.version = '3.8.8';
+        const stopped = await stopAtGate(f, gate);
+        assert.deepEqual(stopped.definitions, []);
+        assert.equal(stopped.diagnostics.some(d => d.code === 'CREATOR_PREPARATION_STOPPED'), mode === 'clean');
+        if (mode === 'clean') {
+            assert.equal(stopped.diagnostics.length, 1);
+            assert.equal(stopped.diagnostics[0].status, 'blocked');
+            assert.equal(stopped.dispatchHold, undefined);
+            assert.equal(stopped.actualTarget.state, 'disconnected');
+        } else assert.ok(stopped.dispatchHold, JSON.stringify(stopped));
+    });
 }
 
 test('Creator 3 preparation reconnects after stop on the original PID without granting execution or close permission', async t => {

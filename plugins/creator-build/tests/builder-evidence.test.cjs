@@ -266,6 +266,83 @@ test('3.x package checks bind to the exact task and reject a conflicting API pla
         /BUILD_TASK_SCOPE_MISMATCH/);
 });
 
+for (const mode of ['snapshot', 'transient', 'mismatch', 'history', 'symlink']) {
+    test('3.x parameter snapshot is independent of task identity: ' + mode, async t => {
+        const fs = require('node:fs');
+        const { join } = require('node:path');
+        const { persistedTasks } = require('../executor/adapters/creator3/task-evidence');
+        const { createBuildSession } = require('../executor/adapters/creator3/frozen-build');
+        const { executionHold } = require('../executor/core/execution/dispatch-order');
+        const project = fs.realpathSync(fs.mkdtempSync(join(require('node:os').tmpdir(), 'creator-snapshot-')));
+        t.after(() => fs.rmSync(project, { recursive: true, force: true }));
+        const folder = join(project, 'profiles/v2/packages'), output = join(project, 'build/android/proj');
+        fs.mkdirSync(folder, { recursive: true });
+        const profile = join(folder, 'android.json'), history = join(folder, 'builder.json');
+        const value = 'com.qa.test', id = 'own';
+        const settings = { platform: 'android', buildMode: 'normal', buildPath: 'project://build',
+            outputName: 'android', packages: { android: { packageName: value } } };
+        const builder = { getSupportedPlatforms: () => ['android'], preferences: { get: async () => settings },
+            getPlatformBuildSchema: () => android({ packageName: { type: 'string' } }) };
+        const field = control('package', packageKey, 'text');
+        let clicks = 0;
+        const button = {
+            filter() { return this; }, isVisible: async () => true, isEnabled: async () => true, count: async () => 1,
+            isEditable: async () => true, inputValue: async () => value, evaluateAll: async () => ({ fields: [field] }),
+            click() {
+                clicks++;
+                const options = structuredClone(settings);
+                if (mode === 'mismatch') options.packages.android.packageName = 'com.qa.other';
+                const task = { id, type: 'build', state: 'success', stage: 'build', options };
+                fs.writeFileSync(history, mode === 'history' ? 'private-invalid' :
+                    JSON.stringify({ BuildTaskManager: { taskMap: { [id]: task } } }));
+                if (mode === 'symlink') fs.symlinkSync(history, profile);
+                else fs.writeFileSync(profile, 'private-invalid');
+                if (mode === 'transient') setTimeout(() => fs.writeFileSync(profile, JSON.stringify({
+                    taskOptionsMap: { [id]: options.packages.android },
+                })), 15);
+                fs.mkdirSync(output, { recursive: true });
+                fs.writeFileSync(join(output, 'gradle.properties'), 'APPLICATION_ID=' + value);
+            },
+        };
+        const root = { childFrames: () => [], locator: () => button };
+        const report = await observeBuilder({
+            host: { version: '3.8.8', os: process.platform, projectPath: project, builderUiVersion: 'test', builderWebVersion: 'test' },
+            view: { root, page: { frames: () => [{ evaluate: async () => ({ invalid: [] }) }] } },
+            builder, build: createBuildSession(project, builder),
+            readCatalog: () => ({ catalog: { categories: [{ id: platform.categoryId }],
+                platforms: [{ id: 'android', categoryId: platform.categoryId, title: 'Android' }] } }),
+            readQueue: () => ({ free: true, tasks: clicks ? [{ id, state: 'success', platform: 'android' }] : [] }),
+            readNative: () => {
+                const records = persistedTasks(project, { allowUninitialized: true }) || {};
+                return { count: Object.keys(records).length, idle: true, records, taskRecords: records };
+            },
+            createNavigationAdapter: () => ({ root, navigation: () => ({ route: 'form', category: platform.categoryId }),
+                platformId: entry => entry.id, isForm: () => true, buildControl: () => button,
+                bindForm: () => ({ status: 'read', fields: [field] }) }),
+            selections: [{ platform, steps: [{ purpose: packageKey, target: value }] }], run: { id: 'snapshot' },
+        });
+        const row = report.execution?.cases[0];
+        assert.equal(clicks, 1, report.error || row?.reason);
+        assert.doesNotMatch(JSON.stringify(report), /private-invalid/);
+        if (mode === 'history' || mode === 'symlink') {
+            assert.ok(executionHold(report));
+            assert.equal(row.reason, mode === 'history' ? 'BUILD_NATIVE_JSON_UNREADABLE' : 'CREATOR3_PACKAGE_SNAPSHOT_SYMLINK');
+            return;
+        }
+        assert.equal(row.task?.state, 'success', row.reason);
+        assert.equal(executionHold(report), undefined);
+        assert.equal(row.outcome, { snapshot: 'unknown', mismatch: 'failed', transient: 'passed' }[mode]);
+        if (mode === 'snapshot') {
+            assert.equal(row.reason, 'BUILD_TASK_PARAMETERS_UNVERIFIED');
+            assert.deepEqual(report.tasks.readRetries.map(retry => retry.stage), ['receipt', 'receipt', 'task', 'task']);
+            assert.match(row.checks.find(check => check.id === 'native-parameters').reason, /快照无法解析/);
+            assert.equal(row.task.parameters[packageKey], undefined);
+            assert.equal(row.submission.receipt.parameters[packageKey], undefined);
+        }
+        if (mode === 'mismatch') assert.equal(row.reason, 'BUILD_TASK_PARAMETERS_CHANGED');
+    });
+}
+
 test('a replaced editor cannot supply the original SDK query', async () => {
     const { queryAndroidTools } = await import('../executor/adapters/creator3/android-tools.mjs');
     const session = androidSession();

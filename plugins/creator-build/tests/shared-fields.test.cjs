@@ -179,7 +179,7 @@ test('a shared task parameter is checked against the verified provider profile f
     writeProfile(provider, { current: { versionName: 'wrong' }, wrong: { versionName: 'v2' } });
     assert.equal(receipt().parametersMatch, false);
     writeProfile(provider, { wrong: { versionName: 'v2' } });
-    assert.equal(receipt().parametersMatch, false);
+    assert.equal(receipt().parametersMatch, undefined);
     native.options.packages = settings.packages;
     assert.equal(receipt().parametersMatch, true);
     await assert.rejects(build.prepare({ platform, operations: [{ binding: { ...binding, optionsKey: 'packages.sibling' }, target: 'v2' }] },
