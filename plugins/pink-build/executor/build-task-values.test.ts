@@ -204,3 +204,39 @@ test("vivo publish and Android debug compile old task checks into authored compa
     }
   }
 });
+
+test("L10N task comparison accepts omitted unchecked Catalogs but detects changed selections", () => {
+  const evidence = {
+    values: {
+      "packages.localization-editor.targetLanguageMap": {
+        en: { locale: "en", value: false },
+        "zh-Hans": { locale: "zh-Hans", value: true },
+      },
+    },
+    preserved: ["packages.localization-editor.targetLanguageMap"],
+  };
+  const task: Task = {
+    id: "observed-shape",
+    platform: "huawei-agc",
+    state: "waiting",
+    progress: 0,
+    caseOptions: {
+      "packages.localization-editor.targetLanguageMap": {
+        "zh-Hans": { locale: "zh-Hans", value: true },
+      },
+    },
+  };
+  assert.doesNotThrow(() => assertBuildTaskValues(task, evidence));
+  task.caseOptions!["packages.localization-editor.targetLanguageMap"] = {};
+  assert.throws(() => assertBuildTaskValues(task, evidence), /targetLanguageMap/);
+  task.caseOptions!["packages.localization-editor.targetLanguageMap"] = {
+    "zh-Hans": { locale: "zh-Hans", value: true },
+    en: { locale: "en", value: true },
+  };
+  assert.throws(() => assertBuildTaskValues(task, evidence), /targetLanguageMap/);
+  task.caseOptions!["packages.localization-editor.targetLanguageMap"] = {
+    "zh-Hans": { locale: "zh-Hans", value: true },
+    en: { locale: "en", value: "false" },
+  };
+  assert.throws(() => assertBuildTaskValues(task, evidence), /条目格式/);
+});

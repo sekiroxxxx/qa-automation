@@ -511,18 +511,3 @@ async function selectCases(
   }
   return cases;
 }
-
-export function finalCaseKeys(cases: BuildCase[]): string[] {
-  return [
-    ...new Set([
-      "bundleConfigs",
-      "md5CacheOptions.handleTemplateMd5Link",
-      "binGroupConfig.enable",
-      "binGroupConfig.threshold",
-      ...cases.flatMap((c) => [
-        ...Object.keys(c.finalized?.values ?? {}),
-        ...(c.finalized?.retained ?? []),
-      ]),
-    ]),
-  ];
-}

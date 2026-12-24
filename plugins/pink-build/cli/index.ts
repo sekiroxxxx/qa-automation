@@ -2,6 +2,9 @@ import { readFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { createPlugin } from "../plugin/index.js";
 import { requestSchema } from "@qa/automation-contracts";
+import { requireNodeVersion } from "../connectors/node-version.js";
+
+requireNodeVersion();
 
 const [command, input, output = "results"] = process.argv.slice(2);
 const plugin = await createPlugin({
@@ -12,7 +15,7 @@ const plugin = await createPlugin({
 if (command === "describe") console.log(JSON.stringify(await plugin.describe(), null, 2));
 else if (["preview", "run"].includes(command) && input) {
   const preview = await plugin.preview(
-    requestSchema.parse(JSON.parse(await readFile(input, "utf8"))),
+    requestSchema.parse(JSON.parse((await readFile(input, "utf8")).replace(/^\uFEFF/, ""))),
   );
   console.log(JSON.stringify(preview, null, 2));
   if (command === "run") {

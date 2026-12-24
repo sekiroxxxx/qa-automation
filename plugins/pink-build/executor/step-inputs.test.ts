@@ -281,14 +281,16 @@ test("material references reach the real operations without publishing secrets; 
     const stopped = ui(initial);
     assert.equal((await runConfigurationSteps(loaded, stopped.env)).outcome, "failed");
     assert.equal(stopped.opens(), 0);
-    await assert.rejects(loaded.inputs!.verify(), /与计划不符/);
+    await assert.rejects(loaded.inputs!.verify(), /材料文件与计划不符/);
     const reloaded = await w.load(doc(sample("android", targets)));
     assert.notEqual(valueHash(configurationStepsPlan(reloaded)), before);
     await writeFile(
       join(w.root, "assets/b.scene.meta"),
       JSON.stringify({ uuid: "changed-scene-uuid" }),
     );
-    await assert.rejects(reloaded.inputs!.verify(), /与计划不符/);
+    await assert.rejects(reloaded.inputs!.verify(), /工程场景与计划不符/);
+    await writeFile(join(w.root, "package.json"), '{"pink":{}}');
+    await assert.rejects(reloaded.inputs!.verify(), /工程 package\.json与计划不符/);
   } finally {
     await w.dispose();
   }

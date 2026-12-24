@@ -14,10 +14,11 @@
 | 扩展平台参数、增加产物判据、使用 CLI | [Creator 执行器](plugins/creator-build/README.md) · [接入器](plugins/creator-build/connectors/launcher/README.md) |
 | 维护预览、发现清单、任务或历史报告 | [自动化契约](contracts/automation/README.md) |
 | 维护 Mac / Windows 跨平台底座契约与红线 | [跨平台底座契约](docs/cross-platform-foundation.md) |
-| 运行 PinK 独立后端 | [PinK 构建说明](plugins/pink-build/README.md) · [构建用例索引](docs/pink-build-cases.md) |
-| 查阅早期范围和决策 | [自动化需求](docs/pink-automation-requirements-baseline.md) · [回归用例](docs/pink-regression-cases.md) · [历史记录](docs/archive/README.md) |
+| 新增 PinK 构建用例 | [源码准备与调试](plugins/pink-build/README.md#准备与运行) · [独立包使用与示例改写](plugins/pink-build/USAGE.md) · [换人复验](docs/qa-handoff.md#pink-构建复验) |
+| 开发 PinK 自动化 | [连接与实例交接](plugins/pink-build/connectors/README.md) · [扩展字段和检查](plugins/pink-build/README.md#扩展字段和检查) |
+| 编写 PinK 编辑器用例 | [首次接入与离线验证](docs/pink-editor-onboarding.md) · [独立开发练习](docs/pink-editor-exercise.md) · [资源树选择、独立断言和失败反例](examples/pink-editor/README.md) |
 
-## 一次测试如何完成
+## 工作台如何完成一次测试
 
 1. 工作台维护草稿和用例修订。查看版本不会改变勾选。执行器读取平台实际可用的字段和候选，按版本返回定义。
 2. 预览确认版本、工程、组合、参数、必要检查及未覆盖范围。若有局部故障，QA 可缩小范围并重新预览。已经确认的任务独立于后续编辑。

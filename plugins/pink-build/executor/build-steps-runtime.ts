@@ -1,8 +1,9 @@
 import type { Builder } from "./builder.js";
 import { ExecutionContext, ConfigurationOperationError } from "./configuration-context.js";
-import { discoverScenes } from "./case-inputs.js";
+import { discoverScenes, type SceneCandidate } from "./case-inputs.js";
 import { TaskObserver } from "./task-observer.js";
-import { waitFor } from "./common.js";
+import { waitForPanel } from "./cdp.js";
+import { WaitTimeoutError } from "./common.js";
 import { fieldFingerprint } from "./existing-platforms.js";
 import { sensitiveConfigurationField } from "./configuration-steps-contract.js";
 import type { BuildStepsPort } from "./build-steps.js";
@@ -11,6 +12,13 @@ import { assertBuildOnly } from "./configuration-stages.js";
 import { readStageUi } from "./stage-ui.js";
 import { readForm } from "./configuration-page.js";
 import { readBuildPreferences } from "./build-preferences.js";
+
+export function scenePathForLabel(label: unknown, candidates: SceneCandidate[]) {
+  const matches = candidates.filter(({ path }) => path.split("/").at(-1)?.replace(/\.scene$/, "") === label);
+  if (matches.length !== 1)
+    throw new ConfigurationOperationError("precondition", "场景显示名无法唯一对应工程资源，停止提交", "blocked");
+  return matches[0].path;
+}
 
 export interface StepBuilderBinding {
   builder: Builder;
@@ -142,6 +150,10 @@ export async function createStepBuildPort(
                 `提交快照缺少字段：${key}`,
                 "blocked",
               );
+            if (control.sceneLabels) {
+              const resolve = (value: unknown) => scenePathForLabel(value, scenes.candidates);
+              return [key, Array.isArray(control.value) ? control.value.map(resolve) : resolve(control.value)];
+            }
             return [
               key,
               sensitiveConfigurationField(key) && typeof control.value === "string"
@@ -194,19 +206,32 @@ export async function createStepBuildPort(
       }, onDispatch);
     },
     assertCard: async (task) => {
-      await session.verify();
       const builder = forPlatform(task.platform);
-      await bindings.find((binding) => binding.builder === builder)?.activate?.();
-      await builder.revealTask(task);
+      let located = false;
       try {
-        await waitFor(
+        await session.verify();
+        await bindings.find((binding) => binding.builder === builder)?.activate?.();
+        await builder.revealTask(task);
+        located = true;
+        await waitForPanel(
           "本次卡片成功",
           () => builder.successText(task.outputName!, task.platform),
           15_000,
           signal,
         );
       } catch (cause) {
-        if (signal.aborted || cause instanceof ConfigurationOperationError) throw cause;
+        if (cause instanceof ConfigurationOperationError && cause.disposition === "stop")
+          throw cause;
+        // A timeout looking for the batch does not establish a card verdict.
+        if (signal.aborted || !located || !(cause instanceof WaitTimeoutError))
+          throw new ConfigurationOperationError(
+            "context",
+            "无法确认本次成功卡片，停止后续操作",
+            "stop",
+            {
+              cause,
+            },
+          );
         throw new ConfigurationOperationError("assertion", "本次成功卡片核验失败", "failed", {
           cause,
           diagnostic: {
@@ -217,5 +242,5 @@ export async function createStepBuildPort(
       }
     },
   };
-  return { port, initialization, stop: () => observer.stop() };
+  return { port, initialization, poll: () => observer.poll(), stop: () => observer.stop() };
 }

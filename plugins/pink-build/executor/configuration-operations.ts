@@ -159,6 +159,7 @@ export interface ConfigurationRecord {
   readonly families: ConfigurationFamily[];
   readonly button?: boolean;
   mutated: boolean;
+  outputNameEdited?: boolean;
   restorationTrace: Array<{
     phase: string;
     field?: string;
@@ -574,11 +575,14 @@ export class ConfigurationOperations implements ConfigurationPort {
     await context.verify();
     context.beginMutation();
     if (field) for (const record of this.records) record.mutated = true;
-    let result: T;
+    let result: T | undefined;
     try {
       result = await action();
     } finally {
       context.endMutation();
+      // A failed input may already have reached the UI. A no-op set returns false.
+      if (field === "outputName" && mode === "input" && result !== false)
+        for (const record of this.records) record.outputNameEdited = true;
     }
     if (mode === "rebind") this.contextValue = await this.rebind();
     await this.context.verify();
@@ -663,8 +667,7 @@ export class ConfigurationOperations implements ConfigurationPort {
   async continueRecord(record: ConfigurationRecord): Promise<void> {
     this.assertRecord(record);
     await this.context.verify();
-    // PinK generates a new displayed output name on reopen. Its persisted
-    // preference is verified separately; later edits still block recovery.
+    // PinK can suggest a new output name when the page reopens.
     if (record.expected.has("outputName"))
       record.expected.set("outputName", await this.inspect("outputName"));
     this.records.add(record);
@@ -710,8 +713,9 @@ export class ConfigurationOperations implements ConfigurationPort {
       await stage("verify-context", undefined, () => this.context.verify());
       await this.verifyValues(record);
       const restored = new Set<string>();
-      // A fresh modal may display a generated output name different from its saved preference.
-      if (restoreSavedOutputName) restored.add("outputName");
+      // An observed name belongs to PinK unless this case actually edited it.
+      const skipDisplayedName = !record.outputNameEdited || !!restoreSavedOutputName;
+      if (skipDisplayedName) restored.add("outputName");
       // A changed physics/preset can expose native controls that the original preset hides.
       // Restore those observed values while they are still reachable, before switching back.
       const native = ["nativeCodeBundleMode", "wasmCompressionMode"];
@@ -804,7 +808,7 @@ export class ConfigurationOperations implements ConfigurationPort {
       if (restoreDebugLast) await restoreField("debug");
       if (record.mutated && reopen) await stage("reopen", undefined, () => this.reopen());
       for (const [key, original] of record.initial) {
-        if (restoreSavedOutputName && key === "outputName") continue;
+        if (skipDisplayedName && key === "outputName") continue;
         field = key;
         phase = "verify-restored-control";
         const actual = await this.inspect(field);

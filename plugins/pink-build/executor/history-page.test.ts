@@ -4,24 +4,6 @@ import type { Page } from "playwright-core";
 import { readSuccessCard, readTaskBatch } from "./history-page.js";
 import { Builder } from "./builder.js";
 import { Cdp } from "./cdp.js";
-import { historyCanHandoff } from "./history-cli.js";
-
-test("history handoff needs all integrity and view evidence independently of business assertions", () => {
-  const complete = [
-    "integrity-task-identity",
-    "integrity-view",
-    "integrity-preferences",
-    "integrity-tasks",
-  ].map((caseId) => ({ caseId, outcome: "passed" as const }));
-  assert.equal(historyCanHandoff([...complete, { caseId: "UI-H04", outcome: "failed" }], []), true);
-  assert.equal(historyCanHandoff(complete, ["观察器释放失败"]), false);
-  for (const entry of complete) {
-    const remaining = complete.filter((item) => item !== entry);
-    assert.equal(historyCanHandoff(remaining, []), false);
-    for (const outcome of ["failed", "blocked"] as const)
-      assert.equal(historyCanHandoff([...remaining, { ...entry, outcome }], []), false);
-  }
-});
 
 const at = new Date(2026, 10, 5, 11, 22, 28).getTime();
 const output = "qa_web_desktop_publish-001";

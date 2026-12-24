@@ -10,7 +10,7 @@ import { ExecutionContext, ConfigurationOperationError } from "./configuration-c
 import { configurationErrorDetail } from "./configuration-diagnostics.js";
 import { ConfigurationOperations, type ConfigurationPort } from "./configuration-operations.js";
 import type { CaseValue } from "./finalized-cases.js";
-import { waitFor, type Task } from "./common.js";
+import { waitFor, WaitTimeoutError, type Task } from "./common.js";
 
 test("runtime adapter captures declared fields with independent scene metadata without launching PinK", async () => {
   const project = await mkdtemp(join(tmpdir(), "pink-step-capture-"));
@@ -226,6 +226,24 @@ test("cross-category runtime establishes one baseline and routes clicks/cards wi
       "card:X-Application:new",
     ]);
     assert.equal(events.filter((e) => e.startsWith("baseline:")).length, 2);
+    const disconnect = async () => {
+      throw new Error("CDP disconnected");
+    };
+    const stopped = { code: "context", disposition: "stop" };
+    const activate = application.activate;
+    application.activate = disconnect;
+    await assert.rejects(runtime.port.assertCard(task), stopped);
+    application.activate = activate;
+    const reveal = application.builder.revealTask;
+    application.builder.revealTask = disconnect;
+    await assert.rejects(runtime.port.assertCard(task), stopped);
+    application.builder.revealTask = async () => {
+      throw new WaitTimeoutError("本次唯一记录批次");
+    };
+    await assert.rejects(runtime.port.assertCard(task), stopped);
+    application.builder.revealTask = reveal;
+    application.builder.successText = disconnect;
+    await assert.rejects(runtime.port.assertCard(task), stopped);
     const foreign: Task = { ...historical, id: "foreign", state: "processing", progress: 0 };
     beforeClickCheck = () => {
       latest = { at: 3, tasks: [historical, task, foreign] };

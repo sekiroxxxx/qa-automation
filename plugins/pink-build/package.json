@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Independent PinK automation backend",
   "engines": {
-    "node": ">=24"
+    "node": ">=24.2.0"
   },
   "scripts": {
     "build": "node scripts/build.mjs",

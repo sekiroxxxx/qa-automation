@@ -1,5 +1,6 @@
 import type { Page } from "playwright-core";
 import { Builder } from "./builder.js";
+import { waitForPanel } from "./cdp.js";
 import { readForm } from "./configuration-page.js";
 import { WaitTimeoutError, waitFor } from "./common.js";
 import { ConfigurationOperationError, type ExecutionContext } from "./configuration-context.js";
@@ -162,11 +163,18 @@ export async function discoverBuilderRoutes(
   const bindings: DiscoveredBuilder[] = [];
   const unready = new Map<string, ConfigurationOperationError>();
   const recordUnready = (entry: BuilderEntry, cause: unknown, home?: DiscoveredBuilder["home"]) => {
+    let observation = "打开 Builder 超时，未取得首页状态";
+    if (home) {
+      if (home.reason === "inaccessible-frame") observation = "部分内嵌页面无法读取";
+      else if (home.reason === "loading-frame") observation = "内嵌页面尚未加载完成";
+      else if (!home.cards.length) observation = "首页尚未显示平台卡片";
+      else observation = `首页已显示 ${home.cards.length} 张平台卡片，仍未满足就绪条件`;
+    }
     unready.set(
       entry.key,
       new ConfigurationOperationError(
         "precondition",
-        `构建入口 ${entry.label || entry.key} 的平台列表尚未完整就绪`,
+        `构建入口 ${entry.label || entry.key} 的平台列表尚未完整就绪（${observation}）`,
         "blocked",
         {
           cause,
@@ -207,7 +215,10 @@ export async function discoverBuilderRoutes(
     };
     // Own the connection immediately, including when a later readiness check fails.
     await register(binding);
-    if ((await builder.caseDom(readForm)).state !== "awaiting-dialog")
+    const view = await waitForPanel(
+      "检查构建入口配置页", () => builder.caseDom(readForm), Math.min(timeoutMs, 10_000), signal,
+    );
+    if (view.state !== "awaiting-dialog")
       throw new ConfigurationOperationError(
         "context",
         "构建入口中存在未归属配置页，保留原页面",
@@ -219,7 +230,7 @@ export async function discoverBuilderRoutes(
     await builder.home(() => session.verify());
     let previous = "";
     try {
-      binding.home = await waitFor(
+      binding.home = await waitForPanel(
         "当前构建入口的平台首页",
         async () => {
           const home = await builder.discoverHome();

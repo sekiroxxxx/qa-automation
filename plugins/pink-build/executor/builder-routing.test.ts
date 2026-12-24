@@ -7,6 +7,7 @@ import {
   readBuilderHomeScope,
   uniqueBuilderEntries,
 } from "./builder-entries.js";
+import { builderDocument } from "./cdp.js";
 import { Builder } from "./builder.js";
 import {
   discoverBuilderRoutes,
@@ -218,11 +219,13 @@ test("discovery waits only for selected scopes and blocks unresolved routes indi
   assert.deepEqual(mixed.resolve(scoped).binding.entry, game.entry);
   assert.throws(() => mixed.resolve(unscoped), blockedByThird);
   assert.throws(() => mixed.resolve(waiting), blockedByThird);
+  assert.throws(() => mixed.resolve(waiting), /首页尚未显示平台卡片/);
 
   loadingBeforeCards = true;
   const loading = await discover(waiting, scoped);
   assert.deepEqual(opened.splice(0), [game.entry.key, third.entry.key]);
   assert.throws(() => loading.resolve(waiting), blockedByThird);
+  assert.throws(() => loading.resolve(waiting), /打开 Builder 超时，未取得首页状态/);
   assert.deepEqual(loading.resolve(scoped).binding.entry, game.entry);
 
   const absent = { ...scoped, categoryId: "not-registered" };
@@ -300,6 +303,7 @@ function builderHome(categoryId: string, cards: Card[], changeCategoryBeforeClic
       evaluate: async (callback: (...args: never[]) => unknown, ...args: unknown[]) =>
         runInNewContext(`(${callback.toString()})(...args)`, {
           document,
+          builderDocument,
           CSS: { escape: (value: string) => value },
           args,
         }),
@@ -396,6 +400,7 @@ test("opening a platform preserves existing dialogs on the target Builder, inclu
   let state: FormView["state"] = "form";
   const clicks: string[] = [];
   target.builder = Object.assign(Object.create(Builder.prototype) as Builder, {
+    signal: new AbortController().signal,
     caseDom: async () => ({ state }),
     closeConfiguration: async () => {
       clicks.push("close");

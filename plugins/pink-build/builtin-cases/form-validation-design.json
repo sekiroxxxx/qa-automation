@@ -5329,16 +5329,16 @@
   "basisPolicy": "提示、转换、按钮和任务规则按用户已批准的当前行为基线回归；这不是独立产品需求或产品正确性结论。恢复/不创建游戏/不改引擎遵守测试合同。产品要求收紧、疑似缺陷与材料分别列明。",
   "evidencePolicy": "本稿只设计并读取源码/已有结果元数据；每个样本均未执行。已有局部历史证据不能给新增样本记通过。所有样本仍留在第四组，不增加平台、完整组合轮次或执行入口。",
   "sources": {
-    "host": "C:/Users/Administrator/Downloads/PinK-win32-x64-2610191958-0.0.2.0/resources/app/out/vs/platform/cocos/node/cocosHost.pink.js#CocosHostBuilder-addBuildTasks-jo",
-    "modal": "C:/Users/Administrator/Downloads/PinK-win32-x64-2610191958-0.0.2.0/resources/app/extensions/SUD.pink-builder/dist/web/custom-views/PlatformConfigModal.js",
-    "typed": "C:/Users/Administrator/Downloads/PinK-win32-x64-2610191958-0.0.2.0/resources/app/extensions/@pink-shared/dist/web/shared/pink-ui-kit.js#TypedField",
-    "sdk": "D:/PinK-test/cocos-sdk-win-26101915-0.2.0-beta.0/cocos-sdk-win-26101915-0.2.0-beta.0/dist/core/builder/share/validator.js",
-    "common": "D:/PinK-test/cocos-sdk-win-26101915-0.2.0-beta.0/cocos-sdk-win-26101915-0.2.0-beta.0/dist/core/builder/share/common-options-validator.js",
+    "host": "PinK 1958 · resources/app/out/vs/platform/cocos/node/cocosHost.pink.js#CocosHostBuilder-addBuildTasks-jo",
+    "modal": "PinK 1958 · resources/app/extensions/SUD.pink-builder/dist/web/custom-views/PlatformConfigModal.js",
+    "typed": "PinK 1958 · resources/app/extensions/@pink-shared/dist/web/shared/pink-ui-kit.js#TypedField",
+    "sdk": "SDK 26101915 beta.0 · dist/core/builder/share/validator.js",
+    "common": "SDK 26101915 beta.0 · dist/core/builder/share/common-options-validator.js",
     "platform": "custom SDK beta.0 对应平台 src/config.js、dist/view/build-config.js；quickgame 位于 packages/platforms/<插件>/dist",
     "openpaas": "custom SDK packages/platforms/sudv2/dist/config.js、view/build-config.js、hooks.js ensureGameAndPackageContext",
     "agc": "custom SDK dist/core/builder/platforms/huawei-agc/src/utils.js、hooks.js onBeforeBuild",
     "next": "custom SDK dist/core/builder/platforms/harmonyos-next/dist/view/build-config.js normalizeAppABIs；src/hooks.js ARK 分支",
-    "localRequired": "C:/Users/Administrator/Downloads/PinK-win32-x64-2610191958-0.0.2.0/resources/app/extensions/SUD.pink-builder/dist/web/custom-views/filePickerBridge.js:159"
+    "localRequired": "PinK 1958 · resources/app/extensions/SUD.pink-builder/dist/web/custom-views/filePickerBridge.js:159"
   },
   "schemaVersion": 1
 }

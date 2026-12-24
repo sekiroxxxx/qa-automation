@@ -30,7 +30,8 @@ function evidence(c, index) {
       { stepId: "values", output: checks("readback") },
       ...(build ? [
         { stepId: "submit", taskParameterChecks: checks("submission") },
-        { stepId: "success", taskParameterChecks: checks("terminal") },
+        { stepId: "success", operation: "assert", outcome: "passed", taskParameterChecks: checks("terminal"),
+          output: { taskId: "task-" + index, state: "success", parameters: "matched", card: "passed" } },
       ] : []),
     ],
     evidence: [],
@@ -168,6 +169,31 @@ test("PinK offline plans survive host confirmation, projection and offline recon
         const noTerminal = structuredClone(rows);
         noTerminal[0].steps.pop();
         assert.ok(project(noTerminal).items.some((item) => item.status === "unknown"));
+        const expected = preview.expectedItems[0].verification;
+        assert.ok(expected.checks.some((c) => c.id === "success-card" && c.required));
+        assert.ok(expected.uncovered.some((text) => text.includes("产物")));
+        for (const corruptCard of [
+          (step) => { delete step.output.card; },
+          (step) => { step.output.taskId = rows[1].tasks[0].taskId; },
+          (step, steps) => steps.push({ ...step, taskParameterChecks: [] }),
+        ]) {
+          const damaged = structuredClone(rows);
+          const steps = damaged[0].steps;
+          corruptCard(steps.at(-1), steps);
+          assert.equal(project(damaged).items[0].status, "unknown");
+        }
+        const failed = structuredClone(rows);
+        const step = failed[0].steps.at(-1);
+        step.outcome = "failed";
+        step.output.card = "failed";
+        const items = project(failed).items;
+        assert.equal(items[0].status, "failed");
+        assert.ok(items.some((item) => item.platformId === platforms[1] && item.status === "passed"));
+        const conflict = structuredClone(failed);
+        conflict[0].steps.push(rows[0].steps.at(-1));
+        assert.equal(project(conflict).items[0].status, "unknown");
+        failed[0].platform = platforms[1];
+        assert.equal(project(failed).items[0].status, "unknown");
       }
       if (grouped || mode === "configuration") {
         const unrestored = structuredClone(rows);
@@ -217,7 +243,7 @@ test("PinK offline plans survive host confirmation, projection and offline recon
     const rows = platforms.map((platform, index) => evidence({
       caseId: "collection." + platform, platform, steps: [{ op: "build.submit" }], finally: [],
     }, index));
-    for (const step of rows[0].steps) (step.output ?? step.taskParameterChecks)[1].field = width;
+    for (const step of rows[0].steps) (step.taskParameterChecks ?? step.output)[1].field = width;
     const catalog = new Map(chain.cases.map((c) => [c.id, c]));
     const { items } = projectExecutionGroups(request, preview, catalog, rows, rows, "unknown");
     const unsupported = items.find((row) => row.instanceId === "width" && row.platformId === platforms[1]);

@@ -38,23 +38,9 @@ export async function claimInstallation(executable: string, taskId: string) {
   return {
     useId: owner.useId,
     verify,
-    async bind(instance: PinkInstance, attached: boolean) {
+    async bind(instance: PinkInstance) {
       await verify();
-      if (attached) {
-        const previous = await readFile(last, "utf8").catch((error: NodeJS.ErrnoException) => {
-          if (error.code !== "ENOENT") throw error;
-        });
-        if (previous) {
-          const original = JSON.parse(previous).instance as PinkInstance;
-          if (
-            original.pid !== instance.pid ||
-            original.startedAt !== instance.startedAt ||
-            original.windowId !== instance.windowId ||
-            original.project !== instance.project
-          )
-            throw new Error("原 PinK 进程、工程或窗口已变化，请核对现场并保存退出后重新启动");
-        }
-      }
+      // .last is historical evidence. A continuation checks its own original instance.
       await writeFile(file, JSON.stringify({ ...owner, instance }));
     },
     async release(outcome: "unused" | "settled" | "unresolved") {
@@ -62,7 +48,9 @@ export async function claimInstallation(executable: string, taskId: string) {
       released = true;
       await verifyOwner();
       if (outcome === "unresolved")
-        throw new Error("PinK 操作或收尾待核对，已保留现场，禁止重复执行 " + file);
+        throw Object.assign(new Error("PinK 业务操作待核对，已保留现场，禁止重复执行 " + file), {
+          code: "PINK_USAGE_UNRESOLVED",
+        });
       if (outcome === "unused") await unlink(file);
       else await rename(file, last);
     },

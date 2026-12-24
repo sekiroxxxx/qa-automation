@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { ExecutionContext } from "./configuration-context.js";
 import { ConfigurationOperations, type ConfigurationPort } from "./configuration-operations.js";
 import { runConfigurationSteps } from "./configuration-steps.js";
+import { stepsSettled } from "./configuration-run-session.js";
 import {
   configurationStepsPlan,
   validateConfigurationSteps,
@@ -103,13 +104,16 @@ function fixture(mode: Mode = "normal", savedOutputNames?: Map<string, string>) 
     queueTimeoutMs: 2000,
     buildTimeoutMs: 2000,
     ...(savedOutputNames && {
-      readSavedOutputName: async (platform: string) => savedOutputNames.get(platform) ?? "",
+      readSavedOutputName: async (platform: string) => {
+        events.push(`read-saved:${platform}`);
+        return savedOutputNames.get(platform) ?? "";
+      },
     }),
     capture: async (operations) => ({
       configuration: {
         name: values.get(operations.platform)!.name,
         buildPath: "build",
-        outputName: operations.platform,
+        outputName: values.get(operations.platform)!.outputName ?? operations.platform,
         startScene: "scene",
         startSceneId: "uuid",
         selectedScenes: ["scene"],
@@ -127,7 +131,7 @@ function fixture(mode: Mode = "normal", savedOutputNames?: Map<string, string>) 
       const task: Task = {
         id: `task${clicks}`,
         platform: operations.platform,
-        outputName: operations.platform,
+        outputName: values.get(operations.platform)!.outputName ?? operations.platform,
         createdAt: at,
         state: "success",
         progress: 1,
@@ -214,6 +218,7 @@ function fixture(mode: Mode = "normal", savedOutputNames?: Map<string, string>) 
           read: async (field) => (await port.inspect(field))!,
           set: async (field, value) => {
             const changed = data[field] !== value;
+            if (field === "outputName") events.push(`set-output:${value}`);
             data[field] = String(value);
             dirty ||= changed;
             events.push(`set:${platform}`);
@@ -222,6 +227,7 @@ function fixture(mode: Mode = "normal", savedOutputNames?: Map<string, string>) 
             return changed;
           },
           restoreControl: async (field, value) => {
+            if (field === "outputName") events.push(`restore-output:${value.value}`);
             if (mode === "restore-failure" && platform === "web-desktop")
               throw new Error("restore unavailable");
             dirty ||= data[field] !== value.value;
@@ -248,6 +254,32 @@ function fixture(mode: Mode = "normal", savedOutputNames?: Map<string, string>) 
     },
   };
 }
+
+test("only a verified home isolates the first read failure, independently of handoff", async () => {
+  for (const mode of ["home", "unconfirmed", "stop"] as const) {
+    const doc = document(["web-desktop", "web-mobile", "android", "web-desktop"]);
+    if (mode === "stop") doc.cases[0].onFailure = "stop";
+    const f = fixture();
+    let opens = 0;
+    const result = await runConfigurationSteps(load(doc), {
+      ...f.env,
+      openConfiguration: async (platform) => {
+        if (platform !== "web-desktop") return f.env.openConfiguration(platform);
+        opens++;
+        throw new Error("可见 Builder 面板不唯一");
+      },
+      confirmHomeAfterOpenFailure: async () => mode === "home",
+    });
+    assert.equal(opens, 1);
+    assert.equal(result.outcome, "failed");
+    assert.equal(result.cases[0].failure?.code, "context");
+    assert.equal(stepsSettled(result), true);
+    assert.deepEqual(result.cases.map((c) => c.outcome), mode === "home"
+      ? ["failed", "passed", "passed", "skipped"]
+      : ["stopped", "skipped", "skipped", "skipped"]);
+    assert.deepEqual(f.tasks.map((t) => t.platform), mode === "home" ? ["web-mobile", "android"] : []);
+  }
+});
 
 test("named groups settle before the next one and keep field failures and task evidence separate", async () => {
   const doc = document(["web-desktop"]);
@@ -472,18 +504,30 @@ test("named groups impose a barrier across different platforms and fixed UI chec
   ]);
 });
 
-test("restoring build cases recover saved output names independently of the displayed names", async () => {
+test("only an explicit output edit restores the old preference after a build", async () => {
   const savedNames = new Map([["web-desktop", "original-folder"]]);
   const f = fixture("terminal-failure", savedNames);
   const doc = document(["web-desktop", "web-mobile"]);
-  const record = doc.cases[0].steps.find((step) => step.op === "record");
-  assert.ok(record);
-  record.fields.push("outputName");
+  for (const c of doc.cases) {
+    for (const step of c.steps)
+      if (step.op === "record" || step.op === "read") step.fields.push("outputName");
+    c.steps.splice(3, 0, {
+      id: "rename",
+      op: "set",
+      page: "page",
+      field: "outputName",
+      value: "qa-output",
+    });
+  }
 
   const result = await runConfigurationSteps(load(doc), f.env);
   assert.equal(result.cases[0].outcome, "failed");
   assert.equal(result.cases[1].outcome, "passed");
   assert.equal(f.clicks(), 2);
+  assert.deepEqual(
+    f.tasks.map((task) => task.outputName),
+    ["qa-output", "qa-output"],
+  );
   for (const item of result.cases) {
     assert.equal(item.restoration, "passed");
     assert.deepEqual(item.steps.find((step) => step.stepId === "close")?.output, {
@@ -633,3 +677,44 @@ test("task timeout during the next configuration stops before its click and bloc
   assert.equal(result.cases[2].outcome, "skipped");
   assert.ok("taskMayStillBeRunning" in result && result.taskMayStillBeRunning);
 });
+
+for (const mode of ["configuration", "build", "build with a no-op set"]) {
+  test(`${mode} leaves PinK's suggested output name alone`, async () => {
+    const build = mode !== "configuration";
+    const sameName = mode === "build with a no-op set";
+    const saved = new Map([["web-desktop", "old-folder"]]);
+    const f = fixture("normal", saved);
+    const doc = document(["web-desktop"]);
+    const { steps } = doc.cases[0];
+    if (!build) steps.splice(5);
+    for (const step of steps) {
+      // Observing the name, even in a recovery record, is not a request to change it.
+      if (step.op === "record" || step.op === "read") step.fields.push("outputName");
+      if (step.op === "read" && !build) delete step.scope;
+    }
+    if (sameName)
+      steps.splice(3, 0, {
+        id: "same",
+        op: "set",
+        page: "page",
+        field: "outputName",
+        value: "next-available-web-desktop-0",
+      });
+    const result = await runConfigurationSteps(load(doc), {
+      ...f.env,
+      build: build ? f.env.build : undefined,
+    });
+    const [item] = result.cases;
+    assert.equal(item.outcome, "passed");
+    assert.equal(item.restoration, "passed");
+    assert.equal(f.values.get("web-desktop")!.name, "original:web-desktop");
+    assert.equal(f.clicks(), build ? 1 : 0);
+    if (build) assert.equal(f.tasks[0].outputName, "next-available-web-desktop-0");
+    assert.equal(saved.get("web-desktop"), `next-available-web-desktop-${build ? 1 : 0}`);
+    assert.deepEqual(
+      f.events.filter((event) => /^(read-saved|set-output|restore-output):/.test(event)),
+      sameName ? ["read-saved:web-desktop", "set-output:next-available-web-desktop-0"] : [],
+    );
+    assert.equal(item.steps.find((step) => step.stepId === "close")?.output, undefined);
+  });
+}

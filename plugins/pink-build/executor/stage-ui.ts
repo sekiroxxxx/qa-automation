@@ -7,10 +7,42 @@ import { ConfigurationOperationError } from "./configuration-context.js";
 /** Read only the StageButtons subtree of the verified modal, never a history card. */
 export function readStageUi(document: Document): StageView {
   const modal = document.querySelector('button[aria-label="Close"]')?.parentElement?.parentElement;
-  if (!modal?.getClientRects().length) throw new Error("阶段区缺少配置页身份");
   const visible = (e: Element) =>
     !!e.getClientRects().length &&
     document.defaultView!.getComputedStyle(e).visibility !== "hidden";
+  if (!modal?.getClientRects().length) {
+    const scope = ".builder-application-page .configuration-build-buttons";
+    const bars = [...document.querySelectorAll(scope)].filter(visible);
+    if (bars.length !== 1) throw new Error("阶段区缺少配置页身份");
+    const buttons = [...bars[0].querySelectorAll<HTMLButtonElement>("button[data-build-action]")].filter(visible);
+    const stages = buttons.map((button) => button.dataset.buildAction!);
+    const groups = [...bars[0].querySelectorAll(".build-button-group")].filter(visible);
+    const links = [...bars[0].querySelectorAll<HTMLButtonElement>("button.build-button-link")].filter(visible);
+    if (
+      stages[0] !== "build" ||
+      new Set(stages).size !== stages.length ||
+      stages.some((stage) => !["build", "make", "run", "publish", "upload"].includes(stage)) ||
+      groups.length !== buttons.length ||
+      links.length !== groups.length - 1 ||
+      buttons.some((button, i) => !groups[i].contains(button)) ||
+      links.some((control, i) => !groups[i + 1].contains(control))
+    ) throw new Error("新版阶段组合尚未支持或阶段身份不明确");
+    const unavailable = (button: HTMLButtonElement) =>
+      button.disabled || !!button.closest('[aria-disabled="true"]');
+    return {
+      groups: stages.map((stage) => [stage]),
+      visible: stages,
+      buttons: buttons.map((button, i) => ({
+        stage: stages[i], label: button.innerText.trim(), disabled: unavailable(button),
+        selector: `${scope} button[data-build-action="${stages[i]}"]`,
+      })),
+      links: links.map((control, i) => ({
+        previous: stages[i], stage: stages[i + 1], disabled: unavailable(control),
+        selector: `${scope} .build-button-group:nth-child(${i + 2}) button.build-button-link`,
+      })),
+      unlinks: [],
+    };
+  }
   const labels: Record<string, string> = {
     构建: "build",
     Build: "build",

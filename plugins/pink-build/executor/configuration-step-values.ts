@@ -40,7 +40,6 @@ export function preparationFields(field: string, target?: CaseValue): string[] |
   if (/^packages\.[\w-]+\.encrypted$/.test(field)) return [field, "debug"];
 }
 
-/** The same bounded preparations previously embedded in finalized-flow.assign. */
 export async function prepareConfigurationWrite(
   operations: ConfigurationOperations,
   field: string,

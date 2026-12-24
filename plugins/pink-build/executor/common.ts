@@ -1,5 +1,5 @@
 export { waitFor, WaitTimeoutError } from "../connectors/wait.js";
-import type { ConnectionOptions } from "../connectors/session.js";
+import type { ConnectionOptions } from "../connectors/index.js";
 
 export interface Options extends ConnectionOptions {
   timeoutMs: number;

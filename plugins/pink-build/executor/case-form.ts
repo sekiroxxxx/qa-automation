@@ -31,6 +31,7 @@ export interface CaseControl {
   kind: "boolean" | "number" | "string" | "enum" | "select" | "array" | "map";
   disabled: boolean;
   derivedFrom?: string;
+  sceneLabels?: boolean;
   protocol?: "file" | "project";
   choices?: Array<{
     value: string;
@@ -306,6 +307,65 @@ export class CaseForm {
     const control = await this.builder.caseDom(
       (document, key, hint, fieldLabels, choiceLabels) => {
         const visible = (el: Element) => (el as HTMLElement).getClientRects().length > 0;
+        const disabled = (el: Element) =>
+          el.getAttribute("aria-disabled") === "true" ||
+          el.hasAttribute("data-disabled") ||
+          document.defaultView!.getComputedStyle(el).pointerEvents === "none" ||
+          ("disabled" in el && (el as HTMLInputElement).disabled);
+        if (key === "startScene" || key === "scenes") {
+          const selector = ".builder-application-page .builder-application-form .builder-scene-field .builder-scene-list";
+          const lists = [...document.querySelectorAll(selector)].filter(visible);
+          if (lists.length > 1) throw new Error("场景列表不唯一");
+          if (lists.length) {
+            const list = lists[0];
+            const box = list.closest(".builder-scene-box");
+            const search = box?.querySelector<HTMLInputElement>('input[type="search"]');
+            if (!search || search.value || list.getAttribute("aria-busy") !== "false") return null;
+            const items = [...list.querySelectorAll(".builder-scenes > li")];
+            const selected: string[] = [];
+            const initial: string[] = [];
+            for (const row of items) {
+              const checkbox = row.querySelector<HTMLInputElement>('input[type="checkbox"]');
+              const name = row.querySelector("label > span:last-child")?.textContent?.trim();
+              if (!checkbox || checkbox.indeterminate || !name) return null;
+              if (checkbox.checked) selected.push(name);
+              if (row.querySelector('.builder-scene-home[aria-pressed="true"]')) initial.push(name);
+            }
+            const picker = document.querySelector("#builder-start-scene .builder-select-value");
+            if (initial.length !== 1 || !selected.includes(initial[0]) ||
+              initial[0] !== picker?.textContent?.trim() ||
+              String(selected.length) !== box?.querySelector(".builder-scene-selection small")?.textContent?.trim())
+              return null;
+            // Only read selections here. A label cannot safely address a scene for edits.
+            return key === "startScene"
+              ? {kind: "string" as const, value: initial[0], selector, disabled: true, sceneLabels: true}
+              : {kind: "array" as const, value: selected.sort(), selector, disabled: true, sceneLabels: true};
+          }
+        }
+        if (["debug", "md5Cache", "outputName", "name", "buildPath"].includes(key)) {
+          // Re-query from the same Builder root for every click, including restoration.
+          const type = key === "debug" || key === "md5Cache" ? "checkbox" : "text";
+          const selector = `.builder-application-page .builder-application-form input[type="${type}"][id='field-["common","${key}"]']`;
+          const inputs = document.querySelectorAll<HTMLInputElement>(selector);
+          if (inputs.length > 1) throw new Error(`用例字段不唯一：${key}`);
+          const input = inputs[0];
+          if (input) {
+            if (
+              !visible(input) ||
+              document.defaultView!.getComputedStyle(input).visibility !== "visible" ||
+              input.indeterminate
+            )
+              return null;
+            if (type === "text")
+              return { kind: "string" as const, value: input.value, selector, disabled: disabled(input) };
+            return {
+              kind: "boolean" as const,
+              value: input.checked,
+              selector,
+              disabled: disabled(input),
+            };
+          }
+        }
         const path = (el: Element): string => {
           const pieces: string[] = [];
           for (let node: Element | null = el; node; node = node.parentElement) {
@@ -356,11 +416,6 @@ export class CaseForm {
           if (choices.length !== 1) throw new Error(`用例子字段不唯一：${key}`);
           row = choices[0];
         }
-        const disabled = (el: Element) =>
-          el.getAttribute("aria-disabled") === "true" ||
-          el.hasAttribute("data-disabled") ||
-          document.defaultView!.getComputedStyle(el).pointerEvents === "none" ||
-          ("disabled" in el && (el as HTMLInputElement).disabled);
         const inputs = [
           ...row.querySelectorAll<HTMLInputElement>(
             'input:not([type="hidden"]):not([type="checkbox"])',
@@ -574,7 +629,9 @@ export class CaseForm {
     return this.builder.caseDom((document, selector) => {
       const control = document.querySelector(selector);
       const field =
-        control?.closest(".typed-field-wrapper") ?? control?.closest('[data-slot="field"]');
+        control?.closest(".typed-field-wrapper") ??
+        control?.closest('[data-slot="field"]') ??
+        control?.closest(".builder-field");
       const row = field?.parentElement;
       const optionRow = control?.closest("[data-option-key]");
       // Current native custom views render a styled sibling div, not role=alert.
@@ -906,6 +963,7 @@ export class CaseForm {
         "precondition",
         `PinK 未提供可选的 API Level：${key} / ${String(target)}`,
         "blocked",
+        { diagnostic: { phase: "choice-unavailable-before-input" } },
       );
     if (key.endsWith(".appABIs") && current.kind === "array" && Array.isArray(target)) {
       const unavailable = target.find(
@@ -919,6 +977,7 @@ export class CaseForm {
           "precondition",
           `PinK 未提供可选的 ABI：${key} / ${String(unavailable)}`,
           "blocked",
+          { diagnostic: { phase: "choice-unavailable-before-input" } },
         );
     }
     const commitApi =

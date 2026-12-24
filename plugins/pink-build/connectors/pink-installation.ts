@@ -1,10 +1,17 @@
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { access, realpath, stat } from "node:fs/promises";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
+
+export async function resolvePinkTarget(app: string, project: string) {
+  if (!isAbsolute(project) || !(await stat(project).catch(() => null))?.isDirectory())
+    throw new Error("请选择有效的测试工程目录，再启动并接入 PinK。");
+  const { executable } = await resolvePinkInstallation(app);
+  return { pink: executable, project: await realpath(project) };
+}
 
 export function macAppForExecutable(executable: string): string | undefined {
   const macOS = dirname(executable);

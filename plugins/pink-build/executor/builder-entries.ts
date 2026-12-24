@@ -1,5 +1,5 @@
 import type { Page } from "playwright-core";
-import { verifyPageUse } from "../connectors/session.js";
+import { verifyPageUse } from "../connectors/index.js";
 import { ConfigurationOperationError } from "./configuration-context.js";
 import { waitFor } from "./common.js";
 

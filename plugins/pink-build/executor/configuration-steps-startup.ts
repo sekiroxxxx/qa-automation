@@ -3,7 +3,7 @@ import { createStepBuildPort } from "./build-steps-runtime.js";
 import { ConfigurationOperationError } from "./configuration-context.js";
 import { readFile, realpath, stat, mkdir, writeFile } from "node:fs/promises";
 import { type ExecutionStop, checkExecutionStop } from "./execution-stop.js";
-import { ConfigurationRunSession } from "./configuration-run-session.js";
+import { ConfigurationRunSession, stepsSettled } from "./configuration-run-session.js";
 import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 import type { Builder } from "./builder.js";
@@ -14,10 +14,11 @@ import {
   type LoadedConfigurationSteps,
 } from "./configuration-steps-contract.js";
 import { runConfigurationSteps, type ConfigurationStepCaseResult } from "./configuration-steps.js";
-import { resolvePinkInstallation } from "../connectors/pink-installation.js";
+import { openPink, engineSelection, resolvePinkInstallation, verifyPageUse } from "../connectors/index.js";
 import { sealPlan, valueHash, contentHash } from "./plan-integrity.js";
-import { startSession, engineSelection } from "../connectors/session.js";
-import { type Options } from "./common.js";
+import { WaitTimeoutError, type Options } from "./common.js";
+import { ambiguousPanel } from "./cdp.js";
+import { builderEntryTab } from "./builder-entries.js";
 import { readForm, type FormView } from "./configuration-page.js";
 import { createResultCheckpoint, type CheckpointWriteError } from "./result-checkpoint.js";
 import { platformEntry } from "./platform-catalog.js";
@@ -116,11 +117,19 @@ export async function configurationStepsLaunchPlan(
     throw new Error("端口或配置、排队、构建超时无效");
   const { executable: pink, productFile } = await resolvePinkInstallation(input.pink),
     project = await realpath(resolve(input.project));
-  const projectPackage = JSON.parse(await readFile(join(project, "package.json"), "utf8"));
+  const manifest = join(project, "package.json");
+  const contents = await readFile(manifest, "utf8");
+  let projectPackage: unknown;
+  try {
+    projectPackage = JSON.parse(contents.replace(/^\uFEFF/, ""));
+  } catch {
+    throw new Error(`工程清单不是有效 JSON，请检查 ${manifest}`);
+  }
   if (!projectPackage || typeof projectPackage !== "object" || Array.isArray(projectPackage))
-    throw new Error("工程缺少有效 package.json");
+    throw new Error(`工程清单应为 JSON 对象，请检查 ${manifest}`);
+  const projectMarkers = ["pink", "creator"].filter((key) => Object.hasOwn(projectPackage, key));
   const productBytes = await readFile(productFile);
-  const product = JSON.parse(productBytes.toString("utf8"));
+  const product = JSON.parse(productBytes.toString("utf8").replace(/^\uFEFF/, ""));
   if (loaded.inputs?.preview.project && loaded.inputs.preview.project !== project)
     throw new Error("步骤场景与启动工程不一致，请重新加载步骤文件");
   if (!(await stat(project)).isDirectory()) throw new Error("工程路径不是目录");
@@ -143,6 +152,7 @@ export async function configurationStepsLaunchPlan(
     startup: {
       pink,
       project,
+      projectMarkers,
       hostPlatform: process.platform,
       port: input.port,
       configurationTimeoutMs: input.configurationTimeoutMs,
@@ -158,6 +168,23 @@ export async function configurationStepsLaunchPlan(
   });
 }
 type LaunchPlan = Awaited<ReturnType<typeof configurationStepsLaunchPlan>>;
+
+/** These are configuration observations, not proof of the engine loaded by PinK. */
+export function builderBlockReason(
+  error: ConfigurationOperationError,
+  startup: Pick<LaunchPlan["startup"], "project" | "projectMarkers">,
+  engine: Awaited<ReturnType<typeof engineSelection>>,
+) {
+  if (error.diagnostic?.phase !== "entry-readiness") return error.message;
+  const markers = startup.projectMarkers.length
+    ? "包含 " + startup.projectMarkers.join("、") + " 字段"
+    : "未见 pink 或 creator 字段";
+  const selection =
+    engine.basis === "unavailable"
+      ? "无法读取引擎设置"
+      : `引擎设置为 ${engine.type || "类型未指定"} / ${engine.version || "版本未指定"}`;
+  return `${error.message}。工程 ${startup.project} 的 package.json ${markers}。${selection}，请核对实际加载的引擎和 Builder 首页。`;
+}
 
 export async function verifyConfigurationStepsPlan(file: string, current: LaunchPlan) {
   const value = JSON.parse((await readFile(file, "utf8")).replace(/^\uFEFF/, ""));
@@ -185,6 +212,12 @@ async function fileHash(file: string) {
     throw error;
   }
 }
+function hasSensitiveControls(view: FormView) {
+  return [...view.fields, ...view.unkeyedFields].some((field) =>
+    field.controls.some((control) => control.redacted),
+  );
+}
+
 function formValues(view: FormView) {
   return {
     fields: view.fields
@@ -247,6 +280,8 @@ export async function runConfigurationStepsFromStartup(
       ),
     );
   const before = await hashes();
+  let tasksBeforeOpen = before.tasks;
+  let unexpectedChange = false;
   const configuredEngine = await engineSelection(options.project);
   const run = new ConfigurationRunSession(stopControl);
   const stop = run.stop;
@@ -298,7 +333,8 @@ export async function runConfigurationStepsFromStartup(
       before.globalSettings === after.globalSettings &&
       before.projectSettings === after.projectSettings;
     data.engineSettingsUnchanged = engineUnchanged;
-    if (engineUnchanged && ((v2 && data.buildAttempted === true) || before.tasks === after?.tasks))
+    if (!unexpectedChange && engineUnchanged &&
+        ((v2 && data.buildAttempted === true) || before.tasks === after?.tasks))
       return true;
     data.outcome = "failed";
     warnings.push("任务文件存在非预期变化或引擎设置改变，需要核查");
@@ -334,23 +370,23 @@ export async function runConfigurationStepsFromStartup(
     }
     data.phase = "connecting";
     await publish();
-    const connection = await startSession(
-      options,
-      run.workSignal,
-      (info) => {
+    const connection = await openPink({
+      pink: options.pink,
+      project: options.project,
+      port: options.port,
+      signal: run.workSignal,
+      taskId: directory,
+      onLaunch(info) {
         data.launch = info;
       },
-      directory,
-    );
+    });
     // Entry discovery is read-only. Once case execution starts, only the
     // final native task and restoration evidence can authorize handoff.
     let settled = true;
     run.ownBrowser({
       async close() {
         const intact = await checkProtectedFiles();
-        await connection.finish(
-          settled && intact && run.cleanup.every((entry) => entry.outcome === "passed"),
-        );
+        await connection.finish(settled && intact);
       },
     });
     const { page, identity } = connection;
@@ -428,7 +464,10 @@ export async function runConfigurationStepsFromStartup(
         status: binding ? "ready" : "blocked",
         ...(binding
           ? { entry: binding.entry }
-          : { reason: error?.message, diagnostic: error?.diagnostic }),
+          : {
+              reason: error && builderBlockReason(error, plan.startup, configuredEngine),
+              diagnostic: error?.diagnostic,
+            }),
       };
     });
     if (v2) {
@@ -447,7 +486,7 @@ export async function runConfigurationStepsFromStartup(
                 error.diagnostic?.phase === "entry-readiness"
                   ? "runtime-readiness"
                   : "execution-support",
-              reason: error.message,
+              reason: builderBlockReason(error, plan.startup, configuredEngine),
             },
           ],
         };
@@ -561,6 +600,33 @@ export async function runConfigurationStepsFromStartup(
       evidenceKind: "runtime",
       preflight: executionPreflight,
       build: buildRuntime?.port,
+      confirmHomeAfterOpenFailure: async (platform, error) => {
+        const readFailure = error instanceof ConfigurationOperationError &&
+          error.code === "context" && error.diagnostic?.phase === "configuration-open" &&
+          (ambiguousPanel(error.cause) || error.cause instanceof WaitTimeoutError);
+        if (!readFailure && !ambiguousPanel(error)) return false;
+        const current = await hashes().catch(() => undefined);
+        unexpectedChange ||= !current || current.tasks !== tasksBeforeOpen ||
+          current.projectSettings !== before.projectSettings || current.globalSettings !== before.globalSettings;
+        if (unexpectedChange) return false;
+        const { binding } = routeFor(platform);
+        if (builder !== binding.builder) return false;
+        await verifyPageUse(page);
+        const tab = builderEntryTab(page, binding.entry);
+        if (await tab.count() !== 1 || await tab.getAttribute("aria-expanded") !== "true")
+          return false;
+        const home = await builder.discoverHome();
+        if (!home.ready || home.categoryId !== binding.home.categoryId ||
+            valueHash(home.cards) !== valueHash(binding.home.cards)) return false;
+        const controls = await builder.caseDom(readBuilderHome);
+        if (!controls.ready || controls.buttons.history.disabled !== false ||
+            (await builder.caseDom(readForm)).state !== "awaiting-dialog") return false;
+        if (await builder.caseDom((doc) =>
+          [...doc.querySelectorAll('.history-page,.pk-build-inner,[role="dialog"],.builder-application-page')]
+            .some((node) => node.getClientRects().length))) return false;
+        await buildRuntime?.poll();
+        return true;
+      },
       checkCapabilities: async (operations, steps) => {
         if (!(operations instanceof BuilderConfiguration))
           throw new Error("缺少运行时配置能力检查适配");
@@ -639,11 +705,7 @@ export async function runConfigurationStepsFromStartup(
             2,
           ),
         );
-        if (
-          [...view.fields, ...view.unkeyedFields].some((f) =>
-            f.controls.some((control) => control.redacted),
-          )
-        )
+        if (hasSensitiveControls(view))
           return { scene, unavailable: "页面含敏感控件，仅保存脱敏 DOM 现场，不截图" };
         const screenshot = `${stem}.png`;
         try {
@@ -656,6 +718,10 @@ export async function runConfigurationStepsFromStartup(
       openConfiguration: async (platform) => {
         console.log(`[steps] 打开配置：${platform}`);
         const route = routeFor(platform);
+        // Completed builds may already have changed tasks.json. Compare the read-only
+        // open against its own starting point, never rebase the engine settings.
+        if (v2 && data.buildAttempted === true)
+          tasksBeforeOpen = await fileHash(protectedFiles.tasks);
         const previous = legacyConfiguration;
         legacyConfiguration = undefined;
         await previous?.close();
@@ -704,29 +770,27 @@ export async function runConfigurationStepsFromStartup(
     }
     if (!v2 && safe && baseline && legacyConfiguration) {
       await legacyConfiguration.context.verify();
-      const after = formValues(await builder!.configurationPage());
+      const view = await builder!.configurationPage();
+      const after = formValues(view);
       data.configurationAfter = after;
       data.configurationRestored = valueHash(baseline) === valueHash(after);
       if (!data.configurationRestored) throw new Error("最终配置与原配置不一致，保留现场");
-      await page
-        .screenshot({ path: join(directory, "restored.png"), timeout: 5000 })
-        .catch(() => warnings.push("最终恢复现场截图不可用"));
+      const sensitive = hasSensitiveControls(view);
+      if (!sensitive)
+        await page
+          .screenshot({ path: join(directory, "restored.png"), timeout: 5000 })
+          .catch(() => warnings.push("最终恢复现场截图不可用"));
       for (const c of cases as Array<
         ConfigurationStepCaseResult & { screenshotOmittedReason?: string }
       >)
-        c.screenshotOmittedReason = "配置步骤未截图断言瞬间；最终恢复现场为同目录 restored.png";
+        c.screenshotOmittedReason = sensitive
+          ? "页面含敏感控件，未截取最终恢复现场"
+          : "配置步骤未截图断言瞬间；最终恢复现场为同目录 restored.png";
       // A policy stop after successful recovery is safe to close; hard failures retain the page.
       if (!result.stopped || cases.some((c) => c.stopReason?.code === "case-policy"))
         await legacyConfiguration.close();
     }
-    settled =
-      safe &&
-      !("taskMayStillBeRunning" in result && result.taskMayStillBeRunning) &&
-      cases.every(
-        (item) =>
-          !item.tasks?.some((task) => task.attempted && !task.collected) &&
-          !["context", "submission", "task"].includes(item.stopReason?.code ?? ""),
-      );
+    settled = stepsSettled(result);
   } catch (error) {
     data.fatal = error instanceof Error ? error.message : "步骤启动或收尾失败";
     data.fatalDiagnostic = configurationErrorDetail(error);
@@ -738,7 +802,9 @@ export async function runConfigurationStepsFromStartup(
     await run.finish(async (cleanup) => {
       for (const entry of cleanup)
         if (entry.outcome === "failed") {
-          warnings.push(`${entry.resource}释放失败`);
+          warnings.push(entry.code === "PINK_USAGE_UNRESOLVED"
+            ? `PinK 使用状态待核对：${entry.reason}`
+            : `${entry.resource}释放失败`);
           data.outcome = "failed";
         }
       await checkpoint.drain();

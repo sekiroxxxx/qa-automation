@@ -70,7 +70,11 @@ function lookup(materials: InputMaterials, name: string): unknown {
 
 /** Uses the four-group input resolver. Public metadata never contains resolved credentials. */
 export async function loadStepInputs(document: BuildStepsDocument, options: StepInputOptions = {}) {
-  const project = options.project ? await realpath(resolve(options.project)) : undefined;
+  const project = options.project
+    ? await realpath(resolve(options.project)).catch((error: NodeJS.ErrnoException) => {
+        throw new Error(`无法定位测试工程目录 ${options.project}（${error.code}）`, { cause: error });
+      })
+    : undefined;
   const materialsPath = options.materials ? resolve(options.materials) : undefined;
   let materials: InputMaterials;
   try {
@@ -156,7 +160,14 @@ export async function loadStepInputs(document: BuildStepsDocument, options: Step
     documentSha256: valueHash(document),
     project,
     projectPackageSha256: project
-      ? contentHash(await readFile(join(project, "package.json")))
+      ? await readFile(join(project, "package.json")).then(
+          contentHash,
+          (error: NodeJS.ErrnoException) => {
+            throw new Error(`无法读取工程清单 ${join(project, "package.json")}（${error.code}）`, {
+              cause: error,
+            });
+          },
+        )
       : undefined,
     materialsPath,
     materialsSha256: materialsPath ? contentHash(await readFile(materialsPath)) : undefined,
@@ -187,16 +198,24 @@ export class StepInputs {
     return structuredClone(this.#preview);
   }
   async verify() {
-    try {
-      const current = await loadStepInputs(this.#document, this.#options);
-      if (valueHash(current.preview) !== valueHash(this.#preview)) throw new Error("输入已变化");
-    } catch {
-      throw new ConfigurationOperationError(
-        "snapshot",
-        "工程场景或材料与计划不符，请重新预览",
-        "stop",
-      );
-    }
+    const before = this.#preview;
+    const current = await loadStepInputs(this.#document, this.#options).catch(() => undefined);
+    const after = current?.preview;
+    if (after && valueHash(after) === valueHash(before)) return;
+    let category = "步骤输入";
+    if (!after) {
+      const manifest = before.project
+        ? await readFile(join(before.project, "package.json")).then(contentHash, () => undefined)
+        : undefined;
+      category = manifest !== before.projectPackageSha256
+        ? "工程 package.json 已变化或无法读取，"
+        : "工程场景或材料无法重新读取，";
+    } else if (after.project !== before.project) category = "工程目录";
+    else if (after.projectPackageSha256 !== before.projectPackageSha256) category = "工程 package.json";
+    else if (after.materialsSha256 !== before.materialsSha256) category = "材料清单";
+    else if (valueHash(after.files) !== valueHash(before.files)) category = "材料文件";
+    else if (valueHash(after.scenes) !== valueHash(before.scenes)) category = "工程场景";
+    throw new ConfigurationOperationError("snapshot", `${category}与计划不符，请重新预览`, "stop");
   }
   case(caseId: string) {
     const definition = this.#document.cases.find((c) => c.caseId === caseId);

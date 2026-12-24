@@ -36,7 +36,7 @@ const planSchema = z.object({
   schemaVersion: z.literal(1),
   executor: executorIdentitySchema.optional(),
   integrity: z.object({ algorithm: z.literal("sha256"), sha256: z.string() }),
-  startup: z.object({ pink: z.string(), project: z.string() }),
+  startup: z.object({ pink: z.string(), project: z.string(), version: z.string().nullish() }),
   steps: z.object({
     execution: z.object({ willSubmit: z.boolean() }).optional(),
     preflight: z.array(preflightCaseSchema).optional(),
@@ -174,6 +174,12 @@ export class PinkBuildExecutor {
     const bytes = await readFile(planPath),
       plan = currentPlanSchema.parse(JSON.parse(bytes.toString("utf8")));
     await contract.verifyExecutorIdentity(plan.executor);
+    // Compare the sealed installation metadata. The worker rechecks this plan before connecting.
+    const expectedVersion = request.version.trim();
+    if (expectedVersion && plan.startup.version !== expectedVersion)
+      throw new Error(
+        `PinK 预期版本为 ${expectedVersion}，安装版本${plan.startup.version ? "为 " + plan.startup.version : "无法确认"}。请核对目标安装后重新预览。`,
+      );
     const building = request.executionMode === "build";
     const preflight = plan.steps.preflight;
     if (!preflight) throw new Error("执行计划缺少完整预检清单");

@@ -1,0 +1,22 @@
+{
+  "requestId": "web-desktop-debug-01",
+  "chainId": "build",
+  "title": "Web 桌面调试开关回读与恢复",
+  "target": {
+    "executable": "<PinK 安装的绝对路径>",
+    "projectPath": "<隔离测试工程的绝对路径>",
+    "version": "<预期的 PinK 版本>",
+    "platforms": ["web-desktop"],
+    "mode": "configuration"
+  },
+  "collection": {
+    "id": "web-desktop-settings",
+    "title": "Web 桌面配置",
+    "pluginId": "pink-build",
+    "chainId": "build",
+    "revision": "field-cases-2026-11-26-v1",
+    "cases": [
+      { "instanceId": "debug", "caseId": "field.debug", "parameters": { "value": false } }
+    ]
+  }
+}

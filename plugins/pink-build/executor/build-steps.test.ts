@@ -1,7 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { previewSchema, requestSchema, type CaseDefinition } from "@qa/automation-contracts";
+import { projectExecutionGroups } from "../plugin/execution-groups.js";
 import {
   loadConfigurationSteps,
   validateConfigurationSteps,
@@ -329,6 +335,134 @@ test("v2 JSON changes lifecycle and configuration order; real shared operations 
   assert.equal(rb.cases[0].tasks?.[0].taskId, "task-1");
 });
 
+test("Web Desktop example: CLI plans drive two field checks, one build and verified restoration", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pink-web-example-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const project = join(root, "project");
+  await mkdir(project);
+  await mkdir(join(root, "resources/app"), { recursive: true });
+  await writeFile(join(root, "PinK.exe"), "offline fixture only");
+  await writeFile(
+    join(root, "resources/app/product.json"),
+    JSON.stringify({ pinkVersion: "fixture" }),
+  );
+  await writeFile(join(project, "package.json"), "{}");
+  const request = requestSchema.parse(
+    JSON.parse(
+      await readFile(new URL("../../examples/web-desktop-build.json", import.meta.url), "utf8"),
+    ),
+  );
+  assert.equal(request.target.mode, "build");
+  assert.deepEqual(request.target.platforms, ["web-desktop"]);
+  const cli = fileURLToPath(new URL("../cli/index.js", import.meta.url));
+  function controls() {
+    const f = fixture("normal", "web-desktop");
+    f.port.ready = async () => {};
+    Object.assign(f.initial, { debug: true, md5Cache: false });
+    Object.assign(f.values, f.initial);
+    return f;
+  }
+  for (const mode of ["configuration", "build"]) {
+    const building = mode === "build";
+    request.target = {
+      ...request.target,
+      executable: root,
+      projectPath: project,
+      version: "fixture",
+      mode,
+    };
+    const file = join(root, mode + ".json");
+    await writeFile(file, JSON.stringify(request));
+    const { stdout } = await promisify(execFile)(process.execPath, [cli, "preview", file, root]);
+    const plan = previewSchema.parse(JSON.parse(stdout));
+    assert.equal(plan.canStart, true);
+    assert.equal(plan.groups?.length, 1);
+    assert.equal(plan.expectedItems?.length, 2);
+    assert.equal(plan.plannedSubmissions, building ? 1 : 0);
+    for (const item of plan.expectedItems!) {
+      assert.equal(item.groupId, plan.groups[0].groupId);
+      assert.deepEqual(
+        item.verification?.checks.filter((c) => c.required).map((c) => c.id),
+        building
+          ? [
+              "readback",
+              "task-submission",
+              "task-terminal",
+              "native-build",
+              "success-card",
+              "restore",
+            ]
+          : ["readback", "restore"],
+      );
+      assert.deepEqual(item.verification?.uncovered, building ? ["构建产物内容"] : undefined);
+    }
+    // Execute the CLI's exact steps against simulated controls starting at the opposite values.
+    const dir = join(root, "pink-build", plan.id);
+    const input = await loadConfigurationSteps(join(dir, "cases.json"));
+    const f = controls();
+    const result = await runConfigurationSteps(input, f.env);
+    assert.equal(result.outcome, "passed", JSON.stringify(result.cases[0].failure));
+    assert.ok(f.events.includes("set:debug:false"));
+    assert.ok(f.events.includes("set:md5Cache:true"));
+    assert.equal(f.clicks(), building ? 1 : 0);
+    assert.equal(result.buildSubmitted, building);
+    assert.equal(result.cases[0].restoration, "passed");
+    assert.deepEqual(f.values, f.initial);
+
+    const { cases }: { cases: CaseDefinition[] } = JSON.parse(
+      await readFile(join(dir, "request.json"), "utf8"),
+    );
+    const definitions = new Map(cases.map((c) => [c.id, c]));
+    const projectResults = (run: typeof result, rows = run.cases) => {
+      const progress = buildRunProgress(
+        input,
+        { ...run, runId: dir, lifecycle: "finished", phase: "finished" },
+        1,
+      );
+      return projectExecutionGroups(request, plan, definitions, progress.cases, rows, "unknown");
+    };
+    const report = projectResults(result);
+    assert.deepEqual(
+      report.items.map((item) => item.status),
+      ["passed", "passed"],
+    );
+    assert.deepEqual(
+      report.groups[0].nativeTasks?.map((task) => task.id),
+      building ? ["task-1"] : [],
+    );
+
+    // Even a successful progress summary cannot supply missing evidence.
+    const missingRestore = structuredClone(result.cases);
+    missingRestore[0].restoration = "not-recorded";
+    assert.equal(projectResults(result, missingRestore).groups[0].status, "unknown");
+    if (building) {
+      const damaged = structuredClone(result.cases);
+      const success = damaged[0].steps.find((step) => step.stepId === "success")!;
+      success.output = undefined;
+      assert.equal(projectResults(result, damaged).groups[0].status, "unknown");
+
+      // Keep admission and native success intact. Only the terminal MD5 value differs.
+      const wrong = controls();
+      const { source } = wrong.env.build;
+      const get = source.get;
+      source.get = (id) => {
+        const task = get(id);
+        return task && { ...task, caseOptions: { ...task.caseOptions, md5Cache: false } };
+      };
+      const mismatch = await runConfigurationSteps(input, wrong.env);
+      assert.equal(mismatch.outcome, "failed");
+      assert.equal(wrong.clicks(), 1);
+      assert.deepEqual(wrong.values, wrong.initial);
+      const failed = projectResults(mismatch);
+      assert.equal(failed.groups[0].status, "failed");
+      const md5 = failed.items.find((item) => item.caseId === "field.md5Cache")!;
+      assert.equal(md5.status, "failed");
+      assert.equal(md5.checks.find((c) => c.id === "task-submission")?.status, "passed");
+      assert.equal(md5.checks.find((c) => c.id === "task-terminal")?.status, "failed");
+    }
+  }
+});
+
 test("an authored platform can submit, observe failure, and opt into task parameter checks", async () => {
   const platform = "qa-new-platform";
   const doc: BuildStepsDocument = {
@@ -450,6 +584,38 @@ test("explicit build verification checks terminal parameters and the success car
   assert.ok(result.op === "assert" && result.check === "build-result");
   submit.verification = { capturedParameters: { name: {} }, noNextStages: true };
   result.expected = { state: "success", parameters: true, successCard: true };
+
+  const wrongCard = fixture();
+  wrongCard.env.build.assertCard = async () => {
+    throw new ConfigurationOperationError("assertion", "本次成功卡片核验失败", "failed");
+  };
+  const failed = await runConfigurationSteps(loaded(doc), wrongCard.env);
+  const assertion = failed.cases[0].steps.find((step) => step.stepId === result.id);
+  assert.equal(assertion?.outcome, "failed");
+  assert.deepEqual(assertion?.output, {
+    taskId: "task-1",
+    state: "success",
+    parameters: "matched",
+    card: "failed",
+  });
+  assert.equal(wrongCard.clicks(), 1);
+
+  const interrupted = fixture();
+  interrupted.env.build.assertCard = async () => {
+    throw new Error("CDP disconnected");
+  };
+  const serial = structuredClone(doc);
+  serial.cases.push({ ...structuredClone(serial.cases[0]), caseId: "must-not-submit" });
+  const stopped = await runConfigurationSteps(loaded(serial), interrupted.env);
+  const [first, next] = stopped.cases;
+  assert.equal(first.outcome, "stopped");
+  assert.equal(first.stopReason?.code, "context");
+  assert.equal(first.tasks?.[0].state, "success");
+  assert.equal(first.tasks?.[0].collected, true);
+  assert.equal(first.steps.find((step) => step.stepId === result.id)?.output, undefined);
+  assert.equal(first.restoration, "unsafe");
+  assert.equal(next.outcome, "skipped");
+  assert.equal(interrupted.clicks(), 1);
 
   for (const mode of ["normal", "queued-mismatch", "terminal-mismatch"] as const) {
     const f = fixture(mode);

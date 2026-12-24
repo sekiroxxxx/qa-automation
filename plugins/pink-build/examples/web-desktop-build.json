@@ -1,0 +1,30 @@
+{
+  "requestId": "web-desktop-build-01",
+  "chainId": "build",
+  "title": "Web 桌面构建并恢复调试和 MD5 设置",
+  "target": {
+    "executable": "<PinK 安装的绝对路径>",
+    "projectPath": "<隔离测试工程的绝对路径>",
+    "version": "<预期的 PinK 版本>",
+    "platforms": ["web-desktop"],
+    "mode": "build"
+  },
+  "collection": {
+    "id": "web-desktop-build",
+    "title": "Web 桌面构建",
+    "pluginId": "pink-build",
+    "chainId": "build",
+    "revision": "field-cases-2026-11-26-v1",
+    "cases": [],
+    "groups": [
+      {
+        "groupId": "web-desktop-settings",
+        "title": "关闭调试，开启 MD5 缓存",
+        "members": [
+          { "instanceId": "debug", "caseId": "field.debug", "parameters": { "value": false } },
+          { "instanceId": "md5", "caseId": "field.md5Cache", "parameters": { "value": true } }
+        ]
+      }
+    ]
+  }
+}

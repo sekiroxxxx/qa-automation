@@ -172,10 +172,11 @@ function verificationFor(request: TaskRequest): Verification {
       { id: "task-submission", title: "入队参数", required: true, expected: true },
       { id: "task-terminal", title: "终态参数", required: true, expected: true },
       { id: "native-build", title: "原生构建", required: true, expected: "success" },
+      { id: "success-card", title: "本次构建成功卡片", required: true, expected: true },
     );
   if (request.collection.groups || request.target.mode === "configuration")
     checks.push({ id: "restore", title: "配置恢复", required: true, expected: "passed" });
-  return { checks };
+  return request.target.mode === "build" ? { checks, uncovered: ["构建产物内容"] } : { checks };
 }
 
 export function previewExecutionGroups(
@@ -266,6 +267,21 @@ export function previewExecutionGroups(
 function memberChecks(raw: ConfigurationStepCaseResult | undefined, field: string): Checks {
   const checks: Checks = [];
   for (const step of raw?.steps ?? []) {
+    const output = step.output;
+    if (step.operation === "assert" && output && typeof output === "object" && "card" in output) {
+      const task = raw?.tasks?.[0];
+      const matched = task?.collected && task.taskId && task.state === "success" &&
+        "taskId" in output && output.taskId === task.taskId &&
+        "state" in output && output.state === task.state;
+      const passed = matched && output.card === "passed" && step.outcome === "passed";
+      const failed = matched && output.card === "failed" && step.outcome === "failed";
+      checks.push({
+        id: "success-card", title: "本次构建成功卡片", expected: true,
+        status: passed ? "passed" : failed ? "failed" : "unknown",
+        actual: passed ? true : failed ? false : undefined,
+        reason: failed ? step.error?.reason : undefined,
+      });
+    }
     if (Array.isArray(step.output)) {
       for (const row of step.output) {
         if (row?.field === field && row.phase === "readback" && typeof row.passed === "boolean")
@@ -347,7 +363,8 @@ export function projectExecutionGroups(
     const row = byCase.get(unit.caseId);
     const raw = rawByCase.get(unit.caseId);
     const tasks = row?.tasks ?? [];
-    const verifiedUnit = unique && raw?.platform === unit.platform && row?.platform === unit.platform &&
+    const samePlatform = unique && raw?.platform === unit.platform && row?.platform === unit.platform;
+    const verifiedUnit = samePlatform &&
       (request.target.mode === "build"
         ? tasks.length === 1 && raw.tasks?.length === 1 && tasks[0].collected &&
           tasks[0].taskId === raw.tasks[0].taskId && tasks[0].state === "success"
@@ -361,17 +378,31 @@ export function projectExecutionGroups(
         return { ...identity, status: "not-applicable" as const, checks: [], nativeTasks: [], evidence: [] };
       const checks = memberChecks(raw, fieldKey(member.caseId));
       const nativeStatus = row?.status ?? pending;
-      const failed = checks.find(
-        (check) => check.status === "failed" || check.status === "blocked",
-      );
-      const verified = verifiedUnit && plan?.platformId === item.platformId &&
-        plan.instanceId === item.instanceId && plan.groupId === item.groupId &&
+      const failed = checks.find((check) => {
+        if (check.status !== "failed" && check.status !== "blocked") return false;
+        if (check.id !== "success-card") return true;
+        return verifiedUnit && checks.filter((entry) => entry.id === check.id).length === 1;
+      });
+      const planned = plan?.platformId === item.platformId &&
+        plan.instanceId === item.instanceId && plan.groupId === item.groupId;
+      const verified = verifiedUnit && planned &&
         plan.verification?.checks.every((check) => {
           if (!check.required) return true;
           const results = checks.filter((result) => result.id === check.id);
           return results.length === 1 && results[0].status === "passed" && results[0].actual === check.expected;
         });
-      const status = failed?.status ??
+      // The platform failed before any field ran. This is not a field verdict.
+      const first = raw?.steps?.[0];
+      const openFailed = planned && samePlatform && nativeStatus === "failed" &&
+        raw.lifecycle === "finished" && raw.outcome === "failed" && !tasks.length && !raw.tasks?.length &&
+        first?.operation === "config.open" && first.trigger === "sequence" &&
+        first.outcome === "failed" && first.error?.code === "context" &&
+        row.failure?.code === "context" && row.failure.reason === first.error.reason &&
+        first.output && typeof first.output === "object" &&
+        "stoppedPlatform" in first.output && first.output.stoppedPlatform === unit.platform &&
+        "homeVerified" in first.output && first.output.homeVerified === true &&
+        raw.steps.slice(1).every((step) => step.outcome === "skipped" && !step.startedAt);
+      const status = openFailed ? "failed" : failed?.status ??
         (nativeStatus === "passed" || nativeStatus === "failed"
           ? verified ? "passed" : "unknown"
           : nativeStatus);
@@ -382,7 +413,7 @@ export function projectExecutionGroups(
           failed?.reason ??
           (status === "passed" ? undefined : row?.failure?.reason) ??
           (status === "unknown" ? "缺少该字段的执行或核验凭据" : undefined),
-        checks,
+        checks: openFailed ? [] : checks,
         nativeTasks: unit.group ? [] : tasks.map((task) => ({
           id: task.taskId, platformId: unit.platform, state: task.state || "未上报", progress: task.progress,
         })),

@@ -55,7 +55,7 @@ export async function loadFormValidation(
       new URL("../../builtin-cases/public-combinations.json", import.meta.url),
     );
     if (catalogPath && resolve(catalogPath).toLowerCase() !== resolve(builtin).toLowerCase())
-      throw new Error("外部用例文件缺少 formValidation；请重新从当前页面导出，不混用本机样本");
+      throw new Error("外部用例文件缺少 formValidation，请在用例中一并提供反向样本定义");
     source = JSON.parse(
       await readFile(
         new URL("../../builtin-cases/form-validation-design.json", import.meta.url),
