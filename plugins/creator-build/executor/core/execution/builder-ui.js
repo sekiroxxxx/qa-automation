@@ -170,6 +170,17 @@ async function collectObservation(input, api, adapter) {
     const unavailable = unavailablePlatforms(input);
     const mapped = [];
     let initial, originalCard, owned, finishObservation, touched = false;
+    // A read can temporarily open a menu or switch a secondary tab. Only the
+    // finalizer may ignore cancellation, never the live queue or ownership.
+    const authorizeRead = action => {
+        if (action !== 'restore') return input.authorize?.();
+        return (input.withRestore ?? direct)(async () => {
+            await api('guard');
+            if (!owned || !isDeepStrictEqual(owned, await adapter.navigation()))
+                throw new Error('OBSERVATION_NAVIGATION_OWNERSHIP_UNCONFIRMED');
+            await input.authorize?.();
+        });
+    };
     const navigate = async (action, expected) => {
         const current = await adapter.navigation();
         if (!isDeepStrictEqual(current, owned)) throw Object.assign(new Error('OBSERVATION_NAVIGATION_CHANGED'), { stopObservation: true, navigationChanged: true });
@@ -233,7 +244,7 @@ async function collectObservation(input, api, adapter) {
             result.categories.push(row);
             try {
                 await navigate(() => adapter.openCategory(category.id), state => state.route === 'home' && state.category === category.id);
-                const raw = await readPlatformCards(adapter.root, input.authorize);
+                const raw = await readPlatformCards(adapter.root, authorizeRead);
                 for (const entry of matchPlatformCards(catalog.platforms, category.id, raw)) {
                     const id = adapter.platformId(entry);
                     const card = { ...entry, catalogId: entry.id, id, registered: registered.includes(id) };
@@ -246,7 +257,7 @@ async function collectObservation(input, api, adapter) {
                 if (!isDeepStrictEqual(owned, await adapter.navigation())) throw Object.assign(new Error('OBSERVATION_NAVIGATION_CHANGED'), { stopObservation: true, navigationChanged: true });
             } catch (error) {
                 row.status = 'failed'; row.reason = error.message;
-                if (error.stopObservation || error.details?.navigationCleanup || /PLATFORM_TABS_(CHANGED|RESTORE_FAILED)/.test(error.message)) throw error;
+                if (error.stopObservation || error.message === 'RUN_STOP_REQUESTED' || error.details?.navigationCleanup || /PLATFORM_TABS_(CHANGED|RESTORE_FAILED)/.test(error.message)) throw error;
             }
         }
         const complete = result.categories.every(row => row.status !== 'failed');
@@ -288,7 +299,7 @@ async function collectObservation(input, api, adapter) {
             try {
                 if (!useCurrent) {
                     await navigate(() => adapter.openCategory(card.category), state => state.route === 'home' && state.category === card.category);
-                    await navigate(() => adapter.openForm(card), state => adapter.isForm(state, card));
+                    await navigate(() => adapter.openForm(card, authorizeRead), state => adapter.isForm(state, card));
                 }
                 const ownsForm = async () => isDeepStrictEqual(await adapter.navigation(), owned);
                 stage = 'BUILDER_PLATFORM_SCHEMA_FAILED';
@@ -302,7 +313,8 @@ async function collectObservation(input, api, adapter) {
                     return true;
                 };
                 stage = 'BUILDER_PLATFORM_FIELDS_FAILED';
-                Object.assign(row, await preparePlatformForm(adapter, card, preparation, input, platform, ownsForm, assertCurrent));
+                Object.assign(row, await preparePlatformForm(adapter, card, preparation,
+                    { ...input, authorize: authorizeRead }, platform, ownsForm, assertCurrent));
                 if (!isDeepStrictEqual(await adapter.navigation(), owned)) {
                     throw Object.assign(new Error('OBSERVATION_FORM_CHANGED'), { stopObservation: true });
                 }
@@ -312,7 +324,7 @@ async function collectObservation(input, api, adapter) {
                 row.failureStage = stage;
                 if (error.fieldIssue) row.fieldIssue = { field: error.fieldIssue.field, reason: error.fieldIssue.reason };
                 if (error.choiceCleanupError) row.menuCleanup = error.choiceCleanupError.code;
-                if (error.stopObservation) throw error;
+                if (error.stopObservation || error.details?.navigationCleanup || error.message === 'RUN_STOP_REQUESTED') throw error;
             }
         }
         result.status = complete && result.platforms.every(row => row.status === 'read') ? 'passed' : 'partial';
@@ -321,8 +333,11 @@ async function collectObservation(input, api, adapter) {
         result.error = error.message;
         if (error.navigationChanged) result.navigationChanged = true;
         if (error.preserveWindow) result.preserveWindow = true;
-        if ((error.stopObservation || error.details?.navigationCleanup) && error.message !== 'RUN_STOP_REQUESTED')
-            result.holdReason = error.message;
+        if (signal?.aborted && error.message === 'RUN_STOP_REQUESTED' && !error.preserveWindow &&
+            !error.navigationChanged && !error.choiceCleanupError && !error.details?.navigationCleanup && !result.configurationPending)
+            result.status = 'stopped';
+        else if (error.stopObservation || error.details?.navigationCleanup || error.choiceCleanupError)
+            result.holdReason = error.choiceCleanupError?.code || error.details?.navigationCleanup?.message || error.message;
     }
     finally {
         const interruptedPreference = result.sudLinkage && result.sudLinkage.stage !== 'complete';
@@ -567,11 +582,12 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
         const evidence = { task: receipt, submission, configuration };
         const nativeTargets = verification.checks.find(check => check.id === 'native-parameters')?.expected;
         for (const [key, target] of Object.entries(nativeTargets || {})) {
-            for (const stage of ['native-admission', 'native-parameter']) {
+            for (const [stage, snapshot] of [['native-admission', submissionReceipt], ['native-parameter', receipt]]) {
                 const { actual, status } = fieldReading(evidence, key, stage, target);
                 if (status !== 'passed') (configuration.fieldIssues ||= []).push({
                     field: key, stage, expected: target, ...(actual !== undefined && { actual }),
-                    reason: actual === undefined ? '未取得本任务的字段值' : '原生任务参数与预期不同',
+                    reason: actual !== undefined ? '原生任务参数与预期不同' :
+                        snapshot.unreadableFields?.includes(key) ? '本任务的平台参数快照无法解析' : '未取得本任务的字段值',
                 });
             }
         }
@@ -581,9 +597,12 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
         let reason;
         if (receipt.state !== 'success') reason = 'BUILD_TASK_FAILED';
         else if (linkedTasks.some(task => task.state !== 'success')) reason = 'BUILD_LINKED_TASK_FAILED';
-        else if (submissionReceipt.parametersMatch === false || !receipt.parametersMatch) reason = 'BUILD_TASK_PARAMETERS_CHANGED';
-        const outcome = reason || failure?.status === 'failed' ? 'failed' : failure ? 'unknown' : 'passed';
+        else if (submissionReceipt.parametersMatch === false || receipt.parametersMatch === false) reason = 'BUILD_TASK_PARAMETERS_CHANGED';
+        const failed = reason || failure?.status === 'failed';
+        if (!failed && (submissionReceipt.parametersMatch !== true || receipt.parametersMatch !== true))
+            reason = 'BUILD_TASK_PARAMETERS_UNVERIFIED';
         if (!reason && failure) reason = failure.reason || failure.title + '与预期不符';
+        const outcome = failed ? 'failed' : reason ? 'unknown' : 'passed';
         return { outcome, configuration, diagnostics, task: receipt, verification, checks,
             ...(agcMaterial && { agcMaterial }),
             ...(artifactCheck && { artifactCheck }),

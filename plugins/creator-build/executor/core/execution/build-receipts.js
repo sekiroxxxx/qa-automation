@@ -1,6 +1,7 @@
 'use strict';
 
 const { isTerminalState } = require('../evidence/history-checks');
+const { isDeepStrictEqual } = require('node:util');
 const { redactEvidence } = require('./case-errors');
 const path = require('path');
 const terminalBuild = record => record.state !== 'generated' && isTerminalState(record.state);
@@ -38,6 +39,17 @@ function orderBuildRecords(records, prepared, host) {
 
 function caseTasks(row) {
     return row?.task ? [row.task, ...(Array.isArray(row.linkedTasks) ? row.linkedTasks : [])] : [];
+}
+
+// Compare a single snapshot. A missing value cannot disprove a match, but a
+// different observed value still does, even if another field is missing.
+function matchTaskParameters(expected, parameters) {
+    let match = true;
+    for (const [key, value] of Object.entries(expected)) {
+        if (parameters[key] === undefined) match = undefined;
+        else if (!isDeepStrictEqual(parameters[key], value)) return false;
+    }
+    return match;
 }
 
 function taskProgress(value) {
@@ -85,5 +97,5 @@ async function readBuildReceipts({ readNative, readRecentTasks, baselineTaskIds,
     return records.map((record, index) => receipt(record, tasks.find(task => String(task.id) === record.id), index));
 }
 
-module.exports = { readBuildReceipts, runtimePlatformId, matchesBuildPlatform, orderBuildRecords, caseTasks, terminalBuild,
+module.exports = { readBuildReceipts, runtimePlatformId, matchesBuildPlatform, matchTaskParameters, orderBuildRecords, caseTasks, terminalBuild,
     taskProgress, taskLogPath, taskFailureDetail };

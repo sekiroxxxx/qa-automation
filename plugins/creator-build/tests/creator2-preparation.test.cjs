@@ -6,7 +6,7 @@ const { runInNewContext } = require('node:vm');
 const { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
-const { preparationHold } = require('../executor/core/execution/dispatch-order');
+const { preparationHold, executionHold, assessDispatch } = require('../executor/core/execution/dispatch-order');
 const { observationEvidence } = require('../executor/core/planning/automatic-version');
 
 const version = '2.4.12';
@@ -317,9 +317,95 @@ test('cancellation after mount restores the initial platform without writing', a
     f.hooks.get = () => controller.abort();
     const report = await f.prepare(undefined, controller.signal);
     assert.equal(report.error, 'RUN_STOP_REQUESTED');
+    assert.equal(report.status, 'stopped');
     assert.deepEqual(report.restoration.observed, mobile);
     assert.equal(report.configurationPending, undefined);
     assert.equal(f.linked, true);
+});
+
+for (const mode of ['clean', 'rebound', 'takeover', 'busy']) {
+    test('stop with an owned choice menu: ' + mode, async t => {
+        const f = await fixture(t, { includeSud: false });
+        const controller = new AbortController();
+        let open = false, clicks = 0, association = 'menu';
+        const options = [{ label: 'Low', value: 'low' }, { label: 'High', value: 'high' }];
+        f.panel._sharedUi.controller.getSnapshot = () => ({ fields: [
+            { id: 'quality', label: 'Quality', kind: 'select', binding: { key: 'quality', pluginId: 'common' }, choices: options },
+        ] });
+        f.presentation = [{ id: 'field-quality', label: 'Quality', controlType: 'button', visible: true, editable: true }];
+        f.controls = {
+            '[id="field-quality"]': {
+                filter() { return this; }, count: async () => 1, isVisible: async () => true, isEnabled: async () => true,
+                getAttribute: async name => ({ id: 'field-quality', 'aria-expanded': String(open), 'aria-controls': association })[name],
+                innerText: async () => 'Low', click() { clicks++; open = !open; },
+            },
+            '[id="menu"]': {
+                count: async () => 1, getAttribute: async () => 'listbox', isVisible: async () => open,
+                waitFor: async ({ state }) => assert.equal(open, state === 'visible'),
+                getByRole: () => ({ evaluateAll: async () => {
+                    controller.abort();
+                    if (mode === 'rebound') association = 'another';
+                    if (mode === 'takeover') f.input('change');
+                    if (mode === 'busy') f.tasks = [{ id: 'unrelated', state: 'running' }];
+                    return options.map(({ label }) => ({ label, enabled: true }));
+                } }),
+            },
+        };
+        const report = await f.prepare(undefined, controller.signal);
+        assert.equal(clicks, mode === 'clean' ? 2 : 1);
+        assert.equal(open, mode !== 'clean');
+        if (mode === 'clean') {
+            assert.equal(report.status, 'stopped');
+            assert.equal(preparationHold(report), undefined);
+        } else assert.ok(preparationHold(report), JSON.stringify(report));
+    });
+}
+
+for (const mode of ['clean', 'takeover', 'busy', 'ambiguous', 'restore-failed']) {
+    test('stop after switching secondary platform tabs: ' + mode, async t => {
+        const f = await fixture(t, { includeSud: false });
+        const controller = new AbortController();
+        const clicks = [];
+        let active = 0;
+        f.controls = { '.home-tabs [role="tab"]': {
+            filter() { return this; }, allTextContents: async () => ['first', 'second'],
+            nth: index => ({
+                getAttribute: async () => String(index === active || (mode === 'ambiguous' && controller.signal.aborted)),
+                click: async () => {
+                    clicks.push(index);
+                    if (index === 0 && mode === 'restore-failed') throw new Error('tab blocked');
+                    active = index;
+                },
+            }),
+        } };
+        f.hooks.cards = () => {
+            if (!active) return;
+            controller.abort();
+            if (mode === 'takeover') f.input('change');
+            if (mode === 'busy') f.tasks = [{ id: 'other', state: 'running' }];
+        };
+        const report = await f.prepare(undefined, controller.signal);
+        assert.deepEqual(clicks, ['busy', 'takeover', 'ambiguous'].includes(mode) ? [1] : [1, 0]);
+        if (mode === 'clean') {
+            assert.equal(active, 0);
+            assert.equal(report.status, 'stopped');
+            assert.equal(preparationHold(report), undefined);
+        } else assert.ok(preparationHold(report), JSON.stringify(report));
+    });
+}
+
+test('stop inside the platform form is a clean zero-submission stop and permits another read', async t => {
+    const f = await fixture(t);
+    const controller = new AbortController();
+    f.hooks.form = () => controller.abort();
+    const report = await f.prepare(undefined, controller.signal);
+    assert.equal(report.platforms[0].reason, 'RUN_STOP_REQUESTED');
+    assert.equal(report.status, 'stopped');
+    assert.equal(preparationHold(report), undefined);
+    assert.deepEqual(report.cases, []);
+    assert.deepEqual(report.restoration.observed, mobile);
+    delete f.hooks.form;
+    success(await f.prepare(), mobile);
 });
 
 test('a navigation change at the end of card reading is not attributed to the earlier get', async t => {
@@ -523,17 +609,21 @@ async function explicitDesktop(t, options = {}) {
     mkdirSync(join(session.project, 'build', 'web-desktop'), { recursive: true });
     mkdirSync(join(session.project, 'local'));
     if (options.oldFile) writeFileSync(file, 'old');
-    const primary = { taskId: 'web-1', status: 'success', platform: 'web-desktop',
-        distPath: 'build/web-desktop', config: { project: { md5Cache: value } } };
-    const group = { id: 1, targets: [primary] };
+    const buildHistory = [];
+    let primary;
     function publish() {
-        writeFileSync(profile, JSON.stringify({ buildHistory: [group], buildRunNextId: 2 }));
-        f.tasks = group.targets.map(row => ({ id: row.taskId, state: row.status, platform: row.platform }));
+        writeFileSync(profile, JSON.stringify({ buildHistory, buildRunNextId: buildHistory.length + 1 }));
+        f.tasks = buildHistory.flatMap(group => group.targets.map(row => ({ id: row.taskId, state: row.status, platform: row.platform })));
     }
     session.page.frames = () => [{ evaluate: async () => ({ invalid: options.invalid || [] }) }];
     session.page.mainFrame().getByRole = () => ({ ...common, async click() {
         calls.push('click');
-        if (!options.oldFile) writeFileSync(file, 'current');
+        const id = buildHistory.length + 1;
+        primary = { taskId: 'web-' + id, status: 'success', platform: 'web-desktop',
+            distPath: 'build/web-desktop', config: { project: { md5Cache: value } } };
+        const group = { id, targets: [primary] };
+        buildHistory.unshift(group);
+        if (!options.oldFile) writeFileSync(file, id === 1 ? 'current' : 'current-' + id);
         options.submit?.(primary, group);
         publish();
         options.afterClick?.(f, profile, publish);
@@ -710,6 +800,90 @@ for (const stage of ['native-admission', 'native-parameter']) {
     });
 }
 
+for (const missing of ['native-admission', 'native-parameters', 'both']) {
+    test('2.x missing ' + missing + ' is unverified, never a changed value or an unsettled build', async t => {
+        const { row, field, report, calls } = await explicitDesktop(t, {
+            submit(task) { if (missing !== 'native-parameters') delete task.config.project.md5Cache; },
+            onReceipt(task, publish) {
+                if (missing === 'native-admission') task.config.project.md5Cache = false;
+                else delete task.config.project.md5Cache;
+                publish();
+            },
+        });
+        assert.equal(row.outcome, 'unknown');
+        assert.equal(row.reason, 'BUILD_TASK_PARAMETERS_UNVERIFIED');
+        assert.equal(row.task.state, 'success');
+        assert.equal(row.configuration.saved[field], false);
+        for (const [id, receipt] of [['native-admission', row.submission.receipt], ['native-parameters', row.task]]) {
+            const absent = missing === 'both' || missing === id;
+            assert.equal(receipt.parametersMatch, absent ? undefined : true);
+            const check = row.checks.find(check => check.id === id);
+            assert.equal(check.status, absent ? 'unknown' : 'passed');
+            assert.equal(check.actual[field], absent ? undefined : false);
+        }
+        assert.equal(report.execution.status, 'finished');
+        assert.equal(executionHold(report), undefined);
+        assert.equal(calls.filter(c => c === 'click').length, 1);
+        const evidence = { ...report.execution, status: 'running' };
+        const plan = { digest: evidence.planDigest, mode: 'build', cases: [{ id: row.caseId }, { id: 'next' }] };
+        const next = () => assessDispatch(plan, { caseId: 'next', runId: evidence.runId, evidence, environmentSafe: true });
+        assert.equal(next().status, 'ready');
+        row.submission.status = 'unknown';
+        assert.equal(next().reason, 'RUN_SUBMISSION_UNKNOWN');
+        assert.ok(executionHold(report));
+        row.submission.status = 'submitted';
+        row.task.state = 'running';
+        assert.equal(next().status, 'halted');
+        assert.ok(executionHold(report));
+        row.task.state = 'success';
+        report.tasks.newNativeIds.push('different');
+        assert.ok(executionHold(report));
+        report.tasks.newNativeIds.pop();
+        row.submission.receipt.id = 'wrong';
+        assert.equal(next().status, 'halted');
+        assert.ok(executionHold(report));
+    });
+}
+
+test('stop after admission with missing parameters ends this batch but releases a settled native task', async t => {
+    const controller = new AbortController();
+    const { row, report, calls } = await explicitDesktop(t, {
+        signal: controller.signal, submit(task) { task.config = {}; }, onReceipt() { controller.abort(); },
+    });
+    assert.equal(row.reason, 'BUILD_TASK_PARAMETERS_UNVERIFIED');
+    assert.equal(report.execution.status, 'halted');
+    assert.equal(report.execution.reason, 'RUN_STOP_REQUESTED');
+    assert.equal(calls.filter(c => c === 'click').length, 1);
+    assert.equal(executionHold(report), undefined);
+    const plan = { digest: report.execution.planDigest, mode: 'build', cases: [{ id: row.caseId }, { id: 'next' }] };
+    assert.equal(assessDispatch(plan, { caseId: 'next', runId: report.execution.runId, evidence: report.execution,
+        environmentSafe: true }).reason, 'RUN_HALTED');
+    const { after } = report.tasks;
+    delete report.tasks.after;
+    assert.ok(executionHold(report));
+    report.tasks.after = after;
+    report.tasks.idle = false;
+    assert.ok(executionHold(report));
+    report.tasks.idle = true;
+    report.execution.reason = 'RUN_TASK_STATE_UNVERIFIED';
+    assert.ok(executionHold(report));
+});
+
+for (const failed of [true, false]) {
+    test('2.x missing admission never masks ' + (failed ? 'native failure' : 'a terminal mismatch'), async t => {
+        const { row } = await explicitDesktop(t, {
+            submit(task) { delete task.config.project.md5Cache; },
+            onReceipt(task, publish) {
+                if (failed) task.status = 'failed';
+                else task.config.project.md5Cache = true;
+                publish();
+            },
+        });
+        assert.equal(row.outcome, 'failed');
+        assert.equal(row.reason, failed ? 'BUILD_TASK_FAILED' : 'BUILD_TASK_PARAMETERS_CHANGED');
+    });
+}
+
 test('the same native group can contain a linked failure, never a second primary click', async t => {
     const { calls, row, receipt, report } = await explicitDesktop(t, { submit(_, group) {
         group.targets.push({ taskId: 'linked', platform: 'openpaas', status: 'failed', error: 'link failure' });
@@ -757,12 +931,11 @@ test('current-configuration validation on Web Desktop never inherits an explicit
     assert.ok(report.diagnostics.some(d => d.fieldId === 'md5' && d.code === 'BUILDER_FIELD_VALIDATION'));
 });
 
-test('2.4.12 plugin integration: one actual execution group owns intent, receipt, field checks and Web snapshot', async t => {
+async function archivedDesktop(t, options = {}) {
     const { createPlugin } = await import('../plugin/index.mjs');
     const { EventEmitter } = require('node:events');
-    const { contentDigest } = require('../executor/core/content-digest');
     const events = new EventEmitter();
-    const f = await explicitDesktop(t, { plugin: true, afterClick() {
+    const f = await explicitDesktop(t, { ...options, plugin: true, afterClick() {
         events.emit('console', { type: () => 'error', text: () => 'fixture error token=fixture-secret' });
     } });
     const { session } = f;
@@ -777,11 +950,13 @@ test('2.4.12 plugin integration: one actual execution group owns intent, receipt
     const { definitions, status } = await plugin.prepareCases({ chainId: 'build', target });
     assert.equal(status, 'ready');
     const member = { instanceId: 'm1', caseId: definitions[0].id, caseRevision: definitions[0].revision, parameters: { md5: false } };
+    const groups = [{ groupId: 'g1', title: 'MD5', scopeId: 'web-desktop', members: [member] }];
+    if (options.repeat) groups.push({ ...groups[0], groupId: 'g2', members: [{ ...member, instanceId: 'm2' }] });
     const preview = await plugin.preview({ requestId: 'web-direct', title: 'Web', chainId: 'build', target, definitions,
         collection: { id: 'manual', title: 'Manual', pluginId: 'creator-build', chainId: 'build', revision: '1', cases: [],
-            groups: [{ groupId: 'g1', title: 'MD5', scopeId: 'web-desktop', members: [member] }] } });
+            groups } });
     assert.equal(preview.canStart, true, preview.reason);
-    assert.equal(preview.plannedSubmissions, 1);
+    assert.equal(preview.plannedSubmissions, groups.length);
     const { id } = await plugin.start(preview.id);
     let record;
     for (let i = 0; i < 150 && !record; i++) {
@@ -790,6 +965,30 @@ test('2.4.12 plugin integration: one actual execution group owns intent, receipt
     }
     await plugin.shutdown();
     assert.ok(record);
+    return { f, record, outputDirectory, id };
+}
+
+test('a settled native task with missing parameters has a final report, no dispatch hold and no false pass', async t => {
+    const { record, f } = await archivedDesktop(t, { repeat: true, submit(task) {
+        if (task.taskId === 'web-1') task.config = {};
+    } });
+    const { task } = record;
+    assert.equal(record.reportState, 'final');
+    assert.equal(task.lifecycle, 'finished');
+    assert.equal(task.outcome, 'unknown');
+    assert.equal(task.actualTarget.dispatchHold, undefined);
+    assert.deepEqual(task.groups.map(g => g.status), ['unknown', 'passed']);
+    assert.deepEqual(task.groups.map(g => g.nativeTasks[0].id), ['web-1', 'web-2']);
+    assert.equal(task.groups[0].nativeTasks[0].state, 'success');
+    assert.ok(task.diagnostics.some(d => d.code === 'BUILD_TASK_PARAMETERS_UNVERIFIED' && /证据不足/.test(d.reason)));
+    assert.doesNotMatch(JSON.stringify(record), /BUILD_TASK_PARAMETERS_CHANGED|原生任务参数与本组输入不一致/);
+    assert.deepEqual(task.items[0].checks.map(c => c.status), ['passed', 'passed', 'unknown', 'unknown']);
+    assert.equal(f.calls.filter(action => action === 'click').length, 2);
+});
+
+test('2.4.12 plugin integration: one actual execution group owns intent, receipt, field checks and Web snapshot', async t => {
+    const { contentDigest } = require('../executor/core/content-digest');
+    const { f, record, outputDirectory, id } = await archivedDesktop(t);
     assert.equal(record.task.outcome, 'passed', JSON.stringify(record.task.errors));
     assert.equal(f.calls.filter(action => action === 'click').length, 1);
     assert.equal(record.task.groups[0].nativeTasks[0].id, 'web-1');

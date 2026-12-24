@@ -62,6 +62,7 @@ const reasons = {
     BUILD_NATIVE_JSON_UNREADABLE: '多次读取原生构建记录仍未取得完整 JSON，需核对原任务',
     BUILD_TASK_LINK_UNVERIFIED: '无法唯一关联主任务与联动任务',
     BUILD_TASK_PARAMETERS_CHANGED: '原生任务参数与本组输入不一致',
+    BUILD_TASK_PARAMETERS_UNVERIFIED: '原生构建已成功，任务参数证据不足，无法确认本组输入是否生效',
     BUILD_LINKED_TASK_FAILED: '联动构建失败',
     BUILD_TASK_FAILED: '原生构建失败',
     BUILD_ARTIFACT_UNCHANGED: '入口文件与提交前相同，无法证明属于本次任务',

@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { observeBuilder } = require('../executor/core/execution/builder-observation');
+const { preparationHold } = require('../executor/core/execution/dispatch-order');
 const { matchPlatformCards } = require('../executor/core/configuration/form-observation');
 const { prepareAutomaticVersion } = require('../executor/core/planning/automatic-version');
 
@@ -29,6 +30,69 @@ test('Creator 2 keeps unknown and conflicting runtime identities alongside resol
         ['new', 'platform-not-in-catalog'], ['runtime-a', 'ambiguous-platform-binding'], ['runtime-b', 'ambiguous-platform-binding'],
     ]);
 });
+
+for (const mode of ['stop', 'takeover', 'restore-failed', 'lookup-and-restore-failed']) {
+    test('Creator 3 secondary tab before card click: ' + mode, async () => {
+        const controller = new AbortController(), clicks = [];
+        let active = 0, targetVisits = 0, cardClicks = 0;
+        const tabs = {
+            filter() { return this; }, count: async () => 2, allTextContents: async () => ['First', 'Web'],
+            nth: index => ({
+                getAttribute: async () => String(index === active),
+                click: async () => {
+                    clicks.push(index);
+                    if (index === 0 && targetVisits === 2 && mode.endsWith('restore-failed')) throw new Error('restore refused');
+                    active = index;
+                    // Discovery reads and restores the tabs before selection.
+                    if (index === 1 && ++targetVisits === 2 && mode !== 'lookup-and-restore-failed') controller.abort();
+                },
+            }),
+        };
+        const root = {
+            childFrames: () => [], evaluate: async () => {}, getByText: () => ({}),
+            locator: selector => selector === '.home-tabs [role="tab"]' ? tabs : {
+                filter() { return this; }, first() { return this; }, waitFor: async () => {},
+                evaluateAll: async () => active ? [{ label: 'Web Desktop' }] : [],
+                count: async () => {
+                    if (selector === '.platform-card') {
+                        if (targetVisits === 2 && mode === 'lookup-and-restore-failed') throw new Error('lookup failed');
+                        return active;
+                    }
+                    return Number(selector.startsWith('.platform-card,'));
+                },
+                click() { cardClicks++; throw new Error('unexpected card click'); },
+            },
+        };
+        const report = await observeBuilder({
+            host: { version: '3.8.8', os: 'darwin', projectPath: '/fixture' }, signal: controller.signal, view: { root },
+            builder: { getSupportedPlatforms: () => ['web-desktop'] }, platformIds: ['web-desktop'],
+            readCatalog: () => ({ catalog }), readCategory: () => 'native', openCategory() {},
+            readQueue: () => ({ free: true, tasks: [] }), readNative: () => ({ count: 0, records: {}, taskRecords: {} }),
+            guardInteraction() {
+                if (controller.signal.aborted && mode === 'takeover') throw new Error('manual takeover');
+            },
+        });
+        assert.equal(report.buildSubmitted, false);
+        assert.equal(cardClicks, 0);
+        if (mode === 'stop') {
+            assert.equal(report.status, 'stopped');
+            assert.equal(active, 0, 'reported stopped without restoring the original tab');
+            assert.equal(preparationHold(report), undefined);
+        } else {
+            assert.equal(active, 1);
+            assert.equal(report.status, 'failed');
+            assert.equal(report.restoration.status, 'failed');
+            if (mode === 'takeover') {
+                // A verified idle queue lets unrelated work continue. Never click
+                // back into a window that has been handed to the user.
+                assert.equal(report.interactionBlocked, 'manual takeover');
+                assert.equal(report.preserveWindow, true);
+                assert.equal(report.detachOnly, true);
+            } else assert.equal(preparationHold(report), 'restore refused');
+        }
+        assert.deepEqual(clicks, mode === 'takeover' ? [1, 0, 1] : [1, 0, 1, 0]);
+    });
+}
 
 test('duplicate rendered labels affect only their own platform', () => {
     const result = matchPlatformCards(platforms, 'native', [{ label: 'Web Desktop' }, { label: 'Web Desktop' }, { label: 'Unknown' }]);

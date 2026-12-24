@@ -8,7 +8,7 @@ import { lstat, mkdir, open, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { applyAgcMaterialCheck, applyFieldChecks, applyVerification, caseResultReason } from './results.mjs';
+import { applyAgcMaterialCheck, applyFieldChecks, applyVerification, caseResultReason, finishBuild } from './results.mjs';
 import templates from '../executor/core/configuration/case-templates.js';
 import paths from '../executor/core/evidence/build-output-path.js';
 import dispatch from '../executor/core/execution/dispatch-order.js';
@@ -173,7 +173,6 @@ export async function executeGroups(state, plan, session, artifacts, checkpoint)
     const states = task.groups.map(g => g.status);
     task.outcome = unsafe || states.includes('unknown') ? 'unknown' : states.includes('failed') ? 'failed'
         : abort.signal.aborted ? 'stopped' : states.every(s => s === 'passed') ? 'passed' : 'blocked';
-    task.lifecycle = task.outcome === 'unknown' ? 'unknown' : 'finished';
-    task.phase = { id: task.outcome, label: unsafe ? '现场待确认' : abort.signal.aborted ? '已停止后续派发' : '组合执行结束' };
+    finishBuild(task, unsafe, unsafe ? '现场待确认' : abort.signal.aborted ? '已停止后续派发' : '组合执行结束');
     return unsafe;
 }

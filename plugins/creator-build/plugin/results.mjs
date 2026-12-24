@@ -56,6 +56,7 @@ export function applyProgress(task, progress) {
 }
 
 export function applyFieldChecks(item, row, { definition, selection }, aliases, includeDerived = true) {
+    const checking = item.status === 'passed';
     const fields = verificationRules.selectedFields(selection.steps, aliases, includeDerived);
     for (const { purpose, key, target, derived } of fields) {
         const title = derived ? '主包远程设置（随压缩模式）' : definition.parameters.properties[purpose].title;
@@ -69,7 +70,7 @@ export function applyFieldChecks(item, row, { definition, selection }, aliases, 
         const add = (stage, label, actual, status, reason) => {
             item.checks.push({ id: purpose + '.' + stage, title: title + ' · ' + label, expected: target, status,
                 ...(actual !== undefined && { actual }), ...(reason && { reason }) });
-            if (item.status === 'passed' && (status === 'failed' || status === 'unknown')) item.status = status;
+            if (checking && (status === 'failed' || (status === 'unknown' && item.status === 'passed'))) item.status = status;
         };
         const compare = (stage, label, reason) => {
             const reading = verificationRules.fieldReading(row, key, stage, target);
@@ -120,6 +121,15 @@ export function caseResultReason(row) {
     return [reason, '请检查工程配置，以下字段未还原：' + restore.unrestoredFields.join('、')].filter(Boolean).join(' · ');
 }
 
+// A verdict can be inconclusive after the dispatch audit has settled. Do
+// not use it to infer that a live task still needs recovery.
+export function finishBuild(task, hold, label) {
+    const unknown = (task.groups ?? task.items).filter(row => row.status === 'unknown');
+    const missingOnly = !hold && unknown.length && unknown.every(row => row.reason === 'BUILD_TASK_PARAMETERS_UNVERIFIED');
+    task.lifecycle = task.outcome === 'unknown' && !missingOnly ? 'unknown' : 'finished';
+    task.phase = { id: task.outcome, label: missingOnly ? '执行已结束，原生任务参数证据不足' : label };
+}
+
 export function applyReport(task, plan, report) {
     const aliases = templates.caseTemplate({ ...report.identity, adapter: 'creator' + report.identity?.creatorVersion?.[0] });
     const rows = report.execution?.cases || [];
@@ -148,14 +158,13 @@ export function applyReport(task, plan, report) {
     task.counts.completed = rows.filter(row => row.outcome !== 'not-run').length;
     const hold = dispatch.executionHold(report);
     const unknown = Boolean(hold) || task.items.some(item => item.status === 'unknown');
-    task.lifecycle = unknown ? 'unknown' : 'finished';
     const stopped = report.status === 'stopped' || report.execution?.reason === 'RUN_STOP_REQUESTED';
     if (unknown) task.outcome = 'unknown';
     else if (task.items.some(item => item.status === 'failed')) task.outcome = 'failed';
     else if (stopped) task.outcome = 'stopped';
     else if (report.status === 'passed' && task.items.every(item => item.status === 'passed')) task.outcome = 'passed';
     else task.outcome = 'blocked';
-    task.phase = { id: task.outcome, label: unknown ? '现场待确认' : stopped ? '已停止后续派发' : '执行结束' };
+    finishBuild(task, hold, unknown ? '现场待确认' : stopped ? '已停止后续派发' : '执行结束');
     for (const message of [report.error, report.tasks?.error, report.execution?.reason]) if (message) task.errors.push(message);
     if (hold && !task.errors.includes(hold)) task.errors.push(hold);
     return hold;

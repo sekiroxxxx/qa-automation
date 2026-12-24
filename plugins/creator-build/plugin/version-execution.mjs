@@ -1,4 +1,5 @@
 import { executeGroups } from './group-execution.mjs';
+import { finishBuild } from './results.mjs';
 import { collectEvidence } from './diagnostics.mjs';
 import { connectionEvidence, executionEvidence } from '../executor/recovery.mjs';
 import { registerAutomaticDiscovery, resolveAutomaticTarget } from './automatic-build.mjs';
@@ -237,6 +238,5 @@ export async function executeVersions(state, plan, sessions, artifacts, checkpoi
     const states = automatic ? task.actualTarget.versionItems.map(row => row.outcome) : task.groups.map(group => group.status);
     task.outcome = unsafe || states.includes('unknown') ? 'unknown' : abort.signal.aborted ? 'stopped'
         : states.includes('failed') ? 'failed' : states.every(state => state === 'passed') ? 'passed' : 'blocked';
-    task.lifecycle = task.outcome === 'unknown' ? 'unknown' : 'finished';
-    task.phase = { id: task.outcome, label: unsafe ? '现场待确认' : abort.signal.aborted ? '已停止后续派发' : '版本队列执行结束' };
+    finishBuild(task, unsafe, unsafe ? '现场待确认' : abort.signal.aborted ? '已停止后续派发' : '版本队列执行结束');
 }

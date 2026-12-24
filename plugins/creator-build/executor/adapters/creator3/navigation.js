@@ -51,9 +51,9 @@ function navigationAdapter(root, input, api, { waitFor, visibleForm }) {
         buildControl: frame => frame.locator('.configuration-build-buttons button[data-build-action="build"]')
             .filter({ visible: true, hasNotText: /^(重新构建|Rebuild)$/i }),
         platformId: entry => entry.id,
-        async openForm(card) {
+        async openForm(card, authorizeRead) {
             if (card.nativeEntry) await api('open-platform', [card.id]);
-            else await selectPlatformCard(root, card.label, input.authorize);
+            else await selectPlatformCard(root, card.label, input.authorize, authorizeRead);
             await waitFor(async () => isForm(await navigation(), card));
         },
         bindForm(_page, _card, schema, fields) {

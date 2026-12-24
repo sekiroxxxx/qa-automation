@@ -115,7 +115,7 @@ async function observeBuilder({ host, onStage, guardInteraction, builder, view, 
     // of native evidence, never a configuration change, journal call or click.
     async function readEvidence(read, stage) {
         for (let attempt = 0; ; attempt++) {
-            try { return await read(); }
+            try { return await read(attempt === 2); }
             catch (error) {
                 if (!(error instanceof SyntaxError)) throw error;
                 if (attempt === 2) throw Object.assign(new Error('BUILD_NATIVE_JSON_UNREADABLE'), { stage });
@@ -187,7 +187,7 @@ async function observeBuilder({ host, onStage, guardInteraction, builder, view, 
         if ([...observedIds].some(id => !added.includes(id))) throw new Error('BUILD_TASK_SET_CHANGED');
         return { records, evicted };
     }
-    function readReceipts() {
+    function readReceipts(lastRead) {
         return readBuildReceipts({
             readNative: () => readNative(baseline.taskIds.length, { allowActive: true }),
             readRecentTasks: async () => (await queryQueue()).tasks,
@@ -201,17 +201,17 @@ async function observeBuilder({ host, onStage, guardInteraction, builder, view, 
                 return records.map(record => record.id);
             },
             isNativeSettled: build.isNativeSettled,
-            receipt: (record, task, index) => build.receipt(record, task, prepared, index > 0),
+            receipt: (record, task, index) => build.receipt(record, task, prepared, index > 0, lastRead),
         });
     }
-    function checkBuild(current, taskId) {
+    function checkBuild(current, taskId, lastRead = false) {
         const scope = assertBuildScope(current);
         const records = orderBuildRecords(scope.records, prepared, build);
         if (!taskId || records[0]?.id !== taskId) throw new Error('BUILD_TASK_SCOPE_MISMATCH');
         const tasksById = new Map(current.tasks.map(row => [String(row.id), row]));
         if (tasksById.size !== current.tasks.length) throw new Error('BUILD_TASK_QUERY_INVALID');
         const terminal = build.isNativeSettled || terminalBuild;
-        const receipts = records.map((record, index) => build.receipt(record, tasksById.get(record.id), prepared, index > 0));
+        const receipts = records.map((record, index) => build.receipt(record, tasksById.get(record.id), prepared, index > 0, lastRead));
         const allTerminal = receipts.every(task => task.state !== 'running');
         const settled = allTerminal && current.idle;
         // A linked build can legitimately outlive its primary. Compare the two
@@ -232,7 +232,7 @@ async function observeBuilder({ host, onStage, guardInteraction, builder, view, 
     }
     async function followBuild(taskId) {
         const current = await readTasks({ allowActive: true });
-        const { task, linkedTasks, settled, reconciling } = await readEvidence(() => checkBuild(current, taskId), 'task');
+        const { task, linkedTasks, settled, reconciling } = await readEvidence(last => checkBuild(current, taskId, last), 'task');
         if (settled) {
             completed.push(task.id, ...linkedTasks.map(row => row.id));
             baseline = current;

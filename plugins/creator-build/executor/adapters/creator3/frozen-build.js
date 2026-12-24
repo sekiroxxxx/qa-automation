@@ -7,7 +7,7 @@ const { readFieldValue } = require('../../core/configuration/case-fields');
 const { readLegacyOpenPaasTimeout, isSharedProvider } = require('../../core/configuration/openpaas-form');
 const { isTerminalState } = require('../../core/evidence/history-checks');
 const { assertProjectOutput, assertTaskOutput } = require('../../core/evidence/build-output-path');
-const { runtimePlatformId, matchesBuildPlatform, taskProgress, taskFailureDetail } = require('../../core/execution/build-receipts');
+const { runtimePlatformId, matchesBuildPlatform, matchTaskParameters, taskProgress, taskFailureDetail } = require('../../core/execution/build-receipts');
 
 const { agcEntry } = require('../../core/evidence/artifact-verification');
 
@@ -74,7 +74,7 @@ function createBuildSession(projectPath, builder) {
             return { outputPath, platformId, runtimePlatformId: await runtimePlatformId(builder, platformId), expected,
                 ...(Object.keys(packageOwners).length && { packageOwners }) };
         },
-        receipt(native, apiTask, prepared, linked = false) {
+        receipt(native, apiTask, prepared, linked = false, lastRead = false) {
             if (linked) prepared = { platformId: 'openpaas', expected: {} };
             const options = native.options;
             if (native.type !== 'build' || native.stage !== 'build'
@@ -90,26 +90,31 @@ function createBuildSession(projectPath, builder) {
                 throw new Error('BUILD_TASK_TERMINAL_MISMATCH');
             }
             const packages = new Map();
-            let pending = false, mismatch = false;
+            const unreadableFields = [];
             const parameters = Object.fromEntries(Object.entries(prepared.expected).map(([key, expected]) => {
                 let value = actualParameter(options, key, prepared.packageOwners?.[key]);
                 if (key.startsWith('packages.')) {
                     const [, plugin, ...fields] = key.split('.');
                     const owner = prepared.packageOwners?.[key] ?? plugin;
-                    if (!packages.has(owner)) packages.set(owner, readPackageSnapshot(projectPath, native.id, owner)?.value);
-                    const snapshot = packages.get(owner);
+                    if (!packages.has(owner)) packages.set(owner, readPackageSnapshot(projectPath, native.id, owner, lastRead));
+                    const source = packages.get(owner);
+                    if (source?.unreadable) {
+                        // A conflicting task option still disproves the target.
+                        // A matching option alone cannot establish agreement.
+                        unreadableFields.push(key);
+                        if (isDeepStrictEqual(value, expected)) value = undefined;
+                    }
+                    const snapshot = source?.value;
                     if (snapshot !== undefined) {
                         const field = fields.join('.');
                         let stored = readFieldValue(snapshot, field);
                         if (stored === undefined && isSharedProvider(owner)) stored = readLegacyOpenPaasTimeout(snapshot, field);
                         if (value !== undefined && stored !== undefined && !isDeepStrictEqual(value, stored)) {
-                            mismatch = true;
+                            // Keep the conflicting value as evidence, whichever source supplied it.
                             if (isDeepStrictEqual(value, expected)) value = stored;
                         } else if (stored !== undefined) value = stored;
                     }
-                    if (!terminal && value === undefined) { pending = true; return [key, value]; }
                 }
-                if (!isDeepStrictEqual(value, expected)) mismatch = true;
                 return [key, value];
             }));
             const state = terminal ? native.state === 'success' ? 'success' : 'failed' : 'running';
@@ -121,7 +126,8 @@ function createBuildSession(projectPath, builder) {
             return { id: native.id, builderPlatform: prepared.platformId,
                 nativePlatform: options.platform, nativeState: native.state, apiState: apiTask?.state,
                 state, stage: native.stage, progress: taskProgress(apiTask?.progress ?? native.progress), parameters, ...failure,
-                parametersMatch: linked ? undefined : mismatch ? false : pending ? undefined : true, outputPath,
+                ...(unreadableFields.length && { unreadableFields }),
+                parametersMatch: linked ? undefined : matchTaskParameters(prepared.expected, parameters), outputPath,
                 ...(state === 'success' && prepared.platformId === 'huawei-agc' && { artifactEntry: { ...agcEntry } }),
                 reference: 'creator3.persisted-task.options' };
         },
