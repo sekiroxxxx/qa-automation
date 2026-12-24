@@ -334,7 +334,7 @@ export class CaseForm {
             const picker = document.querySelector("#builder-start-scene .builder-select-value");
             if (initial.length !== 1 || !selected.includes(initial[0]) ||
               initial[0] !== picker?.textContent?.trim() ||
-              String(selected.length) !== box?.querySelector(".builder-scene-selection small")?.textContent?.trim())
+              String(items.length) !== box?.querySelector(".builder-scene-selection small")?.textContent?.trim())
               return null;
             // Only read selections here. A label cannot safely address a scene for edits.
             return key === "startScene"

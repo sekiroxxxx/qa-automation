@@ -156,3 +156,59 @@ test("missing, disabled, mixed and duplicate application controls never trigger 
   await assert.rejects(form.inspect("debug"), /不唯一/);
   assert.equal(clicks.length, 0);
 });
+
+test("scene list compares total rows against .builder-scene-selection small when partially selected", async () => {
+  const visible = { getClientRects: () => [{}] };
+  const listSelector =
+    ".builder-application-page .builder-application-form .builder-scene-field .builder-scene-list";
+  const makeRow = (name: string, checked: boolean, isHome: boolean) => ({
+    querySelector: (selector: string) => {
+      if (selector === 'input[type="checkbox"]')
+        return { checked, indeterminate: false };
+      if (selector === "label > span:last-child") return { textContent: name };
+      if (selector === '.builder-scene-home[aria-pressed="true"]')
+        return isHome ? {} : null;
+      return null;
+    },
+  });
+  const rows = [makeRow("scene-2d", true, true), makeRow("scene", false, false)];
+  let totalBadge = "2";
+  const box = {
+    querySelector: (selector: string) =>
+      selector === 'input[type="search"]'
+        ? { value: "" }
+        : selector === ".builder-scene-selection small"
+          ? { textContent: totalBadge }
+          : null,
+  };
+  const list = {
+    ...visible,
+    closest: (selector: string) => (selector === ".builder-scene-box" ? box : null),
+    getAttribute: (name: string) => (name === "aria-busy" ? "false" : null),
+    querySelectorAll: (selector: string) => (selector === ".builder-scenes > li" ? rows : []),
+  };
+  const root = {
+    querySelector: (selector: string) =>
+      selector === "#builder-start-scene .builder-select-value"
+        ? { textContent: "scene-2d" }
+        : null,
+    querySelectorAll: (selector: string) => (selector === listSelector ? [list] : []),
+    defaultView: { getComputedStyle: () => ({ visibility: "visible", pointerEvents: "auto" }) },
+  };
+  const builder = {
+    caseDom: (fn: Function, ...args: unknown[]) =>
+      runInNewContext(`(${fn})(root, ...args)`, { root, args, CSS: { escape: String } }),
+  } as unknown as Builder;
+  const form = new CaseForm(builder, "web-desktop", new AbortController().signal);
+
+  const startScene = await form.inspect("startScene");
+  assert.equal(startScene?.value, "scene-2d");
+  assert.equal(startScene?.sceneLabels, true);
+  const scenes = await form.inspect("scenes");
+  assert.deepEqual(Array.isArray(scenes?.value) ? [...scenes.value] : scenes?.value, ["scene-2d"]);
+  assert.equal(scenes?.sceneLabels, true);
+
+  totalBadge = "3";
+  assert.equal(await form.inspect("startScene"), null);
+  assert.equal(await form.inspect("scenes"), null);
+});
