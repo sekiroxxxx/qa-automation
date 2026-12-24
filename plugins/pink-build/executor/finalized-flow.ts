@@ -10,7 +10,7 @@ import { type Configuration } from "./common.js";
 import { fieldFingerprint } from "./existing-platforms.js";
 import { prepareOpenpaasBuild } from "./openpaas.js";
 import { readAgcMaterial, type AgcMaterial } from "./agc.js";
-import { engineSelection } from "../connectors/session.js";
+import { engineSelection } from "../connectors/index.js";
 import type { BuildCase } from "./build-cases.js";
 import type { CaseValue, CaseValues, FinalCase } from "./finalized-cases.js";
 import { caseContract } from "./case-contract.js";

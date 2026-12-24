@@ -25,7 +25,7 @@ export interface FormView {
 /** Reads displayed controls; validation/disabled build buttons do not make the page unloaded. */
 export function readForm(document: Document): FormView {
   const close = document.querySelector<HTMLButtonElement>('button[aria-label="Close"]');
-  const modal = close?.parentElement?.parentElement;
+  const dialog = close?.parentElement?.parentElement;
   const empty: FormView = {
     state: "awaiting-dialog",
     title: "",
@@ -35,11 +35,22 @@ export function readForm(document: Document): FormView {
     sections: [],
     buttons: [],
   };
-  if (!modal || !modal.getClientRects().length) return empty;
   const visible = (element: HTMLElement) =>
     element.getClientRects().length > 0 &&
     document.defaultView!.getComputedStyle(element).visibility === "visible";
   const text = (element: Element | null | undefined) => element?.textContent?.trim() ?? "";
+  const pages = dialog?.getClientRects().length
+    ? []
+    : [...document.querySelectorAll<HTMLElement>(".builder-application-page")].filter(visible);
+  if (pages.length > 1) throw new Error("可见的 Builder 配置页不唯一");
+  const page = pages[0];
+  const modal = page ?? dialog;
+  if (!modal?.getClientRects().length) return empty;
+  const title = text(
+    page
+      ? page.querySelector(".builder-workflow-title strong")
+      : close!.parentElement?.querySelector("span"),
+  );
   const sensitive =
     /(?:^|\.)(?:appid|appkey|accessToken|token|password|secret|storePassword|keyPassword|xxteaKey)$/i;
   const secretValues: string[] = [];
@@ -92,6 +103,36 @@ export function readForm(document: Document): FormView {
       controls: controls(row, key),
     };
   });
+  if (page) {
+    // The application form uses native inputs. Keep the path and output name in
+    // the same order as the dialog, even when both inputs share one field row.
+    for (const key of ["name", "buildPath", "outputName", "debug", "md5Cache"]) {
+      const type = key === "debug" || key === "md5Cache" ? "checkbox" : "text";
+      const inputs = [
+        ...page.querySelectorAll<HTMLInputElement>(
+          `.builder-application-form input[id='field-["common","${key}"]']`,
+        ),
+      ].filter(visible);
+      if (inputs.length > 1) throw new Error(`用例字段不唯一：${key}`);
+      const input = inputs[0];
+      if (!input || input.type !== type || input.indeterminate) continue;
+      const control: FormControl = {
+        type: type === "checkbox" ? "checkbox" : "input:text",
+        disabled: input.disabled || input.getAttribute("aria-disabled") === "true",
+        value: type === "checkbox" ? input.checked : input.value,
+      };
+      if (key === "outputName") {
+        fields.find((field) => field.key === "buildPath")?.controls.push(control);
+      } else {
+        fields.push({
+          key,
+          label: input.getAttribute("aria-label") ?? "",
+          visible: true,
+          controls: [control],
+        });
+      }
+    }
+  }
   const unkeyedFields = Array.from(modal.querySelectorAll<HTMLElement>('[data-slot="field"]'))
     .filter((row) => !row.closest("[data-option-key]"))
     .map((row) => {
@@ -118,13 +159,14 @@ export function readForm(document: Document): FormView {
     ? "no-options"
     : leafText.some((value) => /^(加载参数中…|正在加载选项…|Loading options\.\.\.)$/.test(value))
       ? "loading-options"
-      : !fields.some((field) => field.key === "name" && field.controls.length) ||
+      : (page && (!title || !page.querySelector(".builder-back-button"))) ||
+          !fields.some((field) => field.key === "name" && field.controls.length) ||
           !fields.some((field) => field.key === "buildPath" && field.controls.length >= 2)
         ? "awaiting-fields"
         : "form";
   return {
     state,
-    title: text(close!.parentElement?.querySelector("span")),
+    title,
     fields,
     unkeyedFields,
     alerts: Array.from(modal.querySelectorAll<HTMLElement>('[role="alert"]')).map((alert) => ({

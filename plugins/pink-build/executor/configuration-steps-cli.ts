@@ -1,4 +1,4 @@
-import { defaultPinkDebugPort } from "../connectors/session.js";
+import { defaultPinkDebugPort } from "../connectors/index.js";
 import { writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 import { readRunConfiguration } from "./offline-plan.js";

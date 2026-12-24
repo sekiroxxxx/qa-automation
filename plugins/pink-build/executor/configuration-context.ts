@@ -1,4 +1,4 @@
-import { sameCanonicalPath } from "../connectors/workspace-identity.js";
+import { sameCanonicalPath } from "../connectors/index.js";
 
 export interface ExecutionIdentity {
   executable: string;

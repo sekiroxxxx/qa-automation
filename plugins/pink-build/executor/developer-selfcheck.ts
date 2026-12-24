@@ -14,9 +14,10 @@ import {
   verifySubmissionResult,
 } from "./developer-submission-selfcheck.js";
 
-const root = fileURLToPath(new URL("../../../", import.meta.url));
+// Compiled under plugins/pink-build/dist/executor. Results belong at the repository root.
+const root = fileURLToPath(new URL("../../../../", import.meta.url));
 const cli = fileURLToPath(new URL("./cli.js", import.meta.url));
-const fixture = join(root, "tools/build-ui/fixtures/failure-continuation");
+const fixture = fileURLToPath(new URL("../../fixtures/failure-continuation", import.meta.url));
 const failureId = "developer.failure.web-desktop";
 const recoveryId = `${failureId}.variant-1`;
 const marker = "selfcheck-output-blocker";
@@ -31,6 +32,12 @@ async function fingerprint(path: string) {
 }
 
 async function invoke(args: string[], directory: string, label: string, preload?: string) {
+  // These historical verifiers require case.task and planVerification, absent in steps results.
+  if (label === "execution") {
+    const plan = JSON.parse(await readFile(join(directory, "plan.json"), "utf8"));
+    if (plan.kind !== "pink-build-plan" || plan.schemaVersion !== 1)
+      throw new Error("旧开发自检无法核对当前步骤结果，已在连接 PinK 和提交构建前停止");
+  }
   const log = createWriteStream(join(directory, `${label}.log`), { flags: "wx" });
   const child = spawn(process.execPath, [...(preload ? ["--import", preload] : []), cli, ...args], {
     stdio: ["ignore", "pipe", "pipe"],
@@ -113,7 +120,7 @@ async function main() {
   }
   if (!values.pink)
     throw new Error(
-      "需要 --pink <PinK.exe 或安装目录>；默认目录失败自检，--mismatches 选择三类差异，--mismatch-terminal-only 仅补验终态",
+      "历史自检仅支持旧结果复核，请查阅 plugins/pink-build/fixtures/failure-continuation/README.md",
     );
   if (process.platform !== "win32") throw new Error("当前开发自检入口仅用于 Windows");
   if (values["submission-ambiguity"]) {

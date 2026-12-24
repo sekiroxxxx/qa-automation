@@ -1,22 +1,27 @@
 # 构建测试材料
 
-将 `materials.example.json` 复制到 `local/materials.json` 再填写。`local/` 为本机私有目录，已加入忽略规则。`-CatalogFile`、`-StepsFile` 和 `-RunConfig` 都使用 v2 执行器。`run.example.json` 可复制到 `local/run.json`，相对路径按该位置填写。完整准备与执行命令见[工具说明](../../tools/build-ui/README.md#四组定稿入口)。
+新增字段用例请从 [PinK 构建说明](../../plugins/pink-build/README.md) 的公开 CLI 开始。需要私有材料时，在 `TaskRequest.target.materialsPath` 指定本机材料清单的绝对路径。用例只保存引用，例如 `field.packages.android.keystorePassword` 的 `parameters.value` 可填写 `{"$material":"androidSigning.password"}`，对应清单里的 `bindings.androidSigning.password`。
 
-- 用例 JSON 保存测试目标和材料引用；密钥库、账号口令不写进公共用例。
-- 将现成 `android.keystore` 放入 `local/`，在私有清单填写匹配的别名与两项口令。没有创建密钥库流程。
-- Android、OHOS、HarmonyOS NEXT、Windows 的发布加密用例通过 `nativeEncryption.key` 读取测试密钥；填写在私有材料清单，不在公共用例中嵌入明文。签名密钥库与脚本加密密钥是两种材料。
-- 所有 `bindings.*.path` 相对材料清单解析；启动配置的路径相对启动配置解析，也支持绝对路径。
-- 示例 API 数字只是填写示例，必须使用测试机实际合法候选；调试/混合所需的额外候选只在具备条件时绑定。
-- `mixedPlatforms` 是明确的工程/平台适用清单；空数组表示本机暂不执行混合组，不意味着产品不支持。
-- 离线检查只证明文件可读、引用与类型正确；不验证签名密码、账号、SDK环境或产物。
+**不要把本目录的两个示例直接传给公开 CLI 或根脚本的 `-Request`。** [materials.example.json](materials.example.json) 是材料清单模板，[run.example.json](run.example.json) 是原生四组用例的启动配置。根目录的 `run-build-ui.ps1` 和 `run-config-ui.ps1` 都接收公共请求，省略 `-Preview` 就进入执行流程，是否提交构建取决于请求中的 `target.mode`。
 
-从 qa-automation 根目录用 v2 入口预览（替换包及工程路径，输出目录需已存在）：
+## 准备私有清单
 
-```powershell
-.\run-build-ui.ps1 -CatalogFile .\tools\case-catalog\public-combinations.json -Cases review.publish.web-desktop -Pink '<待测包目录>' -Project '<测试工程目录>' -Materials .\materials\build-ui\local\materials.json -Preview -PreviewFile .\results\qa-plan.json
-.\run-build-ui.ps1 -CatalogFile .\tools\case-catalog\public-combinations.json -Cases review.publish.web-desktop -Pink '<待测包目录>' -Project '<测试工程目录>' -Materials .\materials\build-ui\local\materials.json -ExpectedPlan .\results\qa-plan.json -CheckPlan
+在 `materials/build-ui/` 下新建 Git 已忽略的 `local/`，将 `materials.example.json` 复制为 `local/materials.json`。按所选用例填写，删除未使用的占位绑定。占位口令也是非空字符串，离线检查无法判断它是否正确。
+
+- `bindings` 下的 `path` 相对清单所在目录解析，也可用绝对路径。按需把已有的 `android.keystore`、`agconnect-services.json` 放入 `local/`，在清单里填写匹配的别名与两项口令。密钥库、服务文件和口令都不要提交。
+- 四组用例中，Android、OHOS、HarmonyOS NEXT、Windows 发布加密使用的 `nativeEncryption.key` 与签名密钥库分开填写。API 等级以测试机实际候选为准。`mixedPlatforms` 是混合组的适用平台清单，空数组表示本次不适用任何平台。
+
+## 维护原生四组用例时离线核对
+
+此流程使用源码仓库的[四组目录](../../plugins/pink-build/builtin-cases/public-combinations.json)。先按插件说明构建公共契约和插件，再把 `run.example.json` 复制为 **`materials/build-ui/local/run.json`**。填写本机的 `pink` 和 `project`，工程需有有效的 `package.json` 和测试场景。配置内的路径以 `run.json` 所在目录为基准。示例选择五个平台的发布用例，只核对 Web 桌面时将 `caseIds` 改为 `["review.publish.web-desktop"]`。
+
+从仓库根目录依次执行。两条命令都不启动或连接 PinK。预览的输出文件必须尚不存在，重新预览时两处计划文件名一起更换。
+
+```sh
+node plugins/pink-build/dist/executor/configuration-steps-cli.js --run-config materials/build-ui/local/run.json --preview --output materials/build-ui/local/plan.json
+node plugins/pink-build/dist/executor/configuration-steps-cli.js --run-config materials/build-ui/local/run.json --check-plan --expected-plan materials/build-ui/local/plan.json
 ```
 
-命令只预览或核验计划，不启动或连接 PinK。v2 计划的 `ready` 只表示离线输入满足合同，不能代替实机通过；缺材料、不适用及缺适配的条目保留原因。旧入口的计划状态和退出码另按其历史合同解释。
+查看计划中的 `steps.preflight` 和 `steps.execution.willSubmit`。缺材料的用例会保留原因，**其他就绪用例仍可能计划提交构建**。`ready` 仅表示离线就绪，核验返回 `matched` 仅表示计划一致，两者都不能证明签名、账号、SDK 或产物有效。
 
-真正执行必须携带同一份 `-ExpectedPlan`，使用与预览相同的输入并去掉 `-CheckPlan`。用例、材料文件、目标工程或执行范围变化时重新预览。材料密码不写进计划，材料内容和引用文件摘要参与哈希。AGC 服务文件通过材料引用提供。`-RunConfig` 也支持从 `run.json` 读取 `expectedPlan`。
+材料清单和引用文件的摘要参与计划核验。用例、材料、工程、程序或执行范围变化后重新预览。公开 CLI 接收原始公共请求，不接收这里生成的计划。原生 `--run` 会进入真实执行流程，请勿用它代替 `--check-plan`。

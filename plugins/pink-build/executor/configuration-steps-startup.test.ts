@@ -9,10 +9,44 @@ import { promisify } from "node:util";
 import { loadConfigurationSteps } from "./configuration-steps-contract.js";
 import { getExecutorIdentity } from "./native-case-contract.js";
 import { sealPlan } from "./plan-integrity.js";
+import { ConfigurationOperationError } from "./configuration-context.js";
 import {
+  builderBlockReason,
   configurationStepsLaunchPlan,
   verifyConfigurationStepsPlan,
 } from "./configuration-steps-startup.js";
+
+test("an unready Builder reports project and configured engine without diagnosing the cause", () => {
+  const unready = new ConfigurationOperationError(
+    "precondition",
+    "平台列表尚未完整就绪",
+    "blocked",
+    {
+      diagnostic: { phase: "entry-readiness" },
+    },
+  );
+  const project = { project: "QA 工程", projectMarkers: ["pink", "creator"] };
+  const reason = builderBlockReason(unready, project, {
+    basis: "configured-selection",
+    type: "custom",
+    version: "4.0.0-beta.2",
+  });
+  assert.match(reason, /平台列表尚未完整就绪.*QA 工程.*包含 pink、creator 字段/);
+  assert.match(reason, /引擎设置为 custom \/ 4\.0\.0-beta\.2.*核对实际加载/);
+  const unknown = builderBlockReason(
+    unready,
+    { ...project, projectMarkers: [] },
+    { basis: "unavailable" },
+  );
+  assert.match(unknown, /未见 pink 或 creator 字段.*无法读取引擎设置/);
+  const unsupported = new ConfigurationOperationError("precondition", "未找到平台卡片", "blocked", {
+    diagnostic: { phase: "runtime-capability" },
+  });
+  assert.equal(
+    builderBlockReason(unsupported, project, { basis: "unavailable" }),
+    unsupported.message,
+  );
+});
 
 test("launch plan binds JSON and exact installation/project before any UI connection", async () => {
   const root = await mkdtemp(join(tmpdir(), "pink-steps-startup-"));
@@ -44,6 +78,7 @@ test("launch plan binds JSON and exact installation/project before any UI connec
     await verifyConfigurationStepsPlan(file, plan);
     assert.equal(plan.runtimeVerified, false);
     assert.equal(plan.buildSubmitted, false);
+    assert.deepEqual(plan.startup.projectMarkers, []);
     assert.deepEqual(plan.executor, await getExecutorIdentity());
     const multiFile = join(root, "multi.json");
     await writeFile(

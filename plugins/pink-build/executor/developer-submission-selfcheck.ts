@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { CatalogDocument } from "./case-contract.js";
 import { Builder } from "./builder.js";
-import { startSession } from "../connectors/session.js";
+import { openPink } from "../connectors/index.js";
 import { waitFor } from "./common.js";
 import { contentHash } from "./plan-integrity.js";
 import { pinkExecutable } from "./offline-plan.js";
@@ -177,16 +177,18 @@ async function reconcile(resultFile: string, executable: string, project: string
   assert.equal(original.launch.endpoint, endpoint);
   let builder: Builder | undefined;
   const signal = new AbortController().signal;
-  const connection = await startSession(
-    { pink: executable, project, port },
+  const connection = await openPink({
+    pink: executable,
+    project,
+    port,
     signal,
-    (launch) => {
+    taskId: resultFile,
+    attachOnly: true,
+    onLaunch(launch) {
       assert.equal(launch.pid, original.launch.pid);
       assert.equal(launch.startedAt, original.launch.startedAt);
     },
-    resultFile,
-    true,
-  );
+  });
   try {
     const { page, identity } = connection;
     assert.equal(identity.windowId, original.runtimeIdentity.windowId);

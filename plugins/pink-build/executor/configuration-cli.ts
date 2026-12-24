@@ -10,7 +10,7 @@ import { Builder } from "./builder.js";
 import { errorMessage, waitFor, type Options } from "./common.js";
 import type { FormView } from "./configuration-page.js";
 import { platformCatalog, platformEntry, type PlatformEntry } from "./platform-catalog.js";
-import { startSession, engineSelection } from "../connectors/session.js";
+import { openPink, engineSelection } from "../connectors/index.js";
 import { checkOpenpaasConfiguration, OpenpaasBlockedError } from "./openpaas.js";
 
 interface Check {
@@ -67,7 +67,7 @@ function eligibility(platform: PlatformEntry, view: FormView) {
     reasons,
     ...(supported && !reasons.length
       ? {
-          command: `run-build-ui.ps1 -CatalogFile <用例目录.json> -Cases review.debug.${platform.id} -Pink <PinK.exe> -Project <工程目录> -Preview`,
+          command: `node dist/executor/configuration-steps-cli.js --catalog <用例目录.json> --cases review.debug.${platform.id} --pink <PinK.exe> --project <工程目录> --preview`,
         }
       : {}),
   };
@@ -88,7 +88,7 @@ async function main() {
   });
   if (args.help) {
     console.log(
-      "node dist/configuration-cli.js --pink <PinK.exe> --project <工程> [--platforms all|逗号分隔ID] [--mode inspect|exercise|openpaas] [--configuration-timeout 120] [--results <目录>]\ninspect检查配置页；exercise另外修改公共字段并恢复。openpaas仅搭配--platforms openpaas：必填版本名、已有游戏选择和UI回读，恢复原值；不新建游戏，不提交构建。通用模式仍不进入OpenPaaS。构建资格单独报告。",
+      "node dist/executor/configuration-cli.js --pink <PinK.exe> --project <工程> [--platforms all|逗号分隔ID] [--mode inspect|exercise|openpaas] [--configuration-timeout 120] [--results <目录>]\ninspect检查配置页；exercise另外修改公共字段并恢复。openpaas仅搭配--platforms openpaas：必填版本名、已有游戏选择和UI回读，恢复原值；不新建游戏，不提交构建。通用模式仍不进入OpenPaaS。构建资格单独报告。",
     );
     return;
   }
@@ -146,7 +146,7 @@ async function main() {
     outcome: "not-run",
     checks: [],
   }));
-  let session: Awaited<ReturnType<typeof startSession>> | undefined, page: Page | undefined;
+  let session: Awaited<ReturnType<typeof openPink>> | undefined, page: Page | undefined;
   let launch: unknown, fatal: string | undefined;
   const warnings: string[] = [];
   const integrity: Record<string, unknown> = {};
@@ -217,15 +217,17 @@ async function main() {
     }
   };
   try {
-    session = await startSession(
-      options,
-      abort.signal,
-      (value) => {
+    session = await openPink({
+      pink: options.pink,
+      project: options.project,
+      port: options.port,
+      signal: abort.signal,
+      taskId: runId,
+      onLaunch(value) {
         launch = value;
         console.log(`[session] ${value.mode} PID ${value.pid}`);
       },
-      runId,
-    );
+    });
     page = session.page;
     for (const category of new Set(selected.map((platform) => platform.category))) {
       await waitFor(

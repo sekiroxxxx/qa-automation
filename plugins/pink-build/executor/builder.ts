@@ -1,9 +1,9 @@
 import type { Page } from "playwright-core";
-import { Cdp } from "./cdp.js";
+import { builderDocument, Cdp } from "./cdp.js";
 import { randomUUID } from "node:crypto";
 import { readHistory, readTaskBatch, readSuccessCard, type HistoryView } from "./history-page.js";
 import { readForm, type FormView } from "./configuration-page.js";
-import { verifyPageUse } from "../connectors/session.js";
+import { verifyPageUse } from "../connectors/index.js";
 import {
   errorMessage,
   waitFor,
@@ -40,6 +40,7 @@ interface Probe {
   engineModulesAfter?: number;
   engineModules?: { generation: number; sequence: number; options: Record<string, string> };
   lastTaskRequestSequence?: number;
+  pendingEmpty?: { at: number; requestSequence: number };
   openpaasGames?: OpenpaasGame[];
   snapshots: TaskSnapshot[];
   observations: Record<string, TaskObservation>;
@@ -86,6 +87,7 @@ export class Builder {
   private readiness?: ConfigurationReadiness;
   private expectedConfigurationTitles?: string[];
   private revealedBatchLabel?: string;
+  private revealedTaskId?: string;
   private readonly historyPlatformTitles = new Map<string, string>();
   private lastCardEvidence?: {
     platform: string;
@@ -103,6 +105,8 @@ export class Builder {
   async configurationIdentity() {
     const instance = await this.cdp.configurationNode();
     const title = await this.cdp.dom((document) => {
+      const heading = document.querySelector(".builder-application-page .builder-workflow-title strong");
+      if (heading?.getClientRects().length) return heading.textContent?.trim() ?? "";
       const close = document.querySelector<HTMLButtonElement>('button[aria-label="Close"]');
       if (!close?.getClientRects().length) return "";
       return close.parentElement?.querySelector("span")?.textContent?.trim() ?? "";
@@ -182,17 +186,19 @@ export class Builder {
     }
   }
 
-  private frameState() {
-    return this.cdp.evaluate(() => {
+  private frameState(inspectUi = true) {
+    return this.cdp.evaluate((inspectUi) => {
       const active = document.querySelectorAll<HTMLIFrameElement>("#active-frame");
       const pending = document.querySelectorAll<HTMLIFrameElement>("#pending-frame");
-      const content = active[0]?.contentDocument;
+      const inner = active[0]?.contentDocument;
+      const content = inner && builderDocument(inner);
       return {
         activeFrames: active.length,
         pendingFrames: pending.length,
         readyState: content?.readyState,
-        uiReady: Boolean(
+        uiReady: !inspectUi ? undefined : Boolean(
           content &&
+          (content.querySelector(".builder-application-page .builder-back-button, .history-page .builder-back-button")?.getClientRects().length ||
           Array.from(content.querySelectorAll<HTMLButtonElement>("button")).some(
             (button) =>
               button.getClientRects().length > 0 &&
@@ -202,10 +208,10 @@ export class Builder {
                 "View build history",
                 "Build & Package Results",
               ].includes(button.innerText.trim()),
-          ),
+          )),
         ),
       };
-    });
+    }, inspectUi);
   }
 
   /** Reuse after activation: a still-visible old document is not ready while its replacement loads. */
@@ -297,15 +303,16 @@ export class Builder {
             text: `[data-option-key="${CSS.escape(label)}"] input:not([type="hidden"]):not([type="checkbox"])`,
             option: '[role="option"]',
             "enum-option": '[role="option"][data-pink-enum-value]',
-            close: 'button[aria-label="Close"]',
-            batch: "button.pk-batch-header",
+            close: 'button[aria-label="Close"],.builder-application-page button.builder-back-button',
+            batch: "button.pk-batch-header, .history-page button.history-group-toggle",
             "history-search": "input[placeholder]",
             "history-filter": 'button[data-slot="dropdown-menu-trigger"]:not([aria-label])',
             "history-option": '[role="menuitem"]',
           };
+          const view = builderDocument(doc);
           const selector = selectors[kind];
           const customRows = uiLabel
-            ? Array.from(doc.querySelectorAll<HTMLElement>('[data-slot="field"]')).filter(
+            ? Array.from(view.querySelectorAll<HTMLElement>('[data-slot="field"]')).filter(
                 (row) =>
                   row.querySelector(':scope > [data-slot="field-label"]')?.textContent?.trim() ===
                   uiLabel,
@@ -332,7 +339,7 @@ export class Builder {
                         )
                     : Array.from(row.querySelectorAll<HTMLElement>(customSelector)),
                 )
-              : Array.from(doc.querySelectorAll<HTMLElement>(selector));
+              : Array.from(view.querySelectorAll<HTMLElement>(selector));
           for (const element of elements) {
             const text =
               kind === "button" ||
@@ -355,9 +362,11 @@ export class Builder {
                   element.getAttribute("data-platform")) ||
                 undefined
               : undefined;
+            const historyBack =
+              kind === "button" && label === "编译与打包结果" && element.matches?.(".history-page .builder-back-button");
             const matched = platformId
               ? platformId === platformTarget?.id
-              : acceptedLabels.includes(text ?? "");
+              : historyBack || acceptedLabels.includes(text ?? "");
             if (!matched || !element.getClientRects().length) continue;
             const style = doc.defaultView!.getComputedStyle(element);
             if (style.visibility !== "visible") continue;
@@ -418,7 +427,11 @@ export class Builder {
         for (const [rx, ry] of candidates) {
           let x = rect.left + rect.width * rx,
             y = rect.top + rect.height * ry;
-          const hit = match.element.ownerDocument.elementFromPoint(x, y);
+          const owner = match.element.ownerDocument;
+          const root = match.element.getRootNode?.() as Document | ShadowRoot | undefined;
+          const outer = owner.elementFromPoint(x, y);
+          if (root && "host" in root && outer !== root.host) continue;
+          const hit = root && "host" in root ? root.elementFromPoint(x, y) : outer;
           if (!hit || !match.element.contains(hit)) continue;
           let covered = false;
           for (const frame of [...match.chain].reverse()) {
@@ -688,15 +701,6 @@ export class Builder {
           return;
         const tasks = message.result as Task[];
         if (
-          tasks.length === 0 &&
-          !Array.from(document.querySelectorAll<HTMLElement>("button")).some(
-            (button) =>
-              button.getClientRects().length > 0 &&
-              ["编译与打包结果", "Build & Package Results"].includes(button.innerText.trim()),
-          )
-        )
-          return;
-        if (
           !tasks.every(
             (task) =>
               task &&
@@ -716,8 +720,15 @@ export class Builder {
           requestSequence <= (probe.lastTaskRequestSequence ?? -1)
         )
           return;
-        probe.lastTaskRequestSequence = requestSequence;
         const at = Date.now();
+        if (!tasks.length) {
+          // The listener outlives the panel. Only a fresh history read may confirm emptiness.
+          if (requestSequence > (probe.pendingEmpty?.requestSequence ?? -1))
+            probe.pendingEmpty = { at, requestSequence };
+          return;
+        }
+        probe.lastTaskRequestSequence = requestSequence;
+        probe.pendingEmpty = undefined;
         for (const task of tasks) {
           const observation = (probe.observations[task.id] ??= { firstSeenAt: at });
           if (task.state === "waiting") observation.waitingAt ??= at;
@@ -935,7 +946,8 @@ export class Builder {
     const document = await this.cdp
       .contentDocumentNode()
       .catch((error: unknown) => unavailable("document", error));
-    const frame = await this.frameState().catch((error: unknown) => unavailable("frame", error));
+    // The document and owner must survive a panel transition, not its outgoing controls.
+    const frame = await this.frameState(false).catch((error: unknown) => unavailable("frame", error));
     const state = await this.cdp
       .dom((document) => {
         const probe = (document.defaultView as ProbeWindow).__pinkBuildUiProbe;
@@ -985,11 +997,69 @@ export class Builder {
     return snapshots.map((snapshot) => this.fingerprintSnapshot(snapshot));
   }
 
-  async latestSnapshot(since?: number): Promise<TaskSnapshot | undefined> {
+  async latestSnapshot(since?: number, historyOpen = false): Promise<TaskSnapshot | undefined> {
     const snapshot = await this.cdp.dom(
-      (document, since, owner) => {
+      (document, since, owner, historyOpen) => {
         const probe = (document.defaultView as ProbeWindow).__pinkBuildUiProbe;
         if (!probe || probe.owner !== owner) return { lost: true as const };
+        const pending = probe.pendingEmpty;
+        if (
+          historyOpen &&
+          pending &&
+          typeof since === "number" &&
+          pending.at >= since &&
+          pending.requestSequence > (probe.lastTaskRequestSequence ?? -1)
+        ) {
+          const visible = (el: HTMLElement) =>
+            el.getClientRects().length > 0 &&
+            document.defaultView!.getComputedStyle(el).visibility === "visible";
+          const shown = <T extends HTMLElement = HTMLElement>(selector: string) =>
+            Array.from(document.querySelectorAll<T>(selector)).filter(visible);
+          const unfilteredEmpty = () => {
+            const pages = shown(".history-page");
+            const lists = shown(".pk-build-inner");
+            if (pages.length + lists.length !== 1) return false;
+            if (pages.length) {
+              const empty = shown(".history-page .history-empty");
+              return (
+                empty.length === 1 &&
+                ["暂无构建记录", "No build records"].includes(empty[0].textContent?.trim() ?? "") &&
+                !shown(".history-page .history-row").length &&
+                !shown<HTMLInputElement>('.history-page input[type="search"]').some(
+                  (input) => input.value,
+                )
+              );
+            }
+            const back = shown("button").filter((button) =>
+              ["编译与打包结果", "Build & Package Results"].includes(button.innerText.trim()),
+            );
+            const search = shown<HTMLInputElement>("input[placeholder]");
+            const filter = shown('button[data-slot="dropdown-menu-trigger"]:not([aria-label])');
+            return (
+              back.length === 1 &&
+              ["暂无构建任务", "No build tasks"].includes(lists[0].textContent?.trim() ?? "") &&
+              search.length === 1 &&
+              !search[0].value &&
+              filter.length === 1 &&
+              ["All Platforms", "全部平台"].includes(filter[0].textContent?.trim() ?? "")
+            );
+          };
+          let confirmed: boolean;
+          try {
+            confirmed = unfilteredEmpty();
+          } catch (error) {
+            // Both panels may be visible for a frame. Retry with a new scoped document.
+            if (error instanceof Error && error.message === "可见 Builder 面板不唯一")
+              return { latest: undefined };
+            throw error;
+          }
+          if (confirmed) {
+            probe.snapshots.push({ ...pending, tasks: [] });
+            if (probe.snapshots.length > 24) probe.snapshots.shift();
+            probe.lastTaskRequestSequence = pending.requestSequence;
+            probe.pendingEmpty = undefined;
+          }
+        }
         const latest = probe.snapshots.at(-1);
         return {
           latest: latest && (since === undefined || latest.at >= since) ? latest : undefined,
@@ -997,6 +1067,7 @@ export class Builder {
       },
       since,
       this.probeOwner,
+      historyOpen,
     );
     if ("lost" in snapshot) {
       await this.checkProbe(this.probePhase);
@@ -1055,7 +1126,7 @@ export class Builder {
       this.verifyNavigation(() => this.checkProbe("history.before-open-input")),
     );
     await this.checkProbe("history.after-open");
-    return waitFor("历史页面的任务基线", () => this.latestSnapshot(openedAt), 30_000, this.signal);
+    return waitFor("历史页面的任务基线", () => this.latestSnapshot(openedAt, true), 30_000, this.signal);
   }
 
   async baseline(readOnly = false): Promise<Task[]> {
@@ -1582,7 +1653,8 @@ export class Builder {
       "关闭配置弹窗",
       () =>
         this.cdp.dom((document) =>
-          document.querySelector('[data-option-key="name"] input') ? undefined : true,
+          document.querySelector('[data-option-key="name"] input') ||
+          document.querySelector(".builder-application-page")?.getClientRects().length ? undefined : true,
         ),
       10_000,
       this.signal,
@@ -1981,6 +2053,7 @@ export class Builder {
       outputName,
       title,
       this.revealedBatchLabel,
+      this.revealedTaskId,
     );
     this.lastCardEvidence = {
       platform,
@@ -2011,7 +2084,8 @@ export class Builder {
   }
 
   async isHistoryOpen(): Promise<boolean> {
-    return this.cdp.dom((document) => Boolean(document.querySelector(".pk-build-inner")));
+    return this.cdp.dom((document) => Boolean(document.querySelector(".pk-build-inner") ||
+      document.querySelector(".history-page .builder-back-button")?.getClientRects().length));
   }
 
   async searchHistory(value: string): Promise<void> {
@@ -2042,17 +2116,19 @@ export class Builder {
 
   async revealTask(task: Task): Promise<void> {
     this.revealedBatchLabel = undefined;
+    this.revealedTaskId = undefined;
     await this.showHistory();
     const at = task.groupCreatedAt ?? task.createdAt;
     if (at === undefined) throw new Error("本次任务缺少批次时间，无法复核 UI");
     const batch = await waitFor(
       "本次唯一记录批次",
-      () => this.cdp.dom(readTaskBatch, at),
+      () => this.cdp.dom(readTaskBatch, at, task.id),
       15_000,
       this.signal,
     );
     if (!batch.expanded) await this.click("batch", batch.label);
     this.revealedBatchLabel = batch.label;
+    if ("taskId" in batch) this.revealedTaskId = task.id;
   }
 
   /** Tool-owned, read-only DOM inspection for reviewed case controls. */

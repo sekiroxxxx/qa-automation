@@ -14,9 +14,8 @@ import {
   type LoadedConfigurationSteps,
 } from "./configuration-steps-contract.js";
 import { runConfigurationSteps, type ConfigurationStepCaseResult } from "./configuration-steps.js";
-import { resolvePinkInstallation } from "../connectors/pink-installation.js";
+import { openPink, engineSelection, resolvePinkInstallation } from "../connectors/index.js";
 import { sealPlan, valueHash, contentHash } from "./plan-integrity.js";
-import { startSession, engineSelection } from "../connectors/session.js";
 import { type Options } from "./common.js";
 import { readForm, type FormView } from "./configuration-page.js";
 import { createResultCheckpoint, type CheckpointWriteError } from "./result-checkpoint.js";
@@ -116,9 +115,17 @@ export async function configurationStepsLaunchPlan(
     throw new Error("端口或配置、排队、构建超时无效");
   const { executable: pink, productFile } = await resolvePinkInstallation(input.pink),
     project = await realpath(resolve(input.project));
-  const projectPackage = JSON.parse(await readFile(join(project, "package.json"), "utf8"));
+  const manifest = join(project, "package.json");
+  const contents = await readFile(manifest, "utf8");
+  let projectPackage: unknown;
+  try {
+    projectPackage = JSON.parse(contents);
+  } catch {
+    throw new Error(`工程清单不是有效 JSON，请检查 ${manifest}`);
+  }
   if (!projectPackage || typeof projectPackage !== "object" || Array.isArray(projectPackage))
-    throw new Error("工程缺少有效 package.json");
+    throw new Error(`工程清单应为 JSON 对象，请检查 ${manifest}`);
+  const projectMarkers = ["pink", "creator"].filter((key) => Object.hasOwn(projectPackage, key));
   const productBytes = await readFile(productFile);
   const product = JSON.parse(productBytes.toString("utf8"));
   if (loaded.inputs?.preview.project && loaded.inputs.preview.project !== project)
@@ -143,6 +150,7 @@ export async function configurationStepsLaunchPlan(
     startup: {
       pink,
       project,
+      projectMarkers,
       hostPlatform: process.platform,
       port: input.port,
       configurationTimeoutMs: input.configurationTimeoutMs,
@@ -158,6 +166,23 @@ export async function configurationStepsLaunchPlan(
   });
 }
 type LaunchPlan = Awaited<ReturnType<typeof configurationStepsLaunchPlan>>;
+
+/** These are configuration observations, not proof of the engine loaded by PinK. */
+export function builderBlockReason(
+  error: ConfigurationOperationError,
+  startup: Pick<LaunchPlan["startup"], "project" | "projectMarkers">,
+  engine: Awaited<ReturnType<typeof engineSelection>>,
+) {
+  if (error.diagnostic?.phase !== "entry-readiness") return error.message;
+  const markers = startup.projectMarkers.length
+    ? "包含 " + startup.projectMarkers.join("、") + " 字段"
+    : "未见 pink 或 creator 字段";
+  const selection =
+    engine.basis === "unavailable"
+      ? "无法读取引擎设置"
+      : `引擎设置为 ${engine.type || "类型未指定"} / ${engine.version || "版本未指定"}`;
+  return `${error.message}。工程 ${startup.project} 的 package.json ${markers}。${selection}，请核对实际加载的引擎和 Builder 首页。`;
+}
 
 export async function verifyConfigurationStepsPlan(file: string, current: LaunchPlan) {
   const value = JSON.parse((await readFile(file, "utf8")).replace(/^\uFEFF/, ""));
@@ -334,14 +359,16 @@ export async function runConfigurationStepsFromStartup(
     }
     data.phase = "connecting";
     await publish();
-    const connection = await startSession(
-      options,
-      run.workSignal,
-      (info) => {
+    const connection = await openPink({
+      pink: options.pink,
+      project: options.project,
+      port: options.port,
+      signal: run.workSignal,
+      taskId: directory,
+      onLaunch(info) {
         data.launch = info;
       },
-      directory,
-    );
+    });
     // Entry discovery is read-only. Once case execution starts, only the
     // final native task and restoration evidence can authorize handoff.
     let settled = true;
@@ -428,7 +455,10 @@ export async function runConfigurationStepsFromStartup(
         status: binding ? "ready" : "blocked",
         ...(binding
           ? { entry: binding.entry }
-          : { reason: error?.message, diagnostic: error?.diagnostic }),
+          : {
+              reason: error && builderBlockReason(error, plan.startup, configuredEngine),
+              diagnostic: error?.diagnostic,
+            }),
       };
     });
     if (v2) {
@@ -447,7 +477,7 @@ export async function runConfigurationStepsFromStartup(
                 error.diagnostic?.phase === "entry-readiness"
                   ? "runtime-readiness"
                   : "execution-support",
-              reason: error.message,
+              reason: builderBlockReason(error, plan.startup, configuredEngine),
             },
           ],
         };

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
+import { runInNewContext } from "node:vm";
 import type { Page } from "playwright-core";
 import { Builder } from "./builder.js";
 import { Cdp } from "./cdp.js";
@@ -35,9 +36,16 @@ async function fixture(t: TestContext) {
   }
   function makeDocument(id: number) {
     const listeners = new Set<(event: { data: unknown }) => void>();
+    const visible = { getClientRects: () => [{}] };
+    const list = { ...visible, textContent: "No build tasks" };
+    const search = { ...visible, value: "" };
+    const filter = { ...visible, textContent: "All Platforms" };
     const doc = {
       id,
       history: false,
+      list,
+      search,
+      filter,
       readyState: "complete",
       listeners,
       defaultView: {
@@ -51,7 +59,15 @@ async function fixture(t: TestContext) {
           listeners.delete(listener),
       },
       querySelector: () => null,
-      querySelectorAll: (selector: string): unknown[] => (selector === "button" ? [button] : []),
+      querySelectorAll: (selector: string): unknown[] => {
+        if (selector === "button") return [button];
+        if (!doc.history) return [];
+        if (selector === ".pk-build-inner") return [list];
+        if (selector === "input[placeholder]") return [search];
+        if (selector === 'button[data-slot="dropdown-menu-trigger"]:not([aria-label])')
+          return [filter];
+        return [];
+      },
       elementFromPoint: () => button,
     };
     const button = new Button(doc);
@@ -59,6 +75,12 @@ async function fixture(t: TestContext) {
   }
   let active = makeDocument(124),
     pending: ReturnType<typeof makeDocument> | undefined;
+  function reply(id: number, result: unknown[] = []) {
+    for (const listener of active.listeners)
+      listener({
+        data: { source: "host", kind: "response", ok: true, id: `webview:${id}`, result },
+      });
+  }
   let activeFrames = 1;
   const frame = {
     get contentDocument() {
@@ -73,6 +95,7 @@ async function fixture(t: TestContext) {
     },
   };
   const outer = {
+    querySelector: (selector: string) => (selector === "#active-frame" ? frame : null),
     querySelectorAll: (selector: string): unknown[] =>
       selector === "#active-frame"
         ? Array(activeFrames).fill(frame)
@@ -96,14 +119,13 @@ async function fixture(t: TestContext) {
       else Reflect.deleteProperty(globalThis, "document");
     }
   }
-  const cdp = {
-    evaluate: async (fn: (...args: never[]) => unknown, ...args: unknown[]) =>
-      evaluate(fn, args, outer),
+  // Exercise production CDP serialization, including the per-call builderDocument proxy.
+  const cdp = Object.assign(Object.create(Cdp.prototype), {
+    evaluateExpression: async (expression: string) =>
+      structuredClone(runInNewContext(expression, { document: outer, CSS: globalThis.CSS })),
     contentDocumentNode: async () => active.id,
-    dom: async (fn: (doc: unknown, ...args: unknown[]) => unknown, ...args: unknown[]) =>
-      structuredClone(fn(active, ...args)),
     close: () => {},
-  };
+  });
   const page = {
     getByRole: () => ({ getAttribute: async () => "true" }),
     locator: () => ({
@@ -120,17 +142,7 @@ async function fixture(t: TestContext) {
       click: async () => {
         clicks++;
         active.history = !active.history;
-        if (active.history)
-          for (const listener of active.listeners)
-            listener({
-              data: {
-                source: "host",
-                kind: "response",
-                ok: true,
-                id: `webview:${++sequence}`,
-                result: [],
-              },
-            });
+        if (active.history) reply(++sequence);
         const delivered = afterInput;
         afterInput = undefined;
         delivered?.();
@@ -164,6 +176,7 @@ async function fixture(t: TestContext) {
   return {
     builder,
     signal,
+    reply,
     active: () => active,
     clicks: () => clicks,
     installs: () => installs,
@@ -267,4 +280,95 @@ test("ambiguous active frames fail with readiness evidence before installation",
   });
   assert.equal(f.installs(), 0);
   assert.equal(f.clicks(), 0);
+});
+
+test("late empty history uses the current panel and waits through a double mount", async (t) => {
+  const f = await fixture(t);
+  await f.builder.installProbe();
+  const doc = f.active();
+  const visible = { getClientRects: () => [{}] };
+  const empty = { ...visible, textContent: "No matching records" };
+  const search = { ...visible, value: "" };
+  const rows: unknown[] = [];
+  const panel = (items: Record<string, unknown[]>) => ({
+    shadowRoot: {
+      querySelector: (selector: string) => (selector === ".builder-panel-root" ? visible : null),
+      querySelectorAll: (selector: string) => items[selector] ?? [],
+    },
+  });
+  const old = panel({});
+  const history = panel({
+    ".history-page": [visible],
+    ".history-page .history-empty": [empty],
+    '.history-page input[type="search"]': [search],
+    ".history-page .history-row": rows,
+  });
+  const panels = [old];
+  let reads = 0;
+  doc.querySelectorAll = (selector) => {
+    reads++;
+    return selector === "div" ? panels : [];
+  };
+  const since = Date.now();
+  assert.equal(await f.builder.latestSnapshot(since, true), undefined);
+  f.reply(1);
+  panels.push(history);
+  f.reply(2);
+  f.reply(1);
+  assert.deepEqual((await f.builder.probeEvidence()).errors, []);
+  assert.equal(await f.builder.latestSnapshot(since), undefined);
+  assert.equal(reads, 0, "polling must never depend on a transitioning UI");
+  assert.equal(await f.builder.latestSnapshot(since, true), undefined);
+  panels.shift();
+  assert.equal(await f.builder.latestSnapshot(since, true), undefined);
+  empty.textContent = "暂无构建记录";
+  panels.push(history);
+  assert.equal(await f.builder.latestSnapshot(since, true), undefined);
+  panels.pop();
+  search.value = "filtered";
+  assert.equal(await f.builder.latestSnapshot(since, true), undefined);
+  search.value = "";
+  rows.push(visible);
+  assert.equal(await f.builder.latestSnapshot(since, true), undefined);
+  rows.pop();
+  assert.equal(await f.builder.latestSnapshot(Date.now() + 100, true), undefined);
+  const confirmed = await f.builder.latestSnapshot(since, true);
+  assert.equal(confirmed?.requestSequence, 2);
+  assert.deepEqual(confirmed.tasks, []);
+});
+
+test("legacy empty baseline rejects a heading alone, filters and no-match results", async (t) => {
+  const f = await fixture(t);
+  await f.builder.installProbe();
+  const doc = f.active();
+  const since = Date.now();
+  doc.history = true;
+  doc.list.textContent = "";
+  f.reply(1);
+  assert.equal(await f.builder.latestSnapshot(), undefined);
+  assert.equal(await f.builder.latestSnapshot(since, true), undefined);
+  doc.list.textContent = "没有符合条件的构建任务";
+  assert.equal(await f.builder.latestSnapshot(since, true), undefined);
+  doc.list.textContent = "暂无构建任务";
+  doc.search.value = "desktop";
+  assert.equal(await f.builder.latestSnapshot(since, true), undefined);
+  doc.search.value = "";
+  doc.filter.textContent = "X-Device";
+  assert.equal(await f.builder.latestSnapshot(since, true), undefined);
+  doc.filter.textContent = "All Platforms";
+  assert.deepEqual((await f.builder.latestSnapshot(since, true))?.tasks, []);
+});
+
+test("a nonempty task response supersedes an empty candidate without consulting the UI", async (t) => {
+  const f = await fixture(t);
+  await f.builder.installProbe();
+  const doc = f.active();
+  const since = Date.now();
+  doc.history = true;
+  f.reply(1);
+  f.reply(2, [{ id: "active", platform: "web-desktop", state: "processing" }]);
+  f.reply(1);
+  assert.equal((await f.builder.latestSnapshot(since))?.tasks[0].id, "active");
+  assert.equal((await f.builder.latestSnapshot(since, true))?.tasks[0].id, "active");
+  assert.equal((await f.builder.snapshots()).length, 1);
 });

@@ -30,7 +30,15 @@ export interface HistoryView {
 }
 
 /** Match the timestamp's rendered batch using the locale injected by the actual Builder. */
-export function readTaskBatch(document: Document, at: number) {
+export function readTaskBatch(document: Document, at: number, taskId?: string) {
+  if (taskId && document.querySelector(".history-page")?.getClientRects().length) {
+    const rows = [...document.querySelectorAll(".history-page .history-row[data-record-ref]")]
+      .filter((row) => row.getAttribute("data-record-ref") === taskId);
+    if (rows.length > 1) throw new Error("历史页面出现重复任务编号");
+    const toggle = rows[0]?.closest(".history-group")?.querySelector<HTMLElement>("button.history-group-toggle");
+    if (!toggle?.getClientRects().length) return undefined;
+    return { label: toggle.innerText.trim(), expanded: toggle.getAttribute("aria-expanded") === "true", taskId };
+  }
   const window = document.defaultView as Window & { __pink__?: { locale?: string } };
   const locale = window.__pink__?.locale || (window.navigator.language || "en").toLowerCase();
   const date = new Date(at);
@@ -71,7 +79,21 @@ export function readSuccessCard(
   outputName: string,
   platformTitle: string,
   batchLabel: string | undefined,
+  taskId?: string,
 ) {
+  if (taskId) {
+    const rows = [...document.querySelectorAll<HTMLElement>(".history-page .history-row[data-record-ref]")]
+      .filter((row) => row.getAttribute("data-record-ref") === taskId);
+    if (rows.length > 1) throw new Error("结果页存在重复任务编号");
+    const row = rows[0];
+    const title = row?.querySelector(".history-record-info h3")?.textContent?.trim();
+    if (!row?.getClientRects().length || title !== `${platformTitle} - ${outputName}`)
+      return { matches: 0, status: undefined };
+    const statuses = [...row.querySelectorAll<HTMLElement>(".history-status")].filter((el) => el.getClientRects().length);
+    if (statuses.length !== 1 || !statuses[0].classList.contains("history-status-success"))
+      return { matches: 1, status: undefined };
+    return { matches: 1, status: statuses[0].innerText.trim().replace(/^✓\s*/, "") };
+  }
   let scope: ParentNode = document;
   if (batchLabel) {
     const headers = [

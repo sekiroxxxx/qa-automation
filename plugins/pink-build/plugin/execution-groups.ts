@@ -172,10 +172,11 @@ function verificationFor(request: TaskRequest): Verification {
       { id: "task-submission", title: "入队参数", required: true, expected: true },
       { id: "task-terminal", title: "终态参数", required: true, expected: true },
       { id: "native-build", title: "原生构建", required: true, expected: "success" },
+      { id: "success-card", title: "本次构建成功卡片", required: true, expected: true },
     );
   if (request.collection.groups || request.target.mode === "configuration")
     checks.push({ id: "restore", title: "配置恢复", required: true, expected: "passed" });
-  return { checks };
+  return request.target.mode === "build" ? { checks, uncovered: ["构建产物内容"] } : { checks };
 }
 
 export function previewExecutionGroups(
@@ -266,6 +267,21 @@ export function previewExecutionGroups(
 function memberChecks(raw: ConfigurationStepCaseResult | undefined, field: string): Checks {
   const checks: Checks = [];
   for (const step of raw?.steps ?? []) {
+    const output = step.output;
+    if (step.operation === "assert" && output && typeof output === "object" && "card" in output) {
+      const task = raw?.tasks?.[0];
+      const matched = task?.collected && task.taskId && task.state === "success" &&
+        "taskId" in output && output.taskId === task.taskId &&
+        "state" in output && output.state === task.state;
+      const passed = matched && output.card === "passed" && step.outcome === "passed";
+      const failed = matched && output.card === "failed" && step.outcome === "failed";
+      checks.push({
+        id: "success-card", title: "本次构建成功卡片", expected: true,
+        status: passed ? "passed" : failed ? "failed" : "unknown",
+        actual: passed ? true : failed ? false : undefined,
+        reason: failed ? step.error?.reason : undefined,
+      });
+    }
     if (Array.isArray(step.output)) {
       for (const row of step.output) {
         if (row?.field === field && row.phase === "readback" && typeof row.passed === "boolean")
@@ -361,9 +377,11 @@ export function projectExecutionGroups(
         return { ...identity, status: "not-applicable" as const, checks: [], nativeTasks: [], evidence: [] };
       const checks = memberChecks(raw, fieldKey(member.caseId));
       const nativeStatus = row?.status ?? pending;
-      const failed = checks.find(
-        (check) => check.status === "failed" || check.status === "blocked",
-      );
+      const failed = checks.find((check) => {
+        if (check.status !== "failed" && check.status !== "blocked") return false;
+        if (check.id !== "success-card") return true;
+        return verifiedUnit && checks.filter((entry) => entry.id === check.id).length === 1;
+      });
       const verified = verifiedUnit && plan?.platformId === item.platformId &&
         plan.instanceId === item.instanceId && plan.groupId === item.groupId &&
         plan.verification?.checks.every((check) => {

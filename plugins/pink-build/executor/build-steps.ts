@@ -425,6 +425,10 @@ export async function runBuildSteps(
     let original: ConfigurationRecord | undefined;
     const readSavedOutputName =
       c.steps.some((step) => step.op === "build.submit") &&
+      c.steps.some(
+        (step) =>
+          (step.op === "set" || step.op === "input.clear-field") && step.field === "outputName",
+      ) &&
       c.finally.some((step) => step.op === "restore")
         ? env.build?.readSavedOutputName
         : undefined;
@@ -1308,13 +1312,34 @@ export async function runBuildSteps(
                   c.executionGroupId ? out : undefined,
                 );
               }
-              if (successCard) await env.build!.assertCard(value.task);
-              out.output = {
+              const terminal = {
                 taskId: value.task.id,
                 state: value.task.state,
                 ...(parameters ? { parameters: "matched" } : {}),
-                ...(successCard ? { card: "passed" } : {}),
               };
+              if (successCard) {
+                try {
+                  await env.build!.assertCard(value.task);
+                } catch (error) {
+                  if (error instanceof ConfigurationOperationError && error.disposition === "stop")
+                    throw error;
+                  // Only a definite assertion failure may allow another submission.
+                  if (!(
+                    error instanceof ConfigurationOperationError &&
+                    error.code === "assertion" &&
+                    error.disposition === "failed"
+                  ))
+                    throw new ConfigurationOperationError(
+                      "context",
+                      "成功卡片核验中断，停止后续操作",
+                      "stop",
+                      { cause: error },
+                    );
+                  out.output = { ...terminal, card: "failed" };
+                  throw error;
+                }
+              }
+              out.output = successCard ? { ...terminal, card: "passed" } : terminal;
             } else if (step.check === "builder-state") {
               const snapshot = builderSnapshots.get(step.snapshot);
               if (!c.target || !env.builderUi || !snapshot || !builderPage)
@@ -1364,15 +1389,9 @@ export async function runBuildSteps(
             const operations = page(step.page);
             const originalName = savedOutputName;
             const restoreSavedOutputName =
-              readSavedOutputName && originalName !== undefined
+              original.outputNameEdited && readSavedOutputName && originalName !== undefined
                 ? async () => {
                     const stored = await readSavedOutputName(requirePlatform());
-                    if (
-                      stored === originalName &&
-                      !original!.mutated &&
-                      ![...submissions.values()].some((submission) => submission.attempted)
-                    )
-                      return;
                     const visible = (await operations.read("outputName")).value;
                     // A same-value input produces no change event even if the persisted name differs.
                     if (visible === originalName && stored !== originalName)

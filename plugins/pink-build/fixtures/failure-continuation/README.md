@@ -1,15 +1,26 @@
-# Windows 构建链路开发自检
+# Windows 构建链路开发自检（历史夹具）
 
-这是开发自检，不是 QA 平台覆盖用例，也不加入普通四组默认清单。复用正式 CLI、四组文件加载、计划校验、UI 适配器、任务观察和 HTML 报告，不修改 SDK、引擎设置或用户工程。
+**当前仅用于查阅夹具和只读复核旧证据。** 新增或复验 QA 自动化请用 [PinK 公开 CLI](../../README.md)。本目录的 [cases.json](cases.json) 和 [独立工程](project/package.json) 保留故障场景，不纳入默认集合，也不随运行包交付。
 
-执行前保存并正常退出其他 PinK 实例。使用当前已能正常构建的 custom 引擎和 Node.js 24+，在 `tools/build-ui` 运行：
+自检入口调用同目录的原生 `cli.js`。它现在把四组用例编译成 v2 步骤，生成 `pink-configuration-steps-launch-plan`，结果按 `cases[].tasks[]` 和 `cases[].steps[]` 记录。旧自检依赖 `cases[].task`、`checks`、`planVerification` 等旧字段。即使离线计划就绪，外层断言也无法核对新结果。当前步骤计划会在自检启动执行进程前被拒绝。不要绕过自检直接执行生成的启动配置，那可能触发真实构建。
+
+## 只读复核历史结果
+
+按插件说明构建源码后，在 `plugins/pink-build/` 中使用 Node.js 24+。按历史场景选一条命令，替换成原始 `result.json` 的完整路径。只读模式不传 `--pink`、`--project` 或执行模式参数，不启动或连接 PinK，也不改写报告。
 
 ```powershell
-npm run build
-node dist/developer-selfcheck.js --pink '<指定版本的 PinK.exe 或安装目录>'
+node dist/executor/developer-selfcheck.js --verify-result '<目录故障批次>/execution/<时间目录>/result.json'
+node dist/executor/developer-selfcheck.js --verify-mismatches '<参数差异批次>/execution/<时间目录>/result.json'
+node dist/executor/developer-selfcheck.js --verify-submission '<提交关联批次>/<场景>/execution/<时间目录>/result.json'
 ```
 
-每次在 `qa-automation/results/developer-selfcheck-*/project` 创建独立工程，不复制原工程的偏好、缓存、账号和材料。工程仅含一个无用户脚本的场景；样本由 `l10n_007/assets/scene.scene` 派生，移除环境贴图引用并关闭天空盒，不依赖原工程外部资源。场景与 meta 是自检材料，不是通过证据。
+复核需要保留原目录结构和同轮 `report.html`，单独复制结果文件不足以复核。目录故障还需 `run.json` 指向的原自检工程及故障文件。参数差异需要 `mismatch-fixture.json` 和 `injections.jsonl`，提交关联需要 `submission-fixture.json`、`actions.jsonl` 和 `reconciliation.json`。缺失证据或不符合预期时复核会失败。复核成功只说明该轮记录符合当时预期。
+
+下文保留 2026-10-22 的场景设计和实机记录。路径相对仓库根目录，`results/` 由原测试机保存，干净检出不包含这些报告。历史命令的预期退出码不适用于当前步骤执行器。
+
+## 可控目录故障与失败后继续
+
+原入口在 `results/developer-selfcheck-*/project` 创建独立工程，不复制原工程的偏好、缓存、账号和材料。工程仅含一个无用户脚本的场景；样本由 `l10n_007/assets/scene.scene` 派生，移除环境贴图引用并关闭天空盒，不依赖原工程外部资源。场景与 meta 是自检材料，不是通过证据。
 
 两个用例在同一组串行配置提交（上限两项）：
 
@@ -18,43 +29,26 @@ node dist/developer-selfcheck.js --pink '<指定版本的 PinK.exe 或安装目�
 
 自检入口要求观察到第一项失败终态后，第二项才提交。两项任务 ID 必须不同，失败诊断必须包含故障路径与目录创建错误，报告须统计一失败、一通过。有截图时核对真实文件和链接；没有时必须在原结果和报告中明确说明原因。沿用现有四组的隐私规则，不为自检放开截图。计划过期、配置未就绪、未形成真实失败任务、正常用例失败或报告缺失均不能算自检通过；不自动重试。
 
-正式 CLI 的退出码仍为 1，`result.json/report.html` 保留真实的一失败、一通过。只有这些事实符合开发自检预期，外层自检命令才返回 0；不把失败业务用例改写为 passed。日志与全部原始证据保留在本次目录。故障文件保留，无需损坏/恢复脚本，不检查产物内容或运行游戏。
+当时原生 CLI 的预期退出码为 1，`result.json` 和 `report.html` 应保留真实的一失败、一通过。只有这些事实符合开发自检预期，外层自检命令才返回 0。失败的业务用例保留原判定，日志、故障文件与原始证据保留在该次目录。不检查产物内容或运行游戏。
 
 本入口只覆盖可控真实失败、失败后继续和报告闭环；其他输入错误、UI 回读不一致和连接中断不据此宣称已验收。
 
-可以对同一次原始结果做只读复核，不触发构建或改写报告：
-
-```powershell
-node dist/developer-selfcheck.js --verify-result '<本次execution/时间目录/result.json>'
-```
-
-只读复核确认原任务和报告事实，不补记一次真实构建，也不重新证明当前环境仍可启动。
-
-## 2026-10-22 真实验收
+### 2026-10-22 真实验收
 
 1958 包 PinK 0.0.2.0，沿用当前 custom 引擎，仅两次 web-desktop UI 提交：
 
 - 故障任务 `task-1792638926129-0` 因预设路径的 `ENOTDIR` 失败；UI 配置和任务参数核对通过，不是启动或表单受阻。
 - 观察到该失败终态后，仍提交了正常任务 `task-1792638931853-1`，构建成功；入队/终态参数和成功卡片核对通过。
-- [原始报告](../../../../results/developer-selfcheck-MRKD29/execution/2026-10-22T03-15-04-241Z/report.html)为一失败、一通过，展示真实目录错误、任务 ID 和构建执行环节。现有四组隐私规则主动省略截图，报告显示原因；本轮没有截图文件。
+- 原始报告（`results/developer-selfcheck-MRKD29/execution/2026-10-22T03-15-04-241Z/report.html`）为一失败、一通过，展示真实目录错误、任务 ID 和构建执行环节。现有四组隐私规则主动省略截图，报告显示原因；本轮没有截图文件。
 - 原执行器退出码为 1，无运行级致命错误或未收尾任务。全局设置与独立工程场景文件的运行前后哈希校验通过。
 
 首次外层自检将无协议的配置文本快照误当为 `project://` 值，修正该断言后只读复核同一份原始结果通过。原任务、JSON 和 HTML 均未改写，没有重复构建、产物验证或其他平台执行。
 
 ## 三类参数不一致自检
 
-默认 ENOTDIR 自检保持原入口。本模式仍调用正式 CLI，不引入第二套执行器，不修改 SDK、引擎设置、PinK 任务文件、参数比较器或原始结果判定。
+历史完整模式 `--mismatches` 有五个新用例，每组最多两项。`--mismatch-terminal-only` 仅补验终态场景与必要正常对照。两种模式共用当时的执行器，未修改 SDK、引擎设置、PinK 任务文件、参数比较器或原始结果判定。
 
-```powershell
-# 五个新用例，最多两项一组；新建独立工程时须先正常退出其他 PinK
-node dist/developer-selfcheck.js --mismatches --pink '<PinK.exe 或安装目录>'
-# 仅补验尚未通过的终态场景与必要正常对照
-node dist/developer-selfcheck.js --mismatch-terminal-only --pink '<PinK.exe 或安装目录>'
-# 只读复核该模式结果，不连接 PinK、不触发构建
-node dist/developer-selfcheck.js --verify-mismatches '<execution/时间目录/result.json>'
-```
-
-已经打开本工具创建的独立工程时，可显式加 `--project '<results 内的独立自检工程>'` 复用，不切换用户工程。入口检查工程路径、专用 package 身份及场景内容，拒绝普通工程；正常执行仍核对程序、工程和计划。全局/工程设置及场景前后哈希校验，不自动覆盖文件恢复。
+当时通过 `--project` 复用了本工具在 `results/` 内创建的独立自检工程。入口检查工程路径、专用 package 身份及场景内容，拒绝普通工程。另有全局/工程设置及场景前后哈希校验，不自动覆盖文件恢复。
 
 | 顺序 | 自检内容                                             | 预期                                                                                    |
 | ---- | ---------------------------------------------------- | --------------------------------------------------------------------------------------- |
@@ -70,24 +64,18 @@ UI 项是真实界面状态变化；两项任务参数差异是**真实 PinK 任
 
 ### 本轮分项证据与未重跑边界
 
-- [首轮原报告](../../../../results/developer-mismatches-E4bpTt/execution/2026-10-22T03-46-06-797Z/report.html)：真实 UI 差异未提交，后项 `task-1792640780657-2` 成功；入队差异任务 `task-1792640792967-3` 被正确判为用例失败，其真实构建成功也未覆盖断言失败。后续任务及跨组对照 `task-1792640812988-5` 均继续执行，未发生全局停止。
+- 首轮原报告（`results/developer-mismatches-E4bpTt/execution/2026-10-22T03-46-06-797Z/report.html`）：真实 UI 差异未提交，后项 `task-1792640780657-2` 成功；入队差异任务 `task-1792640792967-3` 被正确判为用例失败，其真实构建成功也未覆盖断言失败。后续任务及跨组对照 `task-1792640812988-5` 均继续执行，未发生全局停止。
 - 首轮终态夹具在历史响应返回后才生效，落后于实际比较，未触发预期终态失败；完整自检外层断言因此失败。原报告的两失败、三通过与该夹具时机错误保留，不将首轮冒充完整三类通过。
-- 夹具改为历史请求前启用，且不篡改观察时间戳；仅运行两个新的终态定向用例。[补验原报告](../../../../results/developer-mismatches-JtgzyZ/execution/2026-10-22T03-49-04-001Z/report.html)中 `task-1792640953207-6` 入队通过、终态差异失败；随后继续核对正常任务 `task-1792640957396-7`，结果通过。报告明确标记终态参数核对阶段，外层定向自检返回 0。
+- 夹具改为历史请求前启用，且不篡改观察时间戳；仅运行两个新的终态定向用例。补验原报告（`results/developer-mismatches-JtgzyZ/execution/2026-10-22T03-49-04-001Z/report.html`）中 `task-1792640953207-6` 入队通过、终态差异失败；随后继续核对正常任务 `task-1792640957396-7`，结果通过。报告明确标记终态参数核对阶段，外层定向自检返回 0。
 - 共六次新 web-desktop 提交；UI/入队已验证项、旧 ENOTDIR 用例和其他平台未重跑。两次运行均复用独立工程，设置与场景哈希校验通过，不检查产物。按分项证据确认三类检查，未在夹具修正后重新运行五项全套，也未合成一份覆盖原始尝试的全绿报告。
 
 报告明确区分 `configuration`、`queued` 和 `collect`，已失败项的阶段不会被后续收集覆盖。截图按现有规则处理：实际文件存在才给入口，否则保留明确省略原因。
 
 ## 提交未能唯一确认自检
 
-这是共享提交链路的开发自检，只用 web-desktop，不复制到 18 个平台。每种场景是一次独立的正式 CLI 运行，包含故障载体和应保持未执行的哨兵。每组最多两项，故障后本次 CLI 必须停止提交，不自动再点构建；三种独立场景的先后执行不属于同一次提交的自动重试。
+当时只用 web-desktop 检查共享提交链路。每种场景独立运行一次原生 CLI，包含故障载体和应保持未执行的哨兵。每组最多两项，故障后该次 CLI 必须停止提交，不自动再点构建。三个场景各自独立，不计作重试。
 
-```powershell
-# 三种新场景；也可用 none、multiple 或 response 定向执行未通过项
-node dist/developer-selfcheck.js --submission-ambiguity all --pink '<PinK.exe 或安装目录>'
-# 可加 --project '<本工具 results 内、身份与场景未变的独立工程>' 复用已有实例
-# 仅复核已有 JSON、报告、点击记录和只读补核，不启动/连接或构建
-node dist/developer-selfcheck.js --verify-submission '<某场景 execution/时间目录/result.json>'
-```
+历史模式 `--submission-ambiguity` 以 `all` 选择全部三种场景，也可通过 `none`、`multiple`、`response` 选择单个场景。
 
 | 场景                     | 受控触发与证据上限                                                                       | 正式执行器必须做到                                                     |
 | ------------------------ | ---------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
@@ -107,10 +95,10 @@ node dist/developer-selfcheck.js --verify-submission '<某场景 execution/时�
 
 | 场景     | 原报告                                                                                                           | 只读补核的实际任务               | 结论                                                  |
 | -------- | ---------------------------------------------------------------------------------------------------------------- | -------------------------------- | ----------------------------------------------------- |
-| 零匹配   | [报告](../../../../results/developer-submissions-rRa0xW/none/execution/2026-10-22T03-57-11-180Z/report.html)     | `task-1792641440734-8`，success  | 一次点击，等待后报错；无重试，哨兵未执行              |
-| 多匹配   | [报告](../../../../results/developer-submissions-rRa0xW/multiple/execution/2026-10-22T03-57-52-536Z/report.html) | `task-1792641482184-9`，success  | 正确拒绝两个观察候选，诊断列明 ID；实际只创建一个任务 |
-| 响应不明 | [报告](../../../../results/developer-submissions-rRa0xW/response/execution/2026-10-22T03-58-11-397Z/report.html) | `task-1792641500823-10`，success | 点击后抛错，停止后项；没有再次点击或任意关联任务      |
+| 零匹配   | `results/developer-submissions-rRa0xW/none/execution/2026-10-22T03-57-11-180Z/report.html`     | `task-1792641440734-8`，success  | 一次点击，等待后报错；无重试，哨兵未执行              |
+| 多匹配   | `results/developer-submissions-rRa0xW/multiple/execution/2026-10-22T03-57-52-536Z/report.html` | `task-1792641482184-9`，success  | 正确拒绝两个观察候选，诊断列明 ID；实际只创建一个任务 |
+| 响应不明 | `results/developer-submissions-rRa0xW/response/execution/2026-10-22T03-58-11-397Z/report.html` | `task-1792641500823-10`，success | 点击后抛错，停止后项；没有再次点击或任意关联任务      |
 
 共三次新的 web-desktop 真实提交，没有重跑已通过的平台组合、参数不一致或 ENOTDIR 用例；未检查产物。全局/工程设置及场景前后哈希校验通过。正式结果均保持失败，开发入口按停止、一次点击、哨兵未执行和报告事实判定通过；正常生成报告并不等于业务构建用例通过。
 
-此前[首次连接尝试日志](../../../../results/developer-submissions-d9TUJd/none/execution.log)记录子进程在 startup 阶段异常退出（退出码 3221226505），尚无点击动作或构建，不计入上述三个场景通过，也未生成 HTML。只读调用原接入函数成功后，人工发起了新的执行目录；异常原因未确定，未把它称为已修复。原日志保留，不添加自动重试。此类进程异常退出仍受无法保证 JS 收尾报告的既有边界约束。
+此前首次连接尝试日志（`results/developer-submissions-d9TUJd/none/execution.log`）记录子进程在 startup 阶段异常退出（退出码 3221226505），尚无点击动作或构建，不计入上述三个场景通过，也未生成 HTML。只读调用原接入函数成功后，人工发起了新的执行目录；异常原因未确定，未把它称为已修复。原日志保留，不添加自动重试。此类进程异常退出仍受无法保证 JS 收尾报告的既有边界约束。

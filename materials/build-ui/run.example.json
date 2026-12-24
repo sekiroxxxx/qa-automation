@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "pink": "<待测安装目录或PinK.exe完整路径>",
+  "pink": "<Windows 的 PinK.exe 或 macOS 的 PinK.app 完整路径>",
   "project": "<测试工程完整路径>",
-  "casesFile": "../../../tools/case-catalog/public-combinations.json",
+  "casesFile": "../../../plugins/pink-build/builtin-cases/public-combinations.json",
   "materials": "./materials.json",
   "groups": "publish",
   "caseIds": [

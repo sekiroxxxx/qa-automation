@@ -1,5 +1,37 @@
 import { errorMessage } from "./common.js";
 
+// Serialized with the CDP callbacks. Current PinK keeps inactive panels mounted.
+// Scope only the DOM reads to the visible Builder root. Window events and
+// document identity must still come from the original iframe.
+export function builderDocument(doc: Document): Document {
+  // Task observation reads defaultView even during transitions, while the
+  // outgoing and incoming panels may both be mounted. Only selecting a UI
+  // target needs a unique visible root.
+  let scope: ShadowRoot | Document | undefined;
+  function currentRoot() {
+    if (scope) return scope;
+    const roots = [...doc.querySelectorAll("div")]
+      .map((host) => host.shadowRoot)
+      .filter((root): root is ShadowRoot =>
+        Boolean(root?.querySelector(".builder-panel-root")?.getClientRects().length),
+      );
+    if (roots.length > 1) throw new Error("可见 Builder 面板不唯一");
+    scope = roots[0] ?? doc;
+    return scope;
+  }
+  return new Proxy(doc, {
+    get(target, key) {
+      if (key === "querySelector" || key === "querySelectorAll" || key === "elementFromPoint") {
+        const root = currentRoot();
+        return root[key].bind(root);
+      }
+      if (key === "activeElement") return currentRoot().activeElement;
+      const value = Reflect.get(target, key);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
 interface Pending {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
@@ -84,7 +116,7 @@ export class Cdp {
     ...args: Args
   ): Promise<Awaited<Result>> {
     return this.evaluateExpression<Awaited<Result>>(
-      `(${fn.toString()})(...${JSON.stringify(args)})`,
+      `((builderDocument) => (${fn.toString()})(...${JSON.stringify(args)}))(${builderDocument.toString()})`,
     );
   }
 
@@ -96,14 +128,19 @@ export class Cdp {
       const frame = document.querySelector('#active-frame');
       const content = frame?.contentDocument;
       if (!content) throw new Error('Builder 内容 Frame 尚未就绪或已重建');
-      return (${fn.toString()})(content, ...${JSON.stringify(args)});
+      const builderDocument = ${builderDocument.toString()};
+      return (${fn.toString()})(builderDocument(content), ...${JSON.stringify(args)});
     })()`);
   }
 
   /** Standard read-only CDP node identity, surviving repeated reads but not modal replacement. */
   async configurationNode(): Promise<number> {
     return this.nodeIdentity(
-      `document.querySelector('#active-frame')?.contentDocument?.querySelector('button[aria-label="Close"]')?.parentElement?.parentElement`,
+      `(() => {
+        const doc = (${builderDocument.toString()})(document.querySelector('#active-frame').contentDocument);
+        return doc.querySelector('.builder-application-page .builder-application-form')
+          ?? doc.querySelector('button[aria-label="Close"]')?.parentElement?.parentElement;
+      })()`,
       "配置页节点",
     );
   }

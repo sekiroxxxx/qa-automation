@@ -52,7 +52,9 @@ export async function claimInstallation(executable: string, taskId: string) {
             original.windowId !== instance.windowId ||
             original.project !== instance.project
           )
-            throw new Error("原 PinK 进程、工程或窗口已变化，请核对现场并保存退出后重新启动");
+            throw new Error(
+              "原 PinK 进程、工程或窗口已变化。请核对现场并保存退出，再由获准启动的新任务打开 PinK。手动重启不能延续原交接。",
+            );
         }
       }
       await writeFile(file, JSON.stringify({ ...owner, instance }));

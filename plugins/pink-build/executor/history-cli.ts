@@ -9,7 +9,7 @@ import { Builder } from "./builder.js";
 import { errorMessage, waitFor, type Options, type Task } from "./common.js";
 import type { HistoryView, HistoryCard } from "./history-page.js";
 import { platforms } from "./profiles.js";
-import { startSession } from "../connectors/session.js";
+import { openPink } from "../connectors/index.js";
 
 class Blocked extends Error {}
 interface Reference {
@@ -70,7 +70,7 @@ async function main(): Promise<void> {
   });
   if (values.help) {
     console.log(
-      "node dist/history-cli.js --pink <PinK.exe> --project <工程> --success-result <已有结果JSON> --failure-result <已有结果JSON> [--success-platform web-desktop] [--failure-platform taobao-mini-game] [--port 9222] [--results <目录>]\n仅操作历史搜索、筛选和批次折叠，核对现存记录；不打开配置或提交/重建/取消/移除任务，不执行后续阶段。",
+      "node dist/executor/history-cli.js --pink <PinK.exe> --project <工程> --success-result <已有结果JSON> --failure-result <已有结果JSON> [--success-platform web-desktop] [--failure-platform taobao-mini-game] [--port 9222] [--results <目录>]\n仅操作历史搜索、筛选和批次折叠，核对现存记录；不打开配置或提交/重建/取消/移除任务，不执行后续阶段。",
     );
     return;
   }
@@ -132,7 +132,7 @@ async function main(): Promise<void> {
   const stop = () => abort.abort(new Error("用户停止历史只读检查"));
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
-  let session: Awaited<ReturnType<typeof startSession>> | undefined,
+  let session: Awaited<ReturnType<typeof openPink>> | undefined,
     page: Page | undefined,
     builder: Builder | undefined;
   let launch: { pid: number; mode: string; endpoint: string } | undefined;
@@ -227,15 +227,17 @@ async function main(): Promise<void> {
   }
   try {
     for (const name of ["preferences", "tasks"]) fingerprints[name] = { before: await hash(name) };
-    session = await startSession(
-      options,
-      abort.signal,
-      (value) => {
+    session = await openPink({
+      pink: options.pink,
+      project: options.project,
+      port: options.port,
+      signal: abort.signal,
+      taskId: runId,
+      onLaunch(value) {
         launch = value;
         console.log(`[session] ${value.mode} PID ${value.pid}`);
       },
-      runId,
-    );
+    });
     page = session.page;
     await waitFor(
       "工程构建分类就绪",

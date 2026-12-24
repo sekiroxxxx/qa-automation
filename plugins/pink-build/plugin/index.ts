@@ -434,7 +434,7 @@ export async function createPlugin(context: PluginContext): Promise<AutomationPl
         caseIds: document.cases.map((c) => c.caseId),
         executable: request.target.executable,
         projectPath: request.target.projectPath,
-        version: request.target.version || "",
+        version: request.target.version ?? "",
         materialsPath: request.target.materialsPath || "",
         executionMode: request.target.mode,
       });

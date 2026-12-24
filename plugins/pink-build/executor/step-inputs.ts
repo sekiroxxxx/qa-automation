@@ -70,7 +70,11 @@ function lookup(materials: InputMaterials, name: string): unknown {
 
 /** Uses the four-group input resolver. Public metadata never contains resolved credentials. */
 export async function loadStepInputs(document: BuildStepsDocument, options: StepInputOptions = {}) {
-  const project = options.project ? await realpath(resolve(options.project)) : undefined;
+  const project = options.project
+    ? await realpath(resolve(options.project)).catch((error: NodeJS.ErrnoException) => {
+        throw new Error(`无法定位测试工程目录 ${options.project}（${error.code}）`, { cause: error });
+      })
+    : undefined;
   const materialsPath = options.materials ? resolve(options.materials) : undefined;
   let materials: InputMaterials;
   try {
@@ -156,7 +160,14 @@ export async function loadStepInputs(document: BuildStepsDocument, options: Step
     documentSha256: valueHash(document),
     project,
     projectPackageSha256: project
-      ? contentHash(await readFile(join(project, "package.json")))
+      ? await readFile(join(project, "package.json")).then(
+          contentHash,
+          (error: NodeJS.ErrnoException) => {
+            throw new Error(`无法读取工程清单 ${join(project, "package.json")}（${error.code}）`, {
+              cause: error,
+            });
+          },
+        )
       : undefined,
     materialsPath,
     materialsSha256: materialsPath ? contentHash(await readFile(materialsPath)) : undefined,

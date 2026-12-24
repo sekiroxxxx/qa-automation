@@ -2,7 +2,7 @@ import { readFile, realpath } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolvePinkInstallation } from "../connectors/pink-installation.js";
+import { resolvePinkInstallation } from "../connectors/index.js";
 import { caseContract } from "./case-contract.js";
 import { publicValues } from "./case-inputs.js";
 import { readFinalMaterials, selectFinalizedCases } from "./finalized-cases.js";
