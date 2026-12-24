@@ -1,6 +1,8 @@
 node_modules/
 dist/
 /results/
+/plugins/results/
+/plugins/pink-build/results/
 /work/
 /materials/build-ui/local/
 

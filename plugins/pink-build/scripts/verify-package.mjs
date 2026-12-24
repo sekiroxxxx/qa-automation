@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
+import { requireNodeVersion } from "../connectors/node-version.js";
+
+requireNodeVersion();
 
 const exec = promisify(execFile);
 const json = async (path) => JSON.parse(await readFile(path, "utf8"));
@@ -102,11 +104,7 @@ export async function verifyPackage(root) {
   }
 }
 
-const entry = process.argv[1];
-if (
-  import.meta.main ??
-  (entry && existsSync(entry) && realpathSync(entry) === import.meta.filename)
-) {
+if (import.meta.main) {
   const root = resolve(process.argv[2] || join(import.meta.dirname, "../release/pink-build"));
   await verifyPackage(root);
   console.log(`独立包离线核对通过：${root}`);

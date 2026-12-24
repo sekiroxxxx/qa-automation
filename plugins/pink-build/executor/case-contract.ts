@@ -98,7 +98,6 @@ export interface CatalogDocument {
   [key: string]: unknown;
 }
 
-/** Pure, self-contained contract: the generator embeds this same function in the HTML. */
 export function createCaseContract() {
   const object = (v: unknown): v is Record<string, unknown> =>
     !!v && typeof v === "object" && !Array.isArray(v);

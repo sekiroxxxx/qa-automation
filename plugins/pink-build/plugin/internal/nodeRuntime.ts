@@ -1,20 +1,14 @@
-import { spawn } from "node:child_process";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { requireNodeVersion } from "../../connectors/node-version.js";
+
+const exec = promisify(execFile);
 
 export async function verifyNodeRuntime(node: string) {
-  await new Promise<void>((resolve, reject) => {
-    const child = spawn(node, ["--version"], {
-      shell: false,
-      windowsHide: true,
-    });
-    let output = "";
-    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
-      output += chunk;
-    });
-    child.once("error", (error) => reject(new Error("无法启动指定的 Node.js：" + error.message)));
-    child.once("close", (code) =>
-      code === 0 && Number(output.match(/^v(\d+)/)?.[1]) >= 24
-        ? resolve()
-        : reject(new Error("独立执行器需要 Node.js 24 或更新版本")),
-    );
-  });
+  const { stdout } = await exec(node, ["--version"], { windowsHide: true }).catch(
+    (error: Error) => {
+      throw new Error("无法启动指定的 Node.js：" + error.message);
+    },
+  );
+  requireNodeVersion(stdout.trim().replace(/^v/, ""));
 }

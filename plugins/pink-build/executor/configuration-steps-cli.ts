@@ -1,5 +1,5 @@
+import { requireNodeVersion } from "../connectors/node-version.js";
 import { defaultPinkDebugPort } from "../connectors/index.js";
-import { existsSync, realpathSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 import { readRunConfiguration } from "./offline-plan.js";
@@ -20,6 +20,8 @@ import {
   verifyConfigurationStepsPlan,
   runConfigurationStepsFromStartup,
 } from "./configuration-steps-startup.js";
+
+requireNodeVersion();
 
 /** File-only calls remain offline; real execution requires explicit --run and a matching plan. */
 export async function runConfigurationStepsCli(args: string[]) {
@@ -195,11 +197,7 @@ export async function runConfigurationStepsCli(args: string[]) {
   }
 }
 
-const entry = process.argv[1];
-if (
-  import.meta.main ??
-  (entry && existsSync(entry) && realpathSync(entry) === import.meta.filename)
-)
+if (import.meta.main)
   runConfigurationStepsCli(process.argv.slice(2)).catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : "步骤文件加载失败");
     process.exitCode = 2;

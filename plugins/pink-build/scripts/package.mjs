@@ -4,8 +4,6 @@ import { verifyPackage } from "./verify-package.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const destination = resolve(process.argv[2] || join(root, "release/pink-build"));
-if (Number(process.versions.node.split(".")[0]) < 24)
-  throw new Error("请用 Node.js 24+ 构建执行器运行包");
 const nodeRoot =
   basename(dirname(process.execPath)) === "bin"
     ? dirname(dirname(process.execPath))

@@ -1,7 +1,7 @@
 import type { Page } from "playwright-core";
 import { builderDocument, Cdp, waitForPanel } from "./cdp.js";
 import { randomUUID } from "node:crypto";
-import { readHistory, readTaskBatch, readSuccessCard, type HistoryView } from "./history-page.js";
+import { readTaskBatch, readSuccessCard } from "./history-page.js";
 import { readForm, type FormView } from "./configuration-page.js";
 import { verifyPageUse } from "../connectors/index.js";
 import {
@@ -267,9 +267,6 @@ export class Builder {
       | "option"
       | "enum-option"
       | "close"
-      | "history-search"
-      | "history-filter"
-      | "history-option"
       | "batch"
       | "section"
       | "case-hover"
@@ -305,9 +302,6 @@ export class Builder {
             "enum-option": '[role="option"][data-pink-enum-value]',
             close: 'button[aria-label="Close"],.builder-application-page button.builder-back-button',
             batch: "button.pk-batch-header, .history-page button.history-group-toggle",
-            "history-search": "input[placeholder]",
-            "history-filter": 'button[data-slot="dropdown-menu-trigger"]:not([aria-label])',
-            "history-option": '[role="menuitem"]',
           };
           const view = builderDocument(doc);
           const selector = selectors[kind];
@@ -345,8 +339,7 @@ export class Builder {
               kind === "button" ||
               kind === "section" ||
               kind === "option" ||
-              kind === "batch" ||
-              kind === "history-option"
+              kind === "batch"
                 ? element.innerText.trim()
                 : kind === "enum-option"
                   ? element.getAttribute("data-pink-enum-value") === label
@@ -489,9 +482,6 @@ export class Builder {
       | "option"
       | "enum-option"
       | "close"
-      | "history-search"
-      | "history-filter"
-      | "history-option"
       | "batch"
       | "section"
       | "case-control",
@@ -2105,39 +2095,9 @@ export class Builder {
     if (home) await this.click("button", "查看构建记录");
   }
 
-  async readHistory(): Promise<HistoryView> {
-    return this.cdp.dom(readHistory);
-  }
-
   async isHistoryOpen(): Promise<boolean> {
     return this.cdp.dom((document) => Boolean(document.querySelector(".pk-build-inner") ||
       document.querySelector(".history-page .builder-back-button")?.getClientRects().length));
-  }
-
-  async searchHistory(value: string): Promise<void> {
-    await this.click("history-search", "历史搜索");
-    await this.page.keyboard.press("Control+A");
-    await this.page.keyboard.press("Backspace");
-    if (value) await this.page.keyboard.insertText(value);
-  }
-
-  async filterHistory(label: string): Promise<void> {
-    const view = await this.readHistory();
-    if (view.filter === label) {
-      if (view.filterExpanded) await this.page.keyboard.press("Escape");
-      return;
-    }
-    if (!view.filterExpanded) await this.click("history-filter", "历史筛选");
-    await this.click("history-option", label);
-    await waitFor(
-      "历史筛选选中且菜单关闭",
-      async () => {
-        const current = await this.readHistory();
-        return current.filter === label && !current.filterExpanded ? true : undefined;
-      },
-      10_000,
-      this.signal,
-    );
   }
 
   async revealTask(task: Task): Promise<void> {

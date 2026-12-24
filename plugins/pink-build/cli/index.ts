@@ -2,6 +2,9 @@ import { readFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { createPlugin } from "../plugin/index.js";
 import { requestSchema } from "@qa/automation-contracts";
+import { requireNodeVersion } from "../connectors/node-version.js";
+
+requireNodeVersion();
 
 const [command, input, output = "results"] = process.argv.slice(2);
 const plugin = await createPlugin({

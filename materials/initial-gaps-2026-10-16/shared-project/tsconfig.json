@@ -1,7 +1,0 @@
-{
-  "extends": "./temp/tsconfig.cocos.json",
-  "compilerOptions": {
-    "moduleResolution": "Bundler",
-    "skipLibCheck": true
-  }
-}

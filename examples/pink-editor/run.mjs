@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { openTree, root } from "./asset-tree.mjs";
+import { requireNodeVersion } from "../../plugins/pink-build/connectors/node-version.js";
+
+requireNodeVersion();
 
 async function expectedScene(project, asset, override) {
   if (!/^[^/\\:]+\.scene$/.test(asset)) throw Error("请指定 assets 根目录下的 .scene 文件名");
@@ -130,11 +132,7 @@ export async function run(
   return { file, report };
 }
 
-const entry = process.argv[1];
-if (
-  import.meta.main ??
-  (entry && existsSync(entry) && realpathSync(entry) === import.meta.filename)
-) {
+if (import.meta.main) {
   const {
     values,
     positionals: [pink, project, ...extra],

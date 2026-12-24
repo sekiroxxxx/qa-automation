@@ -10,6 +10,7 @@ import { Builder } from "./builder.js";
 import { errorMessage, waitFor, type Options } from "./common.js";
 import type { FormView } from "./configuration-page.js";
 import { platformCatalog, platformEntry, type PlatformEntry } from "./platform-catalog.js";
+import { requireNodeVersion } from "../connectors/node-version.js";
 import { openPink, engineSelection } from "../connectors/index.js";
 import { checkOpenpaasConfiguration, OpenpaasBlockedError } from "./openpaas.js";
 
@@ -92,8 +93,8 @@ async function main() {
     );
     return;
   }
-  if (process.platform !== "win32" || Number(process.versions.node.split(".")[0]) < 24)
-    throw new Error("需要Windows和Node.js 24+");
+  requireNodeVersion();
+  if (process.platform !== "win32") throw new Error("需要 Windows");
   if (!args.pink || !args.project) throw new Error("必须提供pink和project");
   if (!["inspect", "exercise", "openpaas"].includes(args.mode))
     throw new Error("mode只能为inspect、exercise或openpaas");

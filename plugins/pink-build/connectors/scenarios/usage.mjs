@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
 import { openPink } from "../../dist/connectors/index.js";
+import { requireNodeVersion } from "../../dist/connectors/node-version.js";
+
+requireNodeVersion();
 
 // The next caller gets only observations. Never pass a Page or a live connection.
 async function identify(target) {
@@ -51,11 +53,7 @@ export async function inspectExistingPink(pink, project, port) {
   return { instance, workbench };
 }
 
-const entry = process.argv[1];
-if (
-  import.meta.main ??
-  (entry && existsSync(entry) && realpathSync(entry) === import.meta.filename)
-) {
+if (import.meta.main) {
   const [pink, project, port] = process.argv.slice(2);
   if (!pink || !project) throw new Error("请提供 PinK 安装绝对路径、工程绝对路径和可选调试端口");
   const result = await inspectExistingPink(

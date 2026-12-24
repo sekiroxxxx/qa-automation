@@ -5,7 +5,7 @@
 ```text
 plugin/          公共接口适配、任务与归档；internal/ 为原生进程协议
 cli/             与工作台使用同一插件实现的开发者入口
-builtin-cases/   字段 schema、展示信息、预设集合及原有执行引擎的参考材料
+builtin-cases/   字段 schema、展示信息和原生执行器使用的组合与校验样本
 executor/        字段集合编译、Builder 操作、断言、原生进程与报告
 connectors/      安装解析、启动、窗口连接和工程身份核对
 examples/        配置和构建的公共请求，源码测试和分发包共用
@@ -15,7 +15,7 @@ scripts/         本包构建和打包
 
 ## 准备与运行
 
-源码开发需要 Node.js 24+ 和 npm。先在仓库根目录用 macOS 终端或 Windows PowerShell 构建公共契约，再进入插件目录。后续命令均在 `plugins/pink-build` 中执行。
+源码开发需要 npm 和 Node.js 24.2.0 或更高版本。先在仓库根目录用 macOS 终端或 Windows PowerShell 构建公共契约，再进入插件目录。后续命令均在 `plugins/pink-build` 中执行。
 
 ```sh
 npm --prefix contracts/automation ci
@@ -89,12 +89,6 @@ node .\dist\cli\index.js preview "D:\PinK QA\configuration.json" "D:\PinK QA\out
 当前描述使用执行器维护的字段能力和静态候选信息，实际可操作性仍由目标 Builder 确认；不把 schema 字段存在当成实机适用或通过。现有 PinK 引擎的构建判据继续使用，其适用范围不扩展为已验证所有产物效果。
 
 最终公共归档由后端主动写出，不依赖工作台轮询。字段结果来自执行输出中的实际断言；缺少分项结论时保留未知，不因整体构建成功替所有字段记通过。
-
-### 历史检查的适用范围
-
-源码仓库的 [run-history-ui.ps1](../../run-history-ui.ps1) 是 Windows 历史界面专项。它通过 PATH 中的 `node.exe` 调用 `dist/executor/history-cli.js`。须显式提供 `-Pink`（`PinK.exe` 完整路径）、`-Project`、`-SuccessResult` 和 `-FailureResult`。后两项需要同工程、同安装版本和提交的旧版原生结果，且 `cases[].task` 中能唯一定位对应任务及输出名。公开插件的 `record.json` 和只含 `tasks[]` 的结果不能直接代入。
-
-[历史页读取器](executor/history-page.ts) 的 `readHistory` 依赖旧版 `.pk-build-inner`、搜索框、筛选菜单及批次控件。缺少这些控件时无法复验该专项。常规构建另用 `readSuccessCard` 按任务 ID、平台和输出名核对新版成功卡片，卡片通过不代表历史搜索、筛选和折叠已兼容。
 
 ### 验证范围
 

@@ -375,30 +375,6 @@
     {
       "label": "QA 总纲 · 测试组合",
       "href": "https://github.com/cocos/3d-tasks/blob/df7dd7d185dcb3dc7edcbc90a285eb404ba69cbf/tests/qa-process.md#测试组合"
-    },
-    {
-      "label": "各平台补充表",
-      "href": "C:/Users/Administrator/Documents/WXWork/1688855233950622/Cache/File/2026-10/CocosCreator 各个平台测试流程文档.xlsx"
-    },
-    {
-      "label": "原生补充表 · 测试组合 A1:L29",
-      "href": "C:/Users/Administrator/Documents/WXWork/1688855233950622/Cache/File/2026-10/CocosCreator3.x 原生平台测试流程文档.xlsx"
-    },
-    {
-      "label": "1958 随包配置面板（联动与直接提交）",
-      "href": "C:/Users/Administrator/Downloads/PinK-win32-x64-2610191958-0.0.2.0/resources/app/extensions/SUD.pink-builder/dist/web/custom-views/PlatformConfigModal.js"
-    },
-    {
-      "label": "1958 随包 L10N 表单",
-      "href": "C:/Users/Administrator/Downloads/PinK-win32-x64-2610191958-0.0.2.0/resources/app/extensions/SUD.pink-localization-editor/dist/builder-view.js"
-    },
-    {
-      "label": "1958 随包 L10N 构建钩子",
-      "href": "C:/Users/Administrator/Downloads/PinK-win32-x64-2610191958-0.0.2.0/resources/app/extensions/SUD.pink-localization-editor/dist/builder/entry.js"
-    },
-    {
-      "label": "当前 SDK AGC 文件解析",
-      "href": "D:/PinK-test/cocos-sdk-win-26101915-0.2.0-beta.0/cocos-sdk-win-26101915-0.2.0-beta.0/dist/core/builder/platforms/huawei-agc/src/utils.js"
     }
   ],
   "inputRules": {
@@ -19062,11 +19038,11 @@
       "sources": [
         {
           "label": "1958 随包 L10N 表单",
-          "href": "C:/Users/Administrator/Downloads/PinK-win32-x64-2610191958-0.0.2.0/resources/app/extensions/SUD.pink-localization-editor/dist/builder-view.js"
+          "href": "resources/app/extensions/SUD.pink-localization-editor/dist/builder-view.js"
         },
         {
           "label": "1958 随包 L10N 构建钩子",
-          "href": "C:/Users/Administrator/Downloads/PinK-win32-x64-2610191958-0.0.2.0/resources/app/extensions/SUD.pink-localization-editor/dist/builder/entry.js"
+          "href": "resources/app/extensions/SUD.pink-localization-editor/dist/builder/entry.js"
         }
       ],
       "coverageState": "specified",
@@ -19396,11 +19372,11 @@
       "sources": [
         {
           "label": "1958 随包 L10N 表单",
-          "href": "C:/Users/Administrator/Downloads/PinK-win32-x64-2610191958-0.0.2.0/resources/app/extensions/SUD.pink-localization-editor/dist/builder-view.js"
+          "href": "resources/app/extensions/SUD.pink-localization-editor/dist/builder-view.js"
         },
         {
           "label": "1958 随包 L10N 构建钩子",
-          "href": "C:/Users/Administrator/Downloads/PinK-win32-x64-2610191958-0.0.2.0/resources/app/extensions/SUD.pink-localization-editor/dist/builder/entry.js"
+          "href": "resources/app/extensions/SUD.pink-localization-editor/dist/builder/entry.js"
         }
       ],
       "coverageState": "specified",
@@ -19472,11 +19448,11 @@
       "sources": [
         {
           "label": "1958 随包 L10N 表单",
-          "href": "C:/Users/Administrator/Downloads/PinK-win32-x64-2610191958-0.0.2.0/resources/app/extensions/SUD.pink-localization-editor/dist/builder-view.js"
+          "href": "resources/app/extensions/SUD.pink-localization-editor/dist/builder-view.js"
         },
         {
           "label": "1958 随包 L10N 构建钩子",
-          "href": "C:/Users/Administrator/Downloads/PinK-win32-x64-2610191958-0.0.2.0/resources/app/extensions/SUD.pink-localization-editor/dist/builder/entry.js"
+          "href": "resources/app/extensions/SUD.pink-localization-editor/dist/builder/entry.js"
         }
       ],
       "coverageState": "specified",
@@ -20712,7 +20688,7 @@
         "只通过当前文件选择 UI；先记录原服务文件与包名。"
       ],
       "inputs": {
-        "服务文件": "C:/Users/Administrator/Downloads/agconnect-services.json",
+        "服务文件": "材料 agcServices.path",
         "期望包名": "com.testcases.cocos"
       },
       "steps": [
@@ -20732,7 +20708,7 @@
       ],
       "endpoint": "构建成功",
       "materials": [
-        "已提供的 agconnect-services.json；不展示文件中的敏感配置。"
+        "测试用 agconnect-services.json；不展示文件中的敏感配置。"
       ],
       "valuesByPlatform": {
         "huawei-agc": {
@@ -21424,11 +21400,11 @@
       "sources": [
         {
           "label": "1958 随包 L10N 表单",
-          "href": "C:/Users/Administrator/Downloads/PinK-win32-x64-2610191958-0.0.2.0/resources/app/extensions/SUD.pink-localization-editor/dist/builder-view.js"
+          "href": "resources/app/extensions/SUD.pink-localization-editor/dist/builder-view.js"
         },
         {
           "label": "1958 随包 L10N 构建钩子",
-          "href": "C:/Users/Administrator/Downloads/PinK-win32-x64-2610191958-0.0.2.0/resources/app/extensions/SUD.pink-localization-editor/dist/builder/entry.js"
+          "href": "resources/app/extensions/SUD.pink-localization-editor/dist/builder/entry.js"
         }
       ],
       "executionEndpoint": "build",
@@ -21749,11 +21725,11 @@
       "sources": [
         {
           "label": "1958 随包 L10N 表单",
-          "href": "C:/Users/Administrator/Downloads/PinK-win32-x64-2610191958-0.0.2.0/resources/app/extensions/SUD.pink-localization-editor/dist/builder-view.js"
+          "href": "resources/app/extensions/SUD.pink-localization-editor/dist/builder-view.js"
         },
         {
           "label": "1958 随包 L10N 构建钩子",
-          "href": "C:/Users/Administrator/Downloads/PinK-win32-x64-2610191958-0.0.2.0/resources/app/extensions/SUD.pink-localization-editor/dist/builder/entry.js"
+          "href": "resources/app/extensions/SUD.pink-localization-editor/dist/builder/entry.js"
         }
       ],
       "executionEndpoint": "build",
@@ -21822,11 +21798,11 @@
       "sources": [
         {
           "label": "1958 随包 L10N 表单",
-          "href": "C:/Users/Administrator/Downloads/PinK-win32-x64-2610191958-0.0.2.0/resources/app/extensions/SUD.pink-localization-editor/dist/builder-view.js"
+          "href": "resources/app/extensions/SUD.pink-localization-editor/dist/builder-view.js"
         },
         {
           "label": "1958 随包 L10N 构建钩子",
-          "href": "C:/Users/Administrator/Downloads/PinK-win32-x64-2610191958-0.0.2.0/resources/app/extensions/SUD.pink-localization-editor/dist/builder/entry.js"
+          "href": "resources/app/extensions/SUD.pink-localization-editor/dist/builder/entry.js"
         }
       ],
       "executionEndpoint": "ui",
@@ -22160,7 +22136,7 @@
       "sources": [
         {
           "label": "1958 随包通用数值编辑器（Number 转换，空文本为 0）",
-          "href": "C:/Users/Administrator/Downloads/PinK-win32-x64-2610191958-0.0.2.0/resources/app/extensions/@pink-shared/dist/web/shared/pink-ui-kit.js"
+          "href": "resources/app/extensions/@pink-shared/dist/web/shared/pink-ui-kit.js"
         }
       ],
       "executionEndpoint": "ui",
@@ -22419,7 +22395,7 @@
       "inputs": {
         "JSON_BAD 内容": "{",
         "JSON_NO_SERVICE 内容": "{}",
-        "恢复文件": "C:/Users/Administrator/Downloads/agconnect-services.json",
+        "恢复文件": "材料 agcServices.path",
         "恢复包名": "com.testcases.cocos",
         "附加步骤": "打开选择器后取消"
       },
@@ -22442,7 +22418,7 @@
       ],
       "endpoint": "文件选择 UI 与源码解析规则，不提交错误构建",
       "materials": [
-        "内容为 { 与 {} 的两个真实测试 JSON；已提供的有效服务 JSON。"
+        "内容为 { 与 {} 的两个真实测试 JSON；有效的测试服务 JSON。"
       ],
       "valuesByPlatform": {},
       "notes": [

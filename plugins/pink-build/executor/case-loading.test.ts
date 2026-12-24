@@ -3,10 +3,9 @@ import { test } from "node:test";
 import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { runInNewContext } from "node:vm";
 import { caseContract } from "./case-contract.js";
 import { discoverScenes, confirmScenes, sceneValues } from "./case-inputs.js";
 import { createOfflinePlan, readRunConfiguration } from "./offline-plan.js";
@@ -326,47 +325,37 @@ test(
   },
 );
 
-test("generated page and runner consume the same QA-edited source and the browser receives the same validator", async (t) => {
+test("offline plan uses the QA-edited revision and field value", async (t) => {
   const f = await fixture(t),
-    c = await catalog(),
-    output = join(f.root, "cases.html");
+    c = await catalog();
   const combo = c.platforms.find((p: { id: string }) => p.id === "taobao-mini-game")
     .combinations[0];
   combo.values["packages.taobao-mini-game.globalVariable"] = "QAChangedGlobal";
   c.revision = "qa-edited-document";
   await writeFile(f.source, JSON.stringify(c));
-  await exec(process.execPath, [
-    fileURLToPath(new URL("../../builtin-cases/generate.mjs", import.meta.url)),
-    "--cases-file",
-    f.source,
-    "--output",
-    output,
-  ]);
-  const html = await readFile(output, "utf8");
-  const json = html.match(
-    /<script id="catalog-data" type="application\/json">([\s\S]*?)<\/script>/,
-  )![1];
-  const page = JSON.parse(json);
-  assert.deepEqual(page.executionSource, c);
   const plan = await createOfflinePlan({
     casesFile: f.source,
     project: f.project,
     groups: "publish",
     cases: combo.id,
   });
-  assert.equal(page.executionSourceHash, plan.snapshot.sha256);
   assert.equal(plan.snapshot.revision, "qa-edited-document");
-  const shown = page.presentation.platforms
-    .find((p: { id: string }) => p.id === "taobao-mini-game")
-    .combinations.find((x: { id: string }) => x.id === combo.id);
-  assert.equal(shown.values["packages.taobao-mini-game.globalVariable"], "QAChangedGlobal");
   assert.equal(plan.cases[0].values["packages.taobao-mini-game.globalVariable"], "QAChangedGlobal");
-  const shared = html
-    .match(/<script>\s*globalThis\.PinkCaseContract\s*=([\s\S]*?)<\/script>/)![0]
-    .replace(/^<script>|<\/script>$/g, "");
-  const browser = { structuredClone, globalThis: {} as { PinkCaseContract?: typeof caseContract } };
-  runInNewContext(shared, browser);
-  const invalid = structuredClone(c);
-  invalid.platforms[0].combinations[0].values.debug = "bad";
-  assert.throws(() => browser.globalThis.PinkCaseContract!.validate(invalid));
+});
+
+test("retired Plan, Profile and Suite arguments are rejected before creating an execution plan", () => {
+  const cli = fileURLToPath(new URL("./cli.js", import.meta.url));
+  for (const args of [
+    ["--plan", "acceptance", "--list-cases"],
+    ["--plan", "special-options-ten"],
+    ["--plan", "local-options-nine"],
+    ["--profile", "existing"],
+    ["--suite", "debug-all"],
+    ["--pink", "old.exe", "--project", "old-project"],
+  ]) {
+    assert.throws(
+      () => execFileSync(process.execPath, [cli, ...args], { encoding: "utf8", stdio: "pipe" }),
+      (error: unknown) => (error as { status?: number }).status === 2,
+    );
+  }
 });

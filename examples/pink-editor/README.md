@@ -4,7 +4,7 @@
 
 ## 先跑离线测试
 
-在仓库根目录使用 Node.js 24+。测试在临时目录生成场景和元数据，替换会话及资源树，不需要安装或启动 PinK。
+在仓库根目录使用 Node.js 24.2.0 或更高版本。测试在临时目录生成场景和元数据，替换会话及资源树，不需要安装或启动 PinK。
 
 ```sh
 node --test examples/pink-editor/run.test.mjs

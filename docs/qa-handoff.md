@@ -2,6 +2,11 @@
 
 [试用步骤](../qa-workbench/TRIAL-BUNDLED.md) · [工作台开发与交付](../qa-workbench/README.md) · [Creator 执行器](../plugins/creator-build/README.md) · [PinK 构建复验](#pink-构建复验)
 
+## PinK 编辑器开发交接
+
+- **首次接手**　从[环境准备和原示例](pink-editor-onboarding.md)开始。第 1–3 节可离线完成，实机另行安排。随后独立完成[层级选区与属性面板同步练习](pink-editor-exercise.md)。
+- **换人验收**　用新的源码副本、工程和实例复验并继续维护。[验收者核对表](pink-editor-review.md)含参考答案，给接手者派发练习时只提供环境指南和任务页。
+
 ## 怎样判读一次测试
 
 以修改 Android 包名为例。记录测试工程初态、Creator 版本、原包名、预期包名和 API Level。先在预览中确认选中的版本、平台和组合，检查是否列出了目标产物的判据。沿用工程配置时若没有独立预期，报告应标明缺少哪些验证。
@@ -61,3 +66,14 @@ PinK 使用独立 CLI。拿到源码从[构建和调试](../plugins/pink-build/R
 ## 独立接手练习
 
 请一位未参与该功能的维护者仅从仓库首页出发，在隔离样本上扩展一项已有平台的判据。先给出适用版本、独立预期、正反样本及不支持情形，再按执行器说明实现。交付应包含修改位置、可复现命令、检查结果、未验范围及回退办法。验收者应能用同一样本复现，且其他业务无需修改。该演练与真实平台验收分别记录。
+
+## 维护 PinK 历史用例
+
+新增用例从当前编辑器示例或构建 CLI 开始。下面的固定版本用于追溯业务依据和取回旧材料。历史工具、执行记录与当前验收分别看待。
+
+| 需要核对的行为 | 依据和复验方法 |
+| --- | --- |
+| 保留配置与恢复初态 | [原始规则及适用范围](https://github.com/sekiroxxxx/qa-automation/blob/d7c3a4d2738f134a587a3d806d5901cc6159c05c/docs/pink-build-case-input-contract.md#L304-L312)。历史普通构建保留配置。当前配置检查与显式编组构建需要恢复，按本轮预览核对。复验同平台多组时记录初态，重点检查后一组省略的字段是否沿用了前组改动。 |
+| 字段联动与判断依据 | 对照[组合设计](https://github.com/sekiroxxxx/qa-automation/blob/b9254b7dc5059c56731c5aa8b034439bb8a2f9b7/docs/pink-build-combination-design.md)。旧组合目录中以 `resources/app/` 开头的来源相对于对应版本的 PinK 安装内容。换版本要重新核对字段和产品实际行为。 |
+| 连续提交、失败与取消 | [B05、B07、B09 原始预期](https://github.com/sekiroxxxx/qa-automation/blob/b9254b7dc5059c56731c5aa8b034439bb8a2f9b7/docs/pink-regression-cases.md)。分别核对任务归属、故障修复后重跑、取消后再执行。提交未决时先核对原任务，禁止自动重试。参考[调度反例](../plugins/pink-build/executor/build-step-scheduling.test.ts)。 |
+| 旧工程和输入材料 | [P04、B02/B03、B07、R08 材料与原件清单](https://github.com/sekiroxxxx/qa-automation/tree/b9254b7dc5059c56731c5aa8b034439bb8a2f9b7/materials/initial-gaps-2026-10-16)。取回后使用独立副本，先核对文件身份与预期初态。材料存在本身不能证明用例通过。 |
