@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
-import { mkdir, readFile } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
-import { writeJson } from '../../shared/json.mjs';
+import { readJsonFile, writeJson } from '../../shared/json.mjs';
+import { normalizePathKey, samePath } from '../../shared/platform-paths.mjs';
 import { LaunchError } from './common.mjs';
 
 function refuse(reason) { throw new LaunchError('dashboard-identity', reason); }
@@ -30,14 +31,16 @@ async function lock(hash) {
 }
 
 const digest = text => createHash('sha256').update(text).digest('hex');
-const installation = app => digest(app.executable.normalize().toLowerCase());
+const installation = app => digest(
+  process.platform === 'win32'
+    ? normalizePathKey(app.executable.normalize())
+    : app.executable.normalize().toLowerCase(),
+);
 const journal = app => join(homedir(), '.creator-build', 'dashboard-operations', installation(app));
 const receiptName = id => digest(id) + '.receipt.json';
 
 async function read(path) {
-  return readFile(path, 'utf8').then(JSON.parse, error => {
-    if (error.code !== 'ENOENT') throw error;
-  });
+  return readJsonFile(path, { allowMissing: true });
 }
 
 // A receipt is evidence for one operation only. It cannot grant a handle,
@@ -45,7 +48,7 @@ async function read(path) {
 export async function dashboardReceipt(app, id) {
   const record = await read(join(journal(app), receiptName(id)));
   if (record === undefined) return;
-  if (record?.appPath !== app.appPath || record.version !== app.version || record.last?.id !== id ||
+  if (!samePath(record?.appPath, app.appPath) || record.version !== app.version || record.last?.id !== id ||
       !record.last.receipt || !record.last.target) refuse('Dashboard 原回执身份不符');
   return record.last;
 }
@@ -78,7 +81,7 @@ export async function dashboardOwnership(app, dataDirectory, host) {
     await mkdir(directory, { recursive: true, mode: 0o700 });
     record = await read(join(directory, filename));
     if (record !== undefined) {
-      if (record?.appPath !== app.appPath || (!record.pending && !record.last))
+      if (!samePath(record?.appPath, app.appPath) || (!record.pending && !record.last))
         refuse('Dashboard 共享记录身份不符');
       if (record.version !== app.version) {
         // An in-place upgrade shares the installation lock, never the old session.
@@ -91,7 +94,7 @@ export async function dashboardOwnership(app, dataDirectory, host) {
     // evidence found in this caller's directory, never the former lease.
     const legacy = dataDirectory && await read(join(dataDirectory, 'dashboard-ownership', hash + '.json'));
     if (legacy?.pending) {
-      if (legacy.appPath !== app.appPath || legacy.version !== app.version) refuse('旧 Dashboard 请求身份不符');
+      if (!samePath(legacy.appPath, app.appPath) || legacy.version !== app.version) refuse('旧 Dashboard 请求身份不符');
       const proof = await dashboardReceipt(app, legacy.pending.id);
       if (proof) {
         if (!isDeepStrictEqual(legacy.pending.target, proof.target) || legacy.pending.stage !== proof.stage)
@@ -127,7 +130,7 @@ export async function dashboardOwnership(app, dataDirectory, host) {
       async proof(id) {
         const saved = await dashboardReceipt(app, id);
         if (saved) return saved;
-        if (legacy?.appPath === app.appPath && legacy.version === app.version && legacy.last?.id === id)
+        if (samePath(legacy?.appPath, app.appPath) && legacy.version === app.version && legacy.last?.id === id)
           return legacy.last;
       },
       async bind(process) {

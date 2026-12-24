@@ -9,10 +9,11 @@ const own = (value, key) => value && Object.prototype.hasOwnProperty.call(value,
 const at = (value, keys) => keys.reduce((value, key) => own(value, key) ? value[key] : undefined, value);
 const sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
 
-function readJsonFileSync(file) {
+function readJsonFileSync(file, { rejectSymlink = false, symlinkError = 'CREATOR3_TASK_STORAGE_SYMLINK' } = {}) {
     for (let attempt = 0; ; attempt++) {
         try {
-            return JSON.parse(fs.readFileSync(file, 'utf8'));
+            if (rejectSymlink && fs.lstatSync(file).isSymbolicLink()) throw new Error(symlinkError);
+            return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
         } catch (error) {
             const transient = process.platform === 'win32' && (error instanceof SyntaxError
                 || ['EBUSY', 'EPERM', 'EACCES'].includes(error.code));
@@ -24,14 +25,13 @@ function readJsonFileSync(file) {
 
 function persistedTasks(projectPath, { allowUninitialized = false } = {}) {
     const file = path.join(projectPath, 'profiles/v2/packages/builder.json');
-    let stat;
-    try { stat = fs.lstatSync(file); }
-    catch (error) {
+    let stored;
+    try {
+        stored = readJsonFileSync(file, { rejectSymlink: true, symlinkError: 'CREATOR3_TASK_STORAGE_SYMLINK' });
+    } catch (error) {
         if (error.code === 'ENOENT' && allowUninitialized) return undefined;
         throw error;
     }
-    if (stat.isSymbolicLink()) throw new Error('CREATOR3_TASK_STORAGE_SYMLINK');
-    const stored = readJsonFileSync(file);
     if (!stored || typeof stored !== 'object' || Array.isArray(stored)) throw new Error('CREATOR3_TASK_STORAGE_INVALID');
     const manager = stored.BuildTaskManager;
     if (own(stored, 'BuildTaskManager') && (!manager || typeof manager !== 'object' || Array.isArray(manager))) {
@@ -72,9 +72,13 @@ function outputDirectory(projectPath, options) {
 function readPackageSnapshot(projectPath, taskId, id) {
     if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error('CREATOR3_PACKAGE_ID_INVALID');
     const relative = 'profiles/v2/packages/' + id + '.json', file = path.join(projectPath, relative);
-    if (!fs.existsSync(file)) return;
-    if (fs.lstatSync(file).isSymbolicLink()) throw new Error('CREATOR3_PACKAGE_SNAPSHOT_SYMLINK');
-    const stored = readJsonFileSync(file);
+    let stored;
+    try {
+        stored = readJsonFileSync(file, { rejectSymlink: true, symlinkError: 'CREATOR3_PACKAGE_SNAPSHOT_SYMLINK' });
+    } catch (error) {
+        if (error.code === 'ENOENT') return;
+        throw error;
+    }
     const location = stored.builder ? ['builder', 'taskOptionsMap', taskId] : ['taskOptionsMap', taskId];
     const value = at(stored, location);
     if (value !== undefined) return { taskId, file: relative, path: location, value, hash: digest(value) };

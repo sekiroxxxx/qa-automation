@@ -56,7 +56,9 @@ function facts(r: Group | AutomationTask["items"][number]) {
     ...(r.evidence ?? []).flatMap((e) =>
       e.error
         ? ["归档异常 · " + e.title + " · " + e.error]
-        : e.path ? ["证据 · " + e.title + " · " + e.path] : [],
+        : e.path
+          ? ["证据 · " + e.title + " · " + e.path]
+          : [],
     ),
   ];
 }
@@ -99,11 +101,15 @@ export function reportData(
     const verification =
       discovered?.groups.find((g) => g.groupId === groupId)?.verification ??
       detail.record?.preview.groups?.find(matches)?.verification;
-    const missing = verification?.checks.filter(
-      (check) => check.required && !group?.checks?.some((c) => c.id === check.id),
-    ) ?? [];
+    const missing =
+      verification?.checks.filter(
+        (check) =>
+          check.required && !group?.checks?.some((c) => c.id === check.id),
+      ) ?? [];
     const version = versions.find((v) => v.id === id);
-    const cleanup = versionWindowStatus(version?.actual ?? (!id ? task.actualTarget : undefined));
+    const cleanup = versionWindowStatus(
+      version?.actual ?? (!id ? task.actualTarget : undefined),
+    );
     const target = version?.target ?? (id ? {} : task.requestedTarget);
     const defs = id
       ? input?.targetDefinitions?.find((d) => d.targetItemId === id)
@@ -186,8 +192,14 @@ export function reportData(
       conflict: !!failure && status !== "failed",
       uncovered: verification?.uncovered ?? [],
       details: [
-        ...missing.map((c) => "必需检查未回报 · " + c.title +
-          (c.expected === undefined ? "" : " · 预期 " + displayValue(c.expected))),
+        ...missing.map(
+          (c) =>
+            "必需检查未回报 · " +
+            c.title +
+            (c.expected === undefined
+              ? ""
+              : " · 预期 " + displayValue(c.expected)),
+        ),
         ...(group ? facts(group) : []),
         ...(cleanup ? ["窗口收尾 · " + cleanup] : []),
         ...items.flatMap((i) => [
@@ -292,7 +304,7 @@ function ReportRow({
         <td>
           <strong title={row.source}>{row.version}</strong>
           <small title={row.project}>
-            {row.project.split(/[\\/]/).pop() || "工程未记录"}
+            {row.project.split(/[\\/]/).filter(Boolean).pop() || "工程未记录"}
           </small>
         </td>
         <td>
@@ -303,7 +315,9 @@ function ReportRow({
         <td>
           <strong className="v4-verdict">{labels[row.status]}</strong>
           {row.reason && <p>{row.reason}</p>}
-          {!!row.uncovered.length && <small>未覆盖 · {row.uncovered.join("、")}</small>}
+          {!!row.uncovered.length && (
+            <small>未覆盖 · {row.uncovered.join("、")}</small>
+          )}
           {row.conflict && <p>成员失败，与组合结果不一致</p>}
         </td>
         <td>
@@ -503,7 +517,8 @@ export function CreatorReport({
             : ""}
         任务 {task.id} · 请求 {task.requestId} · {task.phase.label}
         <p>
-          执行器 {task.pluginVersion} · {source
+          执行器 {task.pluginVersion} ·{" "}
+          {source
             ? `${source.bundled ? "随包" : "外置"} · 代码摘要 ${source.codeDigest.slice(0, 12)}`
             : "没有可核实的本机加载来源"}
         </p>

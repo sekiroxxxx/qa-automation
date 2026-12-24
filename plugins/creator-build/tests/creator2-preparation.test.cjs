@@ -18,7 +18,7 @@ const key = 'runtimeSetting.autoBuildWithOtherPlatforms';
 // 0.2.42, even a get(false) mounts the requested platform before returning.
 async function fixture(t, { initial = mobile, linked = false, ready = true, includeSud = true } = {}) {
     const { prepareCases } = await import('../executor/index.mjs');
-    const project = realpathSync(mkdtempSync(join(tmpdir(), 'creator2-prepare-')));
+    const project = (realpathSync.native || realpathSync)(mkdtempSync(join(tmpdir(), 'creator2-prepare-')));
     t.after(() => rmSync(project, { recursive: true, force: true }));
     const platforms = [
         { id: 'web-mobile', categoryId: 'native', title: 'Web Mobile' },
@@ -95,8 +95,8 @@ async function fixture(t, { initial = mobile, linked = false, ready = true, incl
     function nativeRequire(id) {
         if (id === 'path') return require('node:path');
         if (id === 'fs') return { readFileSync: () => '{"version":"0.2.42"}' };
-        if (id.endsWith('/index.js')) return { normalizeTasks: () => f.tasks };
-        if (id.endsWith('/creator.js')) return { createCreatorBuilderApi: () => ({
+        if (/[\\/]index\.js$/.test(id)) return { normalizeTasks: () => f.tasks };
+        if (/[\\/]creator\.js$/.test(id)) return { createCreatorBuilderApi: () => ({
             builder: { preferences, queryPlatformConfig: f.hooks.configs }, dispose() { calls.push('dispose'); },
         }) };
         throw new Error(id);

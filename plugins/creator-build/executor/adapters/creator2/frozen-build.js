@@ -17,10 +17,11 @@ function nativePhase(task) {
 
 const sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
 
-function readJsonFileSync(file) {
+function readJsonFileSync(file, { rejectSymlink = false, symlinkError = 'BUILD_TASK_STORAGE_SYMLINK' } = {}) {
     for (let attempt = 0; ; attempt++) {
         try {
-            return JSON.parse(readFileSync(file, 'utf8'));
+            if (rejectSymlink && lstatSync(file).isSymbolicLink()) throw new Error(symlinkError);
+            return JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
         } catch (error) {
             const transient = process.platform === 'win32' && (error instanceof SyntaxError
                 || ['EBUSY', 'EPERM', 'EACCES'].includes(error.code));
@@ -34,8 +35,7 @@ function readNative(project, apiCount, aliases = {}) {
     const filename = join(project, 'local', 'builder.json');
     let profile;
     try {
-        if (lstatSync(filename).isSymbolicLink()) throw new Error('BUILD_TASK_STORAGE_SYMLINK');
-        profile = readJsonFileSync(filename);
+        profile = readJsonFileSync(filename, { rejectSymlink: true });
     } catch (error) {
         if (error.code !== 'ENOENT') throw error;
         profile = {};

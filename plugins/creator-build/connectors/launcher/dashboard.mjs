@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { LaunchError, cdpArgs, remaining, waitFor, withDeadline } from './common.mjs';
 import { assertProjectAvailable, assertProjectCreationAllowed, projectIdentity, readProject } from './project.mjs';
+import { sameInstallation, samePath } from '../../shared/platform-paths.mjs';
 
 // Executed in the verified Dashboard renderer. Keep all arguments explicit.
 export async function dashboardRequest(input) {
@@ -309,7 +310,7 @@ export function dashboardDriver(host, page, app, pid, control, authorize) {
       const result = await request({ ...target, action: 'reconcile', operationId: id }, until);
       if (!result) throw new LaunchError('dashboard-identity', '原操作尚无可信回执，请核对 ' + id);
       if (stage === 'project-create') {
-        if (typeof result.created !== 'boolean' || result.created && (result.project !== target.project ||
+        if (typeof result.created !== 'boolean' || result.created && (!samePath(result.project, target.project) ||
             await projectIdentity(result.project) !== result.directoryIdentity))
           throw new LaunchError('dashboard-identity', '原建项目录身份待核对');
         if (result.created) await readProject(result.project, target.version, { justCreated: true });
@@ -323,7 +324,7 @@ export function dashboardDriver(host, page, app, pid, control, authorize) {
             throw new LaunchError('dashboard-identity', '请核对原 Creator 启动结果');
           result.process = { pid: entry.pid, startedAt: entry.startedAt };
         }
-      } else if (stage !== 'register' || result.version !== target.version || result.appPath !== target.appPath)
+      } else if (stage !== 'register' || result.version !== target.version || !sameInstallation(result.appPath, target.appPath))
         throw new LaunchError('dashboard-identity', '原操作未核实');
       return { ...pending, receipt: result };
     },

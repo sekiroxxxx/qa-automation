@@ -1,12 +1,14 @@
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { LaunchError, remaining } from './common.mjs';
+import { readJsonFile } from '../../shared/json.mjs';
+import { samePath } from '../../shared/platform-paths.mjs';
 
 // No binding (including after an explicit unbind) grants permission to
 // launch a second editor for the same project. Check at dispatch time only.
 export function assertProjectAvailable(host, processes, app, project) {
   const occupied = processes.some(entry =>
-    (host.isExecutable(entry, app.executable) || /[\\/]CocosCreator\.exe$/i.test(entry.executablePath) ||
+    (host.isExecutable(entry, app.executable) || /[\\/]CocosCreator[^\\/]*\.exe$/i.test(entry.executablePath) ||
       /\.app\/Contents\/MacOS\/CocosCreator /.test(entry.command)) &&
     ['--project', '--path'].some(flag => host.hasProjectArgument(entry, flag, project)));
   if (occupied) throw new LaunchError('startup', '选定工程已有运行实例，请使用原绑定重新接入或先退出原实例');
@@ -21,7 +23,7 @@ export function assertProjectCreationAllowed(signal) {
 // Creator legitimately updates the project on first open.
 export async function projectIdentity(path) {
   const entry = await lstat(path, { bigint: true });
-  if (!entry.isDirectory() || !entry.ino || await realpath(path) !== path)
+  if (!entry.isDirectory() || !entry.ino || !samePath(await realpath(path), path))
     throw new LaunchError('project', '无法核实原始工程目录');
   return [entry.dev, entry.ino, entry.birthtimeNs].join(':');
 }
@@ -31,7 +33,7 @@ export async function readProject(input, version, { justCreated = false } = {}) 
   const project = await realpath(input);
   const major = Number(version.split('.')[0]);
   if (major !== 2 && major !== 3) throw new LaunchError('project', '仅支持 Creator 2.x 和 3.x 工程格式');
-  const meta = JSON.parse(await readFile(join(project, major === 2 ? 'project.json' : 'package.json'), 'utf8'));
+  const meta = await readJsonFile(join(project, major === 2 ? 'project.json' : 'package.json'));
   if (!(await stat(join(project, 'assets'))).isDirectory()) throw new LaunchError('project', '工程缺少 assets 目录');
   const declared = major === 2 ? meta.version : meta.creator?.version;
   // Dashboard has already registered a newly created project for the selected

@@ -84,7 +84,7 @@ test('CLI 2.4.12 preserves explicit false, records both proofs and hands off onl
             }
         } });
     `);
-    const run = mode => spawnSync(process.execPath, ['--experimental-test-module-mocks', '--import', preload,
+    const run = mode => spawnSync(process.execPath, ['--experimental-test-module-mocks', '--import', pathToFileURL(preload).href,
         resolve(__dirname, '../cli/index.mjs'), 'execute', '--cases', file, '--version', '2.4.12', '--project', root,
         '--creator', join(root, 'unused')], { cwd: root, encoding: 'utf8', timeout: 8000, env: { ...process.env, CREATOR_TEST_CASE: mode } });
     const child = run('primary');

@@ -215,7 +215,15 @@ export function sameFileUrl(left, right, platform = defaultPlatform()) {
   if (!left || !right) return false;
   const leftKey = fileUrlToPathKey(left, platform);
   const rightKey = fileUrlToPathKey(right, platform);
-  return Boolean(leftKey && rightKey && leftKey === rightKey);
+  if (leftKey || rightKey) {
+    return Boolean(leftKey && rightKey && leftKey === rightKey);
+  }
+  const leftPosix = fileUrlToPathKey(left, "posix");
+  const rightPosix = fileUrlToPathKey(right, "posix");
+  if (!leftPosix || !rightPosix) return false;
+  return isWindowsPlatform(platform)
+    ? leftPosix.toLowerCase() === rightPosix.toLowerCase()
+    : leftPosix === rightPosix;
 }
 
 export function toPosixRelativePath(relPath) {

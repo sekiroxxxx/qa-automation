@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { errors } from 'playwright-core';
 import { deadline, withDeadline } from '../../../connectors/launcher/common.mjs';
 import { loginInstructions } from '../../../connectors/launcher/observed-controls.mjs';
+import { sameFileUrl } from '../../../shared/platform-paths.mjs';
 import builderUi from '../../core/execution/builder-ui.js';
 import navigation from './navigation.js';
 import inventory from './platform-inventory.js';
@@ -34,10 +35,9 @@ async function waitForBuilder(check, reason, signal) {
 }
 
 async function findBuilder(browser, editorPage, opening = false) {
-    const subwindow = new URL('sub.html', editorPage.url()).pathname;
+    const subwindow = new URL('sub.html', editorPage.url()).href;
     const candidates = browser.contexts().flatMap(context => context.pages()).filter(page => {
-        const url = URL.parse(page.url());
-        return page === editorPage || url?.protocol === 'file:' && url.pathname === subwindow;
+        return page === editorPage || sameFileUrl(page.url(), subwindow);
     });
     let lost;
     const views = await Promise.all(candidates.map(async page => {
@@ -63,7 +63,7 @@ async function readCategory(projectPath) {
     const file = join(projectPath, 'profiles/v2/packages/builder-ui.json');
     for (let attempt = 0; ; attempt++) {
         try {
-            const profile = JSON.parse(await readFile(file, 'utf8'));
+            const profile = JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/, ''));
             return profile.panelNavigation?.category || profile.panelCategory;
         } catch (error) {
             if (error.code === 'ENOENT') return;
@@ -356,7 +356,10 @@ export async function openBuilder(session, { signal, onPanelOpen, onStage, exist
                 const file = Editor.UI?.__protected__?.File || Editor.UI?.File;
                 const decodeFileUrl = value => {
                     try { return require('url').fileURLToPath(value); }
-                    catch { return value.slice('file://'.length); }
+                    catch {
+                        const raw = value.slice('file://'.length);
+                        return process.platform === 'win32' && /^\/[A-Za-z]:/.test(raw) ? raw.slice(1) : raw;
+                    }
                 };
                 const path = stored.startsWith('project://') ? file?.resolveToRaw(stored)
                     : stored.startsWith('file://') ? decodeFileUrl(stored) : stored;

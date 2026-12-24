@@ -29,6 +29,12 @@ import {
   safeRemove,
 } from "../dist-electron/main/files.js";
 import { pluginSource } from "../dist-electron/main/plugin-host/source.js";
+import {
+  validateAutomaticPlan,
+  discoveredScope,
+} from "../dist-electron/main/plugin-host/automatic-accounting.js";
+import { SettingsStore } from "../dist-electron/main/settings.js";
+import { PluginHost } from "../dist-electron/main/plugin-host/index.js";
 import { treeDigest } from "../scripts/stage-trial-resources.mjs";
 
 const normalizeNewlines = (text) => text.replace(/\r\n/g, "\n");
@@ -83,6 +89,22 @@ test("dist-electron platformPaths handles Windows and macOS adversarial inputs",
   assert.equal(
     fileUrlToPathKey("file:///C:/foo/100%/a.json", "win32"),
     "c:\\foo\\100%\\a.json",
+  );
+  assert.equal(
+    sameFileUrl(
+      "file:///fixture/sub.html",
+      "file:///fixture/sub.html?x=1#y",
+      "win32",
+    ),
+    true,
+  );
+  assert.equal(
+    sameFileUrl(
+      "file:///C:/fixture/sub.html",
+      "file:///fixture/sub.html",
+      "win32",
+    ),
+    false,
   );
   const mixed = ["a\\b.js", "a2\\c.js", "a/a.js"];
   assert.deepEqual(sortRelativePaths(mixed).map(toPosixRelativePath), [
@@ -155,4 +177,186 @@ test("all workbench tests and scripts .mjs files pass node --check syntax valida
       });
     }
   }
+});
+
+test("automatic-accounting normalizes Windows paths and rejects duplicate trailing-slash destinations", () => {
+  const descriptor = { itemsKey: "versionItems", itemIdKey: "versionItemId" };
+  const request = {
+    requestId: "req-1",
+    chainId: "build",
+    title: "win-auto",
+    collection: {
+      id: "c1",
+      pluginId: "creator-build",
+      chainId: "build",
+      cases: [],
+    },
+    target: {
+      buildMode: "automatic",
+      projectRoot: "D:\\Projects",
+      versionItems: [
+        { versionItemId: "v1", projectPath: "D:/Projects/Existing/" },
+      ],
+    },
+  };
+  const preview = {
+    id: "p1",
+    pluginId: "creator-build",
+    chainId: "build",
+    requestId: "req-1",
+    canStart: true,
+    selectedCount: 1,
+    resolvedCount: null,
+    plannedSubmissions: null,
+    items: [],
+    automaticPlan: {
+      platformScope: "all",
+      groupingRevision: 1,
+      targets: [
+        {
+          targetItemId: "v1",
+          project: {
+            source: "existing",
+            projectPath: "d:\\projects\\existing",
+          },
+        },
+      ],
+    },
+  };
+  assert.doesNotThrow(() =>
+    validateAutomaticPlan(request, preview, descriptor),
+  );
+
+  const issues = [];
+  discoveredScope(
+    {
+      id: "t1",
+      requestId: "req-1",
+      pluginId: "creator-build",
+      chainId: "build",
+      lifecycle: "finished",
+      outcome: "passed",
+      items: [],
+      groups: [],
+      discoveries: [{ targetItemId: "v1", status: "complete", platforms: [] }],
+      actualTarget: {
+        versionItems: [
+          { versionItemId: "v1", projectPath: "d:\\projects\\existing" },
+        ],
+      },
+    },
+    {
+      automaticPlan: preview.automaticPlan,
+      caseTargets: descriptor,
+      target: request.target,
+      groups: [],
+      items: [],
+    },
+    issues,
+    true,
+  );
+  assert.equal(
+    issues.some((msg) => msg.includes("实际工程路径与预览不一致")),
+    false,
+  );
+
+  assert.throws(
+    () =>
+      validateAutomaticPlan(
+        {
+          ...request,
+          target: {
+            buildMode: "automatic",
+            projectRoot: "D:\\Projects",
+            versionItems: [{ versionItemId: "v1" }, { versionItemId: "v2" }],
+          },
+        },
+        {
+          ...preview,
+          selectedCount: 2,
+          automaticPlan: {
+            platformScope: "all",
+            groupingRevision: 1,
+            targets: [
+              {
+                targetItemId: "v1",
+                project: {
+                  source: "template",
+                  template: "hello-world",
+                  expectedProjectPath: "D:\\Projects\\App\\",
+                },
+              },
+              {
+                targetItemId: "v2",
+                project: {
+                  source: "template",
+                  template: "hello-world",
+                  expectedProjectPath: "d:/projects/app",
+                },
+              },
+            ],
+          },
+        },
+        descriptor,
+      ),
+    /路径重复/,
+  );
+});
+
+test("SettingsStore resolves stored paths and PluginHost.list deduplicates Windows casing", async (t) => {
+  const root = await realpath(
+    await mkdtemp(join(tmpdir(), "qa-win-settings-")),
+  );
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataDir = join(root, "data");
+  const pluginsDir = join(root, "plugins");
+  const outDir = join(root, "out");
+  await mkdir(dataDir, { recursive: true });
+  await mkdir(pluginsDir, { recursive: true });
+  await mkdir(outDir, { recursive: true });
+
+  const store = new SettingsStore(dataDir, {
+    pluginsDirectory: pluginsDir,
+    nodePath: "",
+  });
+  await writeFile(
+    store.file,
+    JSON.stringify({
+      pluginsDirectory: pluginsDir,
+      outputDirectory: outDir.replace(/\\/g, "/"),
+      outputDirectories: [
+        process.platform === "win32" ? outDir.toUpperCase() : outDir,
+      ],
+    }),
+  );
+  const settings = await store.read();
+  assert.equal(settings.outputDirectory, resolve(outDir));
+  assert.equal(
+    settings.outputDirectories.filter((dir) => samePath(dir, outDir)).length,
+    1,
+  );
+
+  if (process.platform === "win32") {
+    await assert.rejects(
+      store.save({
+        pluginsDirectory: pluginsDir,
+        outputDirectory: "/drive-relative-out",
+        nodePath: "",
+      }),
+      /完整/,
+    );
+  }
+
+  const host = new PluginHost({
+    pluginsDirectory: pluginsDir,
+    dataDirectory: dataDir,
+    outputDirectory: outDir,
+    outputDirectories: [
+      process.platform === "win32" ? outDir.toUpperCase() : outDir,
+    ],
+    nodePath: process.execPath,
+  });
+  await host.load();
+  const listed = await host.list("archive");
+  assert.deepEqual(listed.errors, []);
 });

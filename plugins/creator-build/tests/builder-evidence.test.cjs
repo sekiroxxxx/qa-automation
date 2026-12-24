@@ -411,8 +411,10 @@ test('Android settings separate a rejected save from a matching readback and a s
 });
 
 test('Android review: only a fresh, verified editor for the same installation can release an exited writer', async () => {
+    const { resolve } = require('node:path');
     const { configureAndroidTools, readAndroidToolState } = await import('../executor/adapters/creator3/android-tools.mjs');
-    const profile = { androidSDK: { path: '/old' } };
+    const nextSdk = resolve('/new/sdk');
+    const profile = { androidSDK: { path: resolve('/old') } };
     const original = toolEditor(profile, {});
     let state = 'connected', processState = 'running', writes = 0;
     original.status = () => ({ state, processState, pid: 12, actualVersion: original.version, projectPath: original.project });
@@ -423,7 +425,7 @@ test('Android review: only a fresh, verified editor for the same installation ca
         writes++;
         throw new Error('reply lost');
     };
-    const replacement = toolEditor({ androidSDK: { path: '/new/sdk' } }, {}, { write() { writes++; } });
+    const replacement = toolEditor({ androidSDK: { path: nextSdk } }, {}, { write() { writes++; } });
     replacement.status = () => ({ state: 'connected', processState: 'running', pid: 14,
         actualVersion: replacement.version, projectPath: replacement.project });
     replacement.page.url = original.page.url;
@@ -443,7 +445,7 @@ test('Android review: only a fresh, verified editor for the same installation ca
         assert.deepEqual((await readAndroidToolState(replacement)).pending, ['sdkPath']);
         replacement.project = original.project;
         const read = replacement.page.evaluate;
-        replacement.page.evaluate = async () => ({ owner: 'program', config: { path: '/new/sdk' } });
+        replacement.page.evaluate = async () => ({ owner: 'program', config: { path: nextSdk } });
         assert.deepEqual((await readAndroidToolState(replacement)).pending, ['sdkPath']);
         replacement.page.evaluate = async () => ({ owner: 'android', config: { path: 4 } });
         assert.deepEqual((await readAndroidToolState(replacement)).pending, ['sdkPath']);
@@ -454,7 +456,7 @@ test('Android review: only a fresh, verified editor for the same installation ca
         assert.equal(result.items[0].values.status, 'unknown');
         assert.equal(writes, 1);
     } finally {
-        state = 'connected'; processState = 'running'; profile.androidSDK.path = '/new/sdk';
+        state = 'connected'; processState = 'running'; profile.androidSDK.path = nextSdk;
         await readAndroidToolState(original);
     }
 });

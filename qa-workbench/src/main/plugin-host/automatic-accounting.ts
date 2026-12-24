@@ -2,6 +2,21 @@ import { realpath } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { isAbsolute, join, relative, sep, posix, win32 } from "node:path";
 import { readJson } from "../files.js";
+import { normalizePathKey, samePath } from "../../shared/platformPaths.js";
+
+const pathPlatform = (value: unknown) =>
+  typeof value === "string" &&
+  /^[A-Za-z]:[\\/]|^[\\/]{2}[^\\/]|^[\\/]{2}\?[\\/]/.test(value)
+    ? "win32"
+    : "posix";
+const sameNormalized = (left: unknown, right: unknown) => {
+  if (typeof left !== "string" || typeof right !== "string") return false;
+  const platform =
+    pathPlatform(left) === "win32" || pathPlatform(right) === "win32"
+      ? "win32"
+      : "posix";
+  return samePath(left, right, platform);
+};
 import {
   caseTargetIds,
   discoveryCheckpointSchema,
@@ -45,7 +60,10 @@ export function validateAutomaticPlan(
   for (const [index, { project }] of plan.targets.entries()) {
     const row = rows[index];
     if (project.source === "existing") {
-      if (row.projectPath !== project.projectPath || row.template !== undefined)
+      if (
+        !sameNormalized(row.projectPath, project.projectPath) ||
+        row.template !== undefined
+      )
         throw new Error("已有工程与自动预览不一致");
     } else {
       if (
@@ -55,7 +73,8 @@ export function validateAutomaticPlan(
       )
         throw new Error("新建工程模板与选择不一致");
       if (typeof root !== "string") throw new Error("自动建项缺少工程根目录");
-      const paths = posix.isAbsolute(root) ? posix : win32;
+      const isWin = pathPlatform(root) === "win32";
+      const paths = isWin ? win32 : posix;
       const relative = paths.relative(root, project.expectedProjectPath);
       if (
         !paths.isAbsolute(root) ||
@@ -66,8 +85,10 @@ export function validateAutomaticPlan(
         paths.isAbsolute(relative)
       )
         throw new Error("新建工程预期路径必须位于所选根目录内");
-      const key = paths.normalize(project.expectedProjectPath);
-      const normalized = paths === win32 ? key.toLowerCase() : key;
+      const normalized = normalizePathKey(
+        project.expectedProjectPath,
+        isWin ? "win32" : "posix",
+      );
       if (destinations.has(normalized))
         throw new Error("自动版本项的新工程路径重复");
       destinations.add(normalized);
@@ -107,7 +128,11 @@ export function discoveredScope(
         issues.push("发现未完成却报告通过：" + targetItemId);
       else if (!platforms.some((platform) => platform.groups.length))
         issues.push("版本未登记任何构建组合却报告通过：" + targetItemId);
-      if (platforms.some((platform) => platform.status && platform.status !== "not-applicable"))
+      if (
+        platforms.some(
+          (platform) => platform.status && platform.status !== "not-applicable",
+        )
+      )
         issues.push("版本仍有平台受阻或未执行却报告通过：" + targetItemId);
     }
     const platformIds = new Set<string>();
@@ -165,7 +190,9 @@ export function discoveredScope(
   if (
     final &&
     task.outcome === "passed" &&
-    [...task.items, ...(task.groups ?? [])].some((row) => row.status !== "passed")
+    [...task.items, ...(task.groups ?? [])].some(
+      (row) => row.status !== "passed",
+    )
   )
     issues.push("本轮报告通过，但已有构建未通过");
   const descriptor = scope.caseTargets!;
@@ -197,12 +224,15 @@ export function discoveredScope(
       row.creationReceiptId !== priorReceipt
     )
       issues.push("重试使用的建项回执与所选工程不一致：" + itemId);
-    if ((row.projectPath || opened) && row.projectPath !== expected)
+    if (
+      (row.projectPath || opened) &&
+      !sameNormalized(row.projectPath, expected)
+    )
       issues.push("实际工程路径与预览不一致：" + itemId);
     if (
       project.source === "template" &&
       (row.creationReceiptId || row.creationStatus === "created" || opened) &&
-      (!row.creationReceiptId || row.projectPath !== expected)
+      (!row.creationReceiptId || !sameNormalized(row.projectPath, expected))
     )
       issues.push("已建工程缺少回执或实际路径：" + itemId);
   }
@@ -231,7 +261,7 @@ export async function discoveryFileIssues(
         join(root, "discovery", targetItemId + ".json"),
       );
       const rel = relative(root, file);
-      if (isAbsolute(rel) || rel.startsWith(".." + sep))
+      if (!rel || rel === ".." || isAbsolute(rel) || rel.startsWith(".." + sep))
         throw new Error("文件位于本轮目录之外");
       const observed = discoveryCheckpointSchema.parse(await readJson(file));
       if (

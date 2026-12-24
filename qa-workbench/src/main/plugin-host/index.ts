@@ -68,6 +68,7 @@ import { discoveryFileIssues } from "./automatic-accounting.js";
 import { confirmSource, pluginSource } from "./source.js";
 import type { PluginSource } from "../../shared/automationHost.js";
 import { SessionAccess } from "./session-access.js";
+import { normalizePathKey, samePath } from "../../shared/platformPaths.js";
 
 export class PluginHost {
   readonly hostId = randomUUID();
@@ -223,16 +224,23 @@ export class PluginHost {
         if (descriptor.id !== manifest.id || this.plugins.has(descriptor.id))
           throw new Error("插件身份不匹配或重复");
         const build = descriptor.chains.find((chain) => chain.id === "build");
-        if (descriptor.id === "creator-build" && build && !build.supportsGroupVerification) {
+        if (
+          descriptor.id === "creator-build" &&
+          build &&
+          !build.supportsGroupVerification
+        ) {
           await plugin.shutdown();
           throw new Error(
             `Creator 执行器 ${descriptor.version} 缺少构建验证清单能力，无法确认本版的验证范围和窗口策略。请选用配套执行器，旧记录仍可回看。`,
           );
         }
         this.plugins.set(descriptor.id, plugin);
-        this.sources.set(descriptor.id, this.options.workbenchBuild
-          ? { ...source, workbenchBuild: this.options.workbenchBuild }
-          : source);
+        this.sources.set(
+          descriptor.id,
+          this.options.workbenchBuild
+            ? { ...source, workbenchBuild: this.options.workbenchBuild }
+            : source,
+        );
         this.descriptors.push(descriptor);
       } catch (e) {
         this.errors.push(
@@ -508,7 +516,14 @@ export class PluginHost {
       raw == null ? undefined : preparationContextSchema.parse(raw);
     const owner =
       targetItemId && requestId && context
-        ? { pluginId, chainId: request.chainId, requestId, targetItemId, draftId: context.draftId, bindingRev: context.bindingRev }
+        ? {
+            pluginId,
+            chainId: request.chainId,
+            requestId,
+            targetItemId,
+            draftId: context.draftId,
+            bindingRev: context.bindingRev,
+          }
         : undefined;
     const scope = context
       ? { ...context, chainId: request.chainId }
@@ -551,10 +566,15 @@ export class PluginHost {
     const lifecycle =
       pluginId === "creator-build" &&
       request.chainId === "build" &&
-      ["queryLifecycle", "recheckLifecycle", "stopPreparation"].includes(request.actionId);
+      ["queryLifecycle", "recheckLifecycle", "stopPreparation"].includes(
+        request.actionId,
+      );
     if (lifecycle && request.actionId !== "queryLifecycle") {
       const owner = controlContextSchema.parse(control);
-      if (owner.hostId !== this.hostId || owner.requestId !== request.input.operationId)
+      if (
+        owner.hostId !== this.hostId ||
+        owner.requestId !== request.input.operationId
+      )
         throw new Error("现场操作已过期，请刷新原请求");
     }
     this.operations++;
@@ -619,7 +639,13 @@ export class PluginHost {
     const plugin = this.plugin(pluginId);
     const { key, ticket } = this.advance(pluginId, scope);
     if (scope.origin?.targets)
-      this.sessions.invalidateBindings(pluginId, scope.chainId, scope.draftId, scope.origin.targets, true);
+      this.sessions.invalidateBindings(
+        pluginId,
+        scope.chainId,
+        scope.draftId,
+        scope.origin.targets,
+        true,
+      );
     await this.starting.get(key)?.catch(() => {});
     if (this.drafts.get(key) !== ticket) return;
     this.ready();
@@ -667,7 +693,8 @@ export class PluginHost {
           Array.isArray(versionItems))
       )
         throw new Error("单目标保留需要唯一的已确认版本项与现场引用能力");
-      const retainVersion = Array.isArray(versionItems) &&
+      const retainVersion =
+        Array.isArray(versionItems) &&
         versionItems.some((row) => row?.retainAfterBuild === true);
       if (
         (single || retainVersion) &&
@@ -697,7 +724,13 @@ export class PluginHost {
     current();
     checkOrigin(request, context, chain?.caseTargets ?? chain?.targetQueue);
     if (scope?.origin?.targets)
-      this.sessions.invalidateBindings(pluginId, scope.chainId, scope.draftId, scope.origin.targets, false);
+      this.sessions.invalidateBindings(
+        pluginId,
+        scope.chainId,
+        scope.draftId,
+        scope.origin.targets,
+        false,
+      );
     this.operations++;
     let preview;
     try {
@@ -715,8 +748,13 @@ export class PluginHost {
     )
       throw new Error("预览不属于本次请求");
     // Enforce live capabilities only at confirmation. Archives use their frozen plan.
-    validateGroupPlan(request, preview, chain?.caseTargets, chain?.supportsGroupVerification,
-      chain?.supportsPlatformVerification === true);
+    validateGroupPlan(
+      request,
+      preview,
+      chain?.caseTargets,
+      chain?.supportsGroupVerification,
+      chain?.supportsPlatformVerification === true,
+    );
     const key = pluginId + ":" + preview.id;
     if (this.issued.has(key)) {
       this.previews.delete(key);
@@ -823,7 +861,9 @@ export class PluginHost {
           if (result.status === "not-accepted")
             this.cancellations.set(key, {
               plugin,
-              rejection: sourceFailure ? { ...result, reason: sourceFailure } : result,
+              rejection: sourceFailure
+                ? { ...result, reason: sourceFailure }
+                : result,
             });
           else if (result.status === "unknown")
             this.cancellations.set(key, { plugin });
@@ -988,8 +1028,10 @@ export class PluginHost {
         !saved.snapshot ||
         saved.pluginVersion !== descriptor?.version ||
         saved.entry !== this.sources.get(pluginId)?.entry ||
-        (saved.pluginSource && saved.pluginSource.codeDigest !== this.sources.get(pluginId)?.codeDigest) ||
-        saved.output !== this.options.outputDirectory
+        (saved.pluginSource &&
+          saved.pluginSource.codeDigest !==
+            this.sources.get(pluginId)?.codeDigest) ||
+        !samePath(saved.output, this.options.outputDirectory)
       )
         return unknownStart(ref, "原执行器或输出位置已变化，请核对原记录");
       const plugin = this.plugin(pluginId);
@@ -1112,10 +1154,15 @@ export class PluginHost {
         return [];
       }
     }
-    for (const outputRoot of new Set([
-      this.options.outputDirectory,
-      ...(this.options.outputDirectories || []),
-    ])) {
+    const outputRoots = [
+      ...new Map(
+        [
+          this.options.outputDirectory,
+          ...(this.options.outputDirectories || []),
+        ].map((dir) => [normalizePathKey(dir), dir]),
+      ).values(),
+    ];
+    for (const outputRoot of outputRoots) {
       const dirs = await historyEntries(outputRoot);
       for (const dir of dirs.filter((e) => e.isDirectory())) {
         const runs = await historyEntries(join(outputRoot, dir.name));
@@ -1129,7 +1176,7 @@ export class PluginHost {
               directory = join(outputRoot, dir.name, run.name);
             if (
               this.directories.has(key) &&
-              this.directories.get(key) !== directory
+              !samePath(this.directories.get(key), directory)
             )
               throw new Error("多个输出目录包含同一轮任务：" + key);
             this.directories.set(key, directory);

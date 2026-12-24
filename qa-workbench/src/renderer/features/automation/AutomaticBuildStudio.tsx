@@ -12,6 +12,20 @@ import type { CreatorSettings } from "./buildStudioModel";
 import { StudioIcon } from "./StudioIcon";
 import { versionTitle } from "./BuildVersionTargets";
 import { agcSummary } from "./BuildMaterials";
+import { samePath } from "../../../shared/platformPaths.js";
+
+const sameProject = (left: string, right: string | undefined) =>
+  !!right &&
+  samePath(
+    left,
+    right,
+    left.includes("\\") ||
+      right.includes("\\") ||
+      /^[A-Za-z]:/.test(left.trim()) ||
+      /^[A-Za-z]:/.test(right.trim())
+      ? "win32"
+      : "darwin",
+  );
 
 export function AutomaticBuildSettings({
   settings,
@@ -163,7 +177,7 @@ export function AutomaticProjectEditor({
                 ...(source === "existing"
                   ? {
                       projectPath: path.trim(),
-                      ...(path.trim() === projectPath &&
+                      ...(sameProject(path.trim(), projectPath) &&
                         creationReceiptId && { creationReceiptId }),
                     }
                   : source === "default"

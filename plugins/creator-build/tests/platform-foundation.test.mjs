@@ -109,6 +109,14 @@ test('cross-platform path, installation, URL and sort rules hold on both win32 a
     sameFileUrl('file:///Applications/Creator.app/sub.html', 'file:///Applications/Creator.app/sub.html?x=1#y', 'darwin'),
     true,
   );
+  assert.equal(
+    sameFileUrl('file:///fixture/sub.html', 'file:///fixture/sub.html?x=1#y', 'win32'),
+    true,
+  );
+  assert.equal(
+    sameFileUrl('file:///C:/fixture/sub.html', 'file:///fixture/sub.html', 'win32'),
+    false,
+  );
 
   const winPaths = ['a\\b.js', 'a2\\c.js', 'a/a.js'];
   const posixPaths = winPaths.map(toPosixRelativePath);

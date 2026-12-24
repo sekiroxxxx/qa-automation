@@ -1,9 +1,10 @@
-import { lstat, mkdir, mkdtemp, readFile, rename, rm } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp } from 'node:fs/promises';
 import { join } from 'node:path';
+import { commitDirectory, readJsonFile, safeRemove } from '../../shared/json.mjs';
 import digest from '../core/content-digest.js';
 
 const { contentDigest } = digest;
-const read = async path => JSON.parse(await readFile(path, 'utf8'));
+const read = path => readJsonFile(path);
 
 // An exclusive request index fences duplicates, including ones from another
 // plugin instance. Publication of the task directory is the commit point.
@@ -42,9 +43,9 @@ export function createAdmissionStore({ dataDirectory, outputDirectory }, pluginI
             check();
             await claim({ ...ref, taskId: task.id, digest: contentDigest(receipt) });
             check();
-            await rename(staging, join(outputDirectory, task.id));
+            await commitDirectory(staging, join(outputDirectory, task.id));
         } catch (error) {
-            await rm(staging, { recursive: true, force: true }).catch(() => {});
+            await safeRemove(staging, { recursive: true }).catch(() => {});
             throw error;
         }
     }

@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { basename, resolve } from 'node:path';
 import { test } from 'node:test';
 import { CreatorSessions } from '../executor/session.mjs';
 import { SessionRegistry } from '../executor/session-registry.mjs';
 import { createCreatorApplication } from '../executor/application/creator-application.mjs';
 
-const target = name => ({ launchMode: 'direct', version: '3.8.8', creatorPath: '/Creator.app', projectPath: '/' + name });
+const p = name => resolve('/' + name);
+const label = file => '/' + basename(file);
+const target = name => ({ launchMode: 'direct', version: '3.8.8', creatorPath: resolve('/Creator.app'), projectPath: p(name) });
 const batch = (...ids) => ({ requestId: 'start', previewId: 'preview', taskId: 'run',
     targets: ids.map(targetItemId => ({ targetItemId, target: target(targetItemId) })) });
 const item = (targetItemId, options = {}) => ({ draftId: 'main', targetItemId, bindingRev: 1,
@@ -22,15 +25,15 @@ function windowFor(input, calls = [], pid = 11) {
         status, version: input.version, project: input.projectPath,
         async connect() { if (state === 'closed' || state === 'handed-off') throw new Error(state); state = 'connected'; },
         async disconnect() { if (state === 'connected') state = 'disconnected'; return status(); },
-        async close() { calls.push('close ' + input.projectPath); state = 'closed'; return status(); },
-        async handoff() { calls.push('handoff ' + input.projectPath); state = 'handed-off'; return status(); },
+        async close() { calls.push('close ' + label(input.projectPath)); state = 'closed'; return status(); },
+        async handoff() { calls.push('handoff ' + label(input.projectPath)); state = 'handed-off'; return status(); },
     };
 }
 
 function fixture(inspectPreparationWindow) {
     const calls = [];
     const sessions = new CreatorSessions({
-        async direct(input) { calls.push('open ' + input.projectPath); return windowFor(input, calls); },
+        async direct(input) { calls.push('open ' + label(input.projectPath)); return windowFor(input, calls); },
         async assertIdle() {}, inspectPreparationWindow,
     });
     async function prepare(input) {
@@ -62,7 +65,7 @@ test('registration is atomic, replay-safe and independent of a mutable draft', (
         ({ targetItemId, referenceId: usageId, state: 'registered' })));
     rows[1].target.projectPath = '/other';
     request.targets[1].target = target('C');
-    assert.equal(registry.queryTaskTarget(key).target.projectPath, '/B');
+    assert.equal(registry.queryTaskTarget(key).target.projectPath, p('B'));
     assert.throws(() => registry.registerTaskTargets(request), /不同/);
     assert.throws(() => registry.registerTaskTargets({ ...batch('A', 'B'), requestId: 'other' }), /不同/);
     assert.throws(() => registry.registerTaskTargets({ ...batch('A', 'B'), previewId: 'later' }), /不同/);
@@ -285,7 +288,7 @@ test('a management receipt is scoped to one target binding and never becomes a s
     const registry = new SessionRegistry();
     const a = item('A');
     const old = windowFor(a.target);
-    old.status = () => ({ state: 'blocked', pid: 11, processState: 'running', projectPath: '/A' });
+    old.status = () => ({ state: 'blocked', pid: 11, processState: 'running', projectPath: p('A') });
     registry.beginPreparation(a);
     assert.equal(registry.completeInstance(a, old), undefined);
     registry.completePreparation(a);

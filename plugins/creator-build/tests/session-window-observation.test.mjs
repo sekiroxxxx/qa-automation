@@ -400,7 +400,7 @@ for (const mode of ['text', 'number', 'extra-input', 'manual-before', 'manual-af
             let report;
             await life.run('op', async () => {
                 report = await observeBuilder({
-                    host: { version: '3.8.8', projectPath: dir, os: 'darwin', builderUiVersion: '1', builderWebVersion: '1' },
+                    host: { version: '3.8.8', projectPath: dir, os: process.platform, builderUiVersion: '1', builderWebVersion: '1' },
                     view: { root }, guardInteraction: check,
                     selections: [{ platform, steps: [checkbox ? { purpose: 'md5', target: false } : { purpose: 'name', target }] }],
                     builder: { getSupportedPlatforms: () => [platform.platformId],

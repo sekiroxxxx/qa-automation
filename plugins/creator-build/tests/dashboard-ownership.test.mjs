@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, realpath, rm, mkdir, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
-import { dashboardOwnership, dashboardWitness } from '../connectors/launcher/dashboard-ownership.mjs';
+import { dashboardOwnership, dashboardReceipt, dashboardWitness } from '../connectors/launcher/dashboard-ownership.mjs';
 import { dashboardDriver } from '../connectors/launcher/dashboard.mjs';
 import { CreatorSessions } from '../executor/session.mjs';
 import { projectIdentity } from '../connectors/launcher/project.mjs';
@@ -274,3 +274,41 @@ for (const scenario of ['takeover', 'already exited', 'replaced PID', 'ordinary 
         await next.retire();
     });
 }
+
+test('upgrade reads pre-existing shared receipt and pending record written under the legacy installation key', async t => {
+    const { createHash } = await import('node:crypto');
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'dashboard-upgrade-')));
+    t.after(() => rm(root, { force: true, recursive: true }));
+    const executable = join(root, 'CocosDashboard.app', 'Contents', 'MacOS', 'CocosDashboard');
+    const app = { appPath: join(root, 'CocosDashboard.app'), resourcesPath: root, executable, version: '2.2.2' };
+    const owner = { pid: 99, startedAt: 'legacy-owner', command: executable };
+    const state = { rows: [owner] };
+    const host = {
+        processes: () => state.rows,
+        isExecutable: row => row.command === app.executable || row.command.startsWith(app.executable + ' '),
+        ownedProcess: proc => state.rows.find(p => p.pid === proc.pid && p.command === proc.command && p.startedAt === proc.startedAt),
+    };
+    const digest = value => createHash('sha256').update(value).digest('hex');
+    const legacyHash = digest(app.executable.normalize().toLowerCase());
+    const sharedDir = join(homedir(), '.creator-build', 'dashboard-operations', legacyHash);
+    t.after(() => rm(sharedDir, { force: true, recursive: true }));
+    await mkdir(sharedDir, { recursive: true, mode: 0o700 });
+    const settled = { id: 'settled-1', stage: 'project-create', target: { name: 'Demo' }, receipt: { created: true } };
+    const pending = { id: 'pending-1', stage: 'register', target: { version: '3.8.8', appPath: '/Creator.app' } };
+    await writeFile(join(sharedDir, digest(settled.id) + '.receipt.json'), JSON.stringify({
+        appPath: app.appPath, version: app.version, owner: { pid: owner.pid, startedAt: owner.startedAt }, last: settled,
+    }));
+    await writeFile(join(sharedDir, 'current.json'), JSON.stringify({
+        appPath: app.appPath, version: app.version, owner: { pid: owner.pid, startedAt: owner.startedAt }, pending,
+    }));
+    assert.deepEqual(await dashboardReceipt(app, settled.id), settled);
+    const session = await dashboardOwnership(app, root, host);
+    t.after(() => session.release());
+    assert.deepEqual(session.pending, pending);
+    await assert.rejects(session.intent('register', 'new-op', pending.target), /待核对/);
+    await session.complete({ ready: true });
+    await session.release();
+    const again = await dashboardOwnership(app, root, host);
+    t.after(() => again.release());
+    await assert.rejects(again.intent('project-create', settled.id, settled.target), /已有回执/);
+});

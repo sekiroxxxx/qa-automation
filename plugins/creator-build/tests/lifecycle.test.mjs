@@ -466,7 +466,7 @@ for (const mode of ['native-then-api', 'native-then-timeout', 'native-then-api-f
             return { filter() { return this; }, first() { return this; }, async waitFor() {},
                 allTextContents: () => [], evaluateAll: () => [], count: () => Number(selector.startsWith('.platform-card,')) };
         } };
-        const report = await observeBuilder({ host: { version: target.version, projectPath, os: 'darwin',
+        const report = await observeBuilder({ host: { version: target.version, projectPath, os: process.platform,
             builderUiVersion: '1', builderWebVersion: '1' }, view: { root },
             selections: [{ platform: { categoryId: 'native', platformId: 'web-desktop' }, steps: [] }], build: {}, run: { id: 'queue' },
             builder: { getSupportedPlatforms: () => ['web-desktop'] },
