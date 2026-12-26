@@ -439,6 +439,11 @@ export async function createPlugin(context: PluginContext): Promise<AutomationPl
         executionMode: request.target.mode,
       });
       const plan = previewExecutionGroups(request, platforms, definitions, native, grouped?.memberReasons ?? new Map());
+      const disposition = !plan.canStart || !plan.plannedSubmissions
+        ? ""
+        : plan.groups.length > 1
+          ? "各组之间恢复初始配置，正常结束后保留最后一组设置。"
+          : "正常结束后保留本次构建设置。";
       const preview: TaskPreview = {
         id: native.id,
         requestId: request.requestId,
@@ -449,7 +454,7 @@ export async function createPlugin(context: PluginContext): Promise<AutomationPl
         groups: grouped ? plan.groups : undefined,
         reason: !plan.canStart && plan.groups.some((g) => g.status !== "ready")
           ? "所选组合未全部就绪；请核对原因、调整范围后重新预览。"
-          : "离线计划已生成；运行时将核对实际目标和控件。" + native.reason,
+          : "离线计划已生成。运行时将核对实际目标和控件。" + native.reason + disposition,
       };
       const caseSnapshots = grouped
         ? [...new Set(collectionMembers(request.collection).map((m) => m.caseId))].flatMap(

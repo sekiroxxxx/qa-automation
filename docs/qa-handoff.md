@@ -32,7 +32,7 @@ PinK 使用独立 CLI。拿到源码从[构建和调试](../plugins/pink-build/R
 
 1. **交付者**保留原始请求副本、代码提交或分发包标识、系统与 PinK 版本、隔离工程初态、引擎、目标字段及预期。记录本次 `run` 的任务号和输出目录。原件留在受控位置，分享副本先移除私人路径、凭据及无关日志。
 2. **接手者**在自己的可丢弃工程上复原初态，替换本机路径，换新请求编号。先故意填错版本，预览应拒绝。恢复正确版本后，按示例先检查配置，再单独确认是否运行构建。原任务关联或收尾不明时先核对原回执，暂停复跑。
-3. **对照两轮**的 `record.json`，逐项核对请求、平台、字段检查、恢复和组内原生任务。Web 桌面双字段构建应只提交一次。原生成功但缺少同一任务的成功卡片，或配置未恢复，都不能判为通过。按 `artifacts` 定位原始证据并记录差异。保留失败轮次，另列未验证的产物内容及另一宿主平台。
+3. **对照两轮**的 `record.json`，逐项核对请求、平台、字段检查、恢复和组内原生任务。Web 桌面双字段构建应只提交一次，正常完成后保留调试关闭、MD5 缓存开启。缺少同一任务的成功卡片，或预览要求的恢复未完成，都不能判为通过。按 `artifacts` 定位原始证据并记录差异。保留失败轮次，另列未验证的产物内容及另一宿主平台。
 
 交接演练要求接手者能从示例独立改变一个字段预期，并说明哪个反例会失败。只完成离线预览时记录为离线验证，另行保留真实操作、任务回执和收尾证据。
 
@@ -73,7 +73,7 @@ PinK 使用独立 CLI。拿到源码从[构建和调试](../plugins/pink-build/R
 
 | 需要核对的行为 | 依据和复验方法 |
 | --- | --- |
-| 保留配置与恢复初态 | [原始规则及适用范围](https://github.com/sekiroxxxx/qa-automation/blob/d7c3a4d2738f134a587a3d806d5901cc6159c05c/docs/pink-build-case-input-contract.md#L304-L312)。历史普通构建保留配置。当前配置检查与显式编组构建需要恢复，按本轮预览核对。复验同平台多组时记录初态，重点检查后一组省略的字段是否沿用了前组改动。 |
+| 保留配置与恢复初态 | [原始规则及适用范围](https://github.com/sekiroxxxx/qa-automation/blob/d7c3a4d2738f134a587a3d806d5901cc6159c05c/docs/pink-build-case-input-contract.md#L304-L312)。配置检查与明确要求恢复的用例仍恢复。普通构建在组间恢复初态，正常完成后保留最后一组设置。按[双向对照](../plugins/pink-build/USAGE.md#核对组间恢复)复验同平台多组，确认后一组省略的字段没有沿用前组改动。旧报告以当时确认的计划为准。 |
 | 字段联动与判断依据 | 对照[组合设计](https://github.com/sekiroxxxx/qa-automation/blob/b9254b7dc5059c56731c5aa8b034439bb8a2f9b7/docs/pink-build-combination-design.md)。旧组合目录中以 `resources/app/` 开头的来源相对于对应版本的 PinK 安装内容。换版本要重新核对字段和产品实际行为。 |
 | 连续提交、失败与取消 | [B05、B07、B09 原始预期](https://github.com/sekiroxxxx/qa-automation/blob/b9254b7dc5059c56731c5aa8b034439bb8a2f9b7/docs/pink-regression-cases.md)。分别核对任务归属、故障修复后重跑、取消后再执行。提交未决时先核对原任务，禁止自动重试。参考[调度反例](../plugins/pink-build/executor/build-step-scheduling.test.ts)。 |
 | 旧工程和输入材料 | [P04、B02/B03、B07、R08 材料与原件清单](https://github.com/sekiroxxxx/qa-automation/tree/b9254b7dc5059c56731c5aa8b034439bb8a2f9b7/materials/initial-gaps-2026-10-16)。取回后使用独立副本，先核对文件身份与预期初态。材料存在本身不能证明用例通过。 |

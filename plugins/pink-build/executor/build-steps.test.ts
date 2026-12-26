@@ -22,6 +22,7 @@ import type { CaseValue } from "./finalized-cases.js";
 import { valueHash } from "./plan-integrity.js";
 import type { Task } from "./common.js";
 import { submitBuild, waitBuild } from "./build-operations.js";
+import { restorationSummary, stepsSettled } from "./configuration-run-session.js";
 import { ExecutionStop } from "./execution-stop.js";
 import {
   buildRunProgress,
@@ -335,7 +336,7 @@ test("v2 JSON changes lifecycle and configuration order; real shared operations 
   assert.equal(rb.cases[0].tasks?.[0].taskId, "task-1");
 });
 
-test("Web Desktop example: CLI plans drive two field checks, one build and verified restoration", async (t) => {
+test("Web Desktop example: CLI restores configuration checks and keeps the ordinary build settings", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "pink-web-example-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const project = join(root, "project");
@@ -355,50 +356,47 @@ test("Web Desktop example: CLI plans drive two field checks, one build and verif
   assert.equal(request.target.mode, "build");
   assert.deepEqual(request.target.platforms, ["web-desktop"]);
   const cli = fileURLToPath(new URL("../cli/index.js", import.meta.url));
-  function controls() {
-    const f = fixture("normal", "web-desktop");
+  function controls(mode: "normal" | "restore-failure" | "ambiguous" = "normal") {
+    const f = fixture(mode, "web-desktop");
     f.port.ready = async () => {};
     Object.assign(f.initial, { debug: true, md5Cache: false });
     Object.assign(f.values, f.initial);
     return f;
   }
-  for (const mode of ["configuration", "build"]) {
-    const building = mode === "build";
-    request.target = {
-      ...request.target,
-      executable: root,
-      projectPath: project,
-      version: "fixture",
-      mode,
-    };
-    const file = join(root, mode + ".json");
+  request.target = {
+    ...request.target,
+    executable: root,
+    projectPath: project,
+    version: "fixture",
+  };
+  async function preview(name: string) {
+    const file = join(root, name + ".json");
     await writeFile(file, JSON.stringify(request));
     const { stdout } = await promisify(execFile)(process.execPath, [cli, "preview", file, root]);
     const plan = previewSchema.parse(JSON.parse(stdout));
     assert.equal(plan.canStart, true);
+    const dir = join(root, "pink-build", plan.id);
+    return { plan, dir, input: await loadConfigurationSteps(join(dir, "cases.json")) };
+  }
+  for (const mode of ["configuration", "build"]) {
+    const building = mode === "build";
+    request.target.mode = mode;
+    const { plan, dir, input } = await preview(mode);
     assert.equal(plan.groups?.length, 1);
     assert.equal(plan.expectedItems?.length, 2);
     assert.equal(plan.plannedSubmissions, building ? 1 : 0);
+    assert.equal(plan.reason.includes("保留本次构建设置"), building);
     for (const item of plan.expectedItems!) {
       assert.equal(item.groupId, plan.groups[0].groupId);
       assert.deepEqual(
         item.verification?.checks.filter((c) => c.required).map((c) => c.id),
         building
-          ? [
-              "readback",
-              "task-submission",
-              "task-terminal",
-              "native-build",
-              "success-card",
-              "restore",
-            ]
+          ? ["readback", "task-submission", "task-terminal", "native-build", "success-card"]
           : ["readback", "restore"],
       );
       assert.deepEqual(item.verification?.uncovered, building ? ["构建产物内容"] : undefined);
     }
     // Execute the CLI's exact steps against simulated controls starting at the opposite values.
-    const dir = join(root, "pink-build", plan.id);
-    const input = await loadConfigurationSteps(join(dir, "cases.json"));
     const f = controls();
     const result = await runConfigurationSteps(input, f.env);
     assert.equal(result.outcome, "passed", JSON.stringify(result.cases[0].failure));
@@ -406,8 +404,10 @@ test("Web Desktop example: CLI plans drive two field checks, one build and verif
     assert.ok(f.events.includes("set:md5Cache:true"));
     assert.equal(f.clicks(), building ? 1 : 0);
     assert.equal(result.buildSubmitted, building);
-    assert.equal(result.cases[0].restoration, "passed");
-    assert.deepEqual(f.values, f.initial);
+    assert.equal(result.cases[0].restoration, building ? "not-required" : "passed");
+    assert.equal(restorationSummary(result.cases), building ? undefined : true);
+    const finalValues = building ? { ...f.initial, debug: false, md5Cache: true } : f.initial;
+    assert.deepEqual(f.values, finalValues);
 
     const { cases }: { cases: CaseDefinition[] } = JSON.parse(
       await readFile(join(dir, "request.json"), "utf8"),
@@ -432,9 +432,11 @@ test("Web Desktop example: CLI plans drive two field checks, one build and verif
     );
 
     // Even a successful progress summary cannot supply missing evidence.
-    const missingRestore = structuredClone(result.cases);
-    missingRestore[0].restoration = "not-recorded";
-    assert.equal(projectResults(result, missingRestore).groups[0].status, "unknown");
+    for (const state of ["not-recorded", "unsafe", building ? "passed" : "not-required"] as const) {
+      const damaged = structuredClone(result.cases);
+      damaged[0].restoration = state;
+      assert.equal(projectResults(result, damaged).groups[0].status, "unknown", state);
+    }
     if (building) {
       const damaged = structuredClone(result.cases);
       const success = damaged[0].steps.find((step) => step.stepId === "success")!;
@@ -452,7 +454,7 @@ test("Web Desktop example: CLI plans drive two field checks, one build and verif
       const mismatch = await runConfigurationSteps(input, wrong.env);
       assert.equal(mismatch.outcome, "failed");
       assert.equal(wrong.clicks(), 1);
-      assert.deepEqual(wrong.values, wrong.initial);
+      assert.deepEqual(wrong.values, finalValues);
       const failed = projectResults(mismatch);
       assert.equal(failed.groups[0].status, "failed");
       const md5 = failed.items.find((item) => item.caseId === "field.md5Cache")!;
@@ -460,6 +462,81 @@ test("Web Desktop example: CLI plans drive two field checks, one build and verif
       assert.equal(md5.checks.find((c) => c.id === "task-submission")?.status, "passed");
       assert.equal(md5.checks.find((c) => c.id === "task-terminal")?.status, "failed");
     }
+  }
+
+  // Drive the actual generated plans through the scheduler. Each group edits
+  // just one field so a leaked value is visible in the next native task.
+  const [debug, md5] = request.collection.groups![0].members;
+  debug.parameters.value = true;
+  const groups = [debug, md5].map((member) => ({
+    groupId: member.instanceId,
+    title: member.caseId,
+    members: [member],
+  }));
+  request.target.mode = "build";
+  for (const order of [groups, [...groups].reverse()]) {
+    request.collection.groups = order;
+    const { plan, input } = await preview("two-" + order[0].groupId);
+    assert.equal(plan.plannedSubmissions, 2);
+    assert.deepEqual(
+      plan.expectedItems!.map((item) =>
+        item.verification!.checks.some((check) => check.required && check.id === "restore"),
+      ),
+      [true, false],
+    );
+    const f = controls();
+    Object.assign(f.values, { debug: false, md5Cache: false });
+    const result = await runConfigurationSteps(input, f.env);
+    assert.equal(result.outcome, "passed", JSON.stringify(result.cases.map((c) => c.failure)));
+    assert.deepEqual(
+      result.cases.map((c) => c.restoration),
+      ["passed", "not-required"],
+    );
+    assert.equal(restorationSummary(result.cases), undefined);
+    assert.equal(stepsSettled(result), true);
+    // No recovery record on the last group: a collected task closes the page.
+    // Only the first group reopens it for restoration.
+    assert.equal(f.events.filter((e) => e === "open").length, 3);
+    assert.ok(
+      result.cases[1].steps
+        .filter((step) => step.trigger === "cleanup")
+        .every((step) => step.outcome === "skipped" && !step.startedAt),
+    );
+    const expected = order.map((g) => (g.members[0] === debug ? [true, false] : [false, true]));
+    assert.deepEqual(
+      f.tasks.map((t) => [t.caseOptions!.debug, t.caseOptions!.md5Cache]),
+      expected,
+    );
+    assert.deepEqual([f.values.debug, f.values.md5Cache], expected[1]);
+    for (const mode of ["restore-failure", "ambiguous"] as const) {
+      const blocked = controls(mode);
+      Object.assign(blocked.values, { debug: false, md5Cache: false });
+      const stopped = await runConfigurationSteps(input, blocked.env);
+      assert.equal(blocked.clicks(), 1);
+      assert.equal(stepsSettled(stopped), false);
+      assert.equal(restorationSummary(stopped.cases), false);
+      assert.equal(stopped.cases[1].outcome, "skipped");
+      assert.equal(stopped.cases[0].restoration, mode === "ambiguous" ? "unsafe" : "failed");
+    }
+  }
+  request.collection.cases = [debug];
+  delete request.collection.groups;
+  const flat = await preview("flat-debug");
+  request.collection.cases = [];
+  request.collection.groups = [groups[0]];
+  const single = await preview("single-debug");
+  assert.deepEqual(
+    flat.plan.expectedItems![0].verification,
+    single.plan.expectedItems![0].verification,
+  );
+  for (const { input } of [flat, single]) {
+    const f = controls();
+    f.values.debug = false;
+    const result = await runConfigurationSteps(input, f.env);
+    assert.equal(result.outcome, "passed");
+    assert.equal(result.cases[0].restoration, "not-required");
+    assert.equal(f.values.debug, true);
+    assert.equal(f.clicks(), 1);
   }
 });
 

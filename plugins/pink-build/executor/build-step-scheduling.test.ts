@@ -346,10 +346,16 @@ test("named groups settle before the next one and keep field failures and task e
     cases: doc.cases.map((c) => ({
       caseId: c.caseId,
       status: "ready",
-      operations: ["build.submit"],
+      operations: [...c.steps, ...c.finally].map((step) => step.op),
     })),
   };
   const preview = previewExecutionGroups(request, ["web-desktop"], definitions, native, new Map());
+  // This authored plan explicitly restores even the last group.
+  assert.ok(
+    preview.expectedItems.every((item) =>
+      item.verification?.checks.some((check) => check.id === "restore" && check.required),
+    ),
+  );
   const progress = buildRunProgress(
     input,
     {

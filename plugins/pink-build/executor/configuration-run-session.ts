@@ -5,6 +5,15 @@ import { configurationErrorDetail } from "./configuration-diagnostics.js";
 import { ExecutionStop } from "./execution-stop.js";
 import type { ConfigurationStepCaseResult } from "./configuration-steps.js";
 
+// A passed intermediate restore says nothing about the project after the
+// last build. Omit the run-wide assertion when a write was left in place.
+export function restorationSummary(cases: readonly ConfigurationStepCaseResult[]) {
+  if (cases.some((c) => c.restoration === "failed" || c.restoration === "unsafe")) return false;
+  if (cases.some((c) => c.restoration !== "passed" && c.steps.some((s) => s.writeAttempted)))
+    return undefined;
+  return cases.some((c) => c.restoration === "passed") ? true : undefined;
+}
+
 /** Handoff depends on effects, not whether the assertions passed. */
 export function stepsSettled(result: {
   cases: ConfigurationStepCaseResult[];

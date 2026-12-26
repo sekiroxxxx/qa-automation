@@ -163,6 +163,7 @@ test("field members compile to one native build submission; preview never launch
     const groupedPreview = await plugin.preview(grouped);
     assert.equal(groupedPreview.canStart, true);
     assert.equal(groupedPreview.plannedSubmissions, 2);
+    assert.match(groupedPreview.reason, /各组之间恢复初始配置.*保留最后一组/);
     assert.deepEqual(
       groupedPreview.groups?.map((g) => [g.groupId, g.title, g.plannedSubmissions]),
       [
@@ -186,7 +187,8 @@ test("field members compile to one native build submission; preview never launch
         )?.value,
         index === 1,
       );
-      assert.ok(entry.finally.some((s: { op: string }) => s.op === "restore"));
+      assert.equal(entry.finally.some((s: { op: string }) => s.op === "restore"), index === 0);
+      assert.equal(entry.steps.some((s: { op: string }) => s.op === "record"), index === 0);
     }
     grouped.collection.groups.reverse();
     const reordered = await plugin.preview(grouped);
@@ -195,6 +197,26 @@ test("field members compile to one native build submission; preview never launch
       [...groupedPreview.expectedItems!.slice(2), ...groupedPreview.expectedItems!.slice(0, 2)].map(
         (item) => item.id,
       ),
+    );
+    for (const plan of [groupedPreview, reordered]) {
+      assert.deepEqual(
+        plan.expectedItems!.map((item) =>
+          item.verification!.checks.some((c) => c.id === "restore"),
+        ),
+        [true, true, false, false],
+      );
+    }
+    const triple = structuredClone(grouped);
+    triple.collection.groups!.push({
+      groupId: "end",
+      title: "末组",
+      members: [{ instanceId: "end-debug", caseId: "field.debug", parameters: { value: true } }],
+    });
+    const three = await plugin.preview(triple);
+    assert.equal(three.plannedSubmissions, 3);
+    assert.deepEqual(
+      three.expectedItems!.map((item) => item.verification!.checks.some((c) => c.id === "restore")),
+      [true, true, true, true, false],
     );
     const groupedUi = structuredClone(grouped);
     groupedUi.target.mode = "configuration";
@@ -215,6 +237,14 @@ test("field members compile to one native build submission; preview never launch
     assert.equal(expanded.canStart, true);
     assert.equal(expanded.plannedSubmissions, 4);
     assert.equal(expanded.resolvedCount, 8);
+    for (const item of expanded.expectedItems!)
+      assert.equal(
+        item.verification?.checks.some((c) => c.id === "restore" && c.required),
+        item.groupId === acrossPlatforms.collection.groups![0].groupId,
+        item.id,
+      );
+    for (const item of groupedUiPreview.expectedItems!)
+      assert.ok(item.verification?.checks.some((c) => c.id === "restore" && c.required));
     assert.ok(expanded.expectedItems?.every((item) => item.verification?.checks.some(
       (check) => check.id === "native-build" && check.required,
     )));
