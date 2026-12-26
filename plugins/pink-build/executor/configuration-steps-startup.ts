@@ -3,7 +3,7 @@ import { createStepBuildPort } from "./build-steps-runtime.js";
 import { ConfigurationOperationError } from "./configuration-context.js";
 import { readFile, realpath, stat, mkdir, writeFile } from "node:fs/promises";
 import { type ExecutionStop, checkExecutionStop } from "./execution-stop.js";
-import { ConfigurationRunSession, stepsSettled } from "./configuration-run-session.js";
+import { ConfigurationRunSession, restorationSummary, stepsSettled } from "./configuration-run-session.js";
 import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 import type { Builder } from "./builder.js";
@@ -762,11 +762,8 @@ export async function runConfigurationStepsFromStartup(
       ["passed", "not-required", "not-recorded"].includes(c.restoration),
     );
     if (v2) {
-      const recorded = cases.filter(
-        (c) => !["not-required", "not-recorded"].includes(c.restoration),
-      );
-      if (recorded.length)
-        data.configurationRestored = recorded.every((c) => c.restoration === "passed");
+      const restored = restorationSummary(cases);
+      if (restored !== undefined) data.configurationRestored = restored;
     }
     if (!v2 && safe && baseline && legacyConfiguration) {
       await legacyConfiguration.context.verify();

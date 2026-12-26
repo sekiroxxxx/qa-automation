@@ -22,6 +22,13 @@ type Member = NonNullable<TaskRequest["collection"]["groups"]>[number]["members"
 type Group = NonNullable<TaskRequest["collection"]["groups"]>[number];
 type TargetUnit = { caseId: string; platform: string; group?: Group };
 
+// Every group expands to all selected platforms. Restore between user
+// groups, never between scheduler batches within the final group.
+function needsRestoration(request: TaskRequest, groupId?: string) {
+  return request.target.mode === "configuration" ||
+    (groupId !== undefined && groupId !== request.collection.groups?.at(-1)?.groupId);
+}
+
 function units(request: TaskRequest, platforms: string[]): TargetUnit[] {
   if (!request.collection.groups)
     return platforms.map((platform) => ({ caseId: "collection." + platform, platform }));
@@ -111,7 +118,7 @@ export function compileExecutionGroups(
           mode,
           values,
           targets,
-          restoreAfterBuild: true,
+          restoreAfterBuild: needsRestoration(request, group.groupId),
         }).cases;
         const nativeCase = { ...compiled, caseId, executionGroupId: group.groupId };
         // A malformed or contradictory combination must become this group's diagnostic,
@@ -163,7 +170,7 @@ export function compileExecutionGroups(
 
 // Field observations deliberately omit private values. Freeze the comparison
 // the executor must perform and report its boolean verdict, never the input.
-function verificationFor(request: TaskRequest): Verification {
+function verificationFor(request: TaskRequest, restore: boolean): Verification {
   const checks: Verification["checks"] = [
     { id: "readback", title: "配置回读", required: true, expected: true },
   ];
@@ -174,7 +181,7 @@ function verificationFor(request: TaskRequest): Verification {
       { id: "native-build", title: "原生构建", required: true, expected: "success" },
       { id: "success-card", title: "本次构建成功卡片", required: true, expected: true },
     );
-  if (request.collection.groups || request.target.mode === "configuration")
+  if (restore)
     checks.push({ id: "restore", title: "配置恢复", required: true, expected: "passed" });
   return request.target.mode === "build" ? { checks, uncovered: ["构建产物内容"] } : { checks };
 }
@@ -222,12 +229,18 @@ export function previewExecutionGroups(
     };
   });
   const byGroup = new Map(groups.map((group) => [group.groupId, group]));
+  const expectedItems: NonNullable<TaskPreview["expectedItems"]> = [];
   const items: TaskPreview["items"] = targets.flatMap((unit) =>
     (unit.group?.members ?? request.collection.cases).map((member) => {
       const definition = definitions.get(member.caseId);
       const item = itemIdentity(unit, member, definition);
       const group = unit.group && byGroup.get(unit.group.groupId);
       const row = byCase.get(unit.caseId);
+      if (!group || group.status === "ready") {
+        // The native plan may explicitly request cleanup even on a final build.
+        const restore = needsRestoration(request, item.groupId) || row?.operations.includes("restore") === true;
+        expectedItems.push({ ...item, verification: verificationFor(request, restore) });
+      }
       const reason =
         memberReasons.get(item.id) ||
         row?.gaps?.map((gap) => gap.reason).join("；") ||
@@ -242,15 +255,11 @@ export function previewExecutionGroups(
     }),
   );
   const canStart = native.canStart && groups.every((group) => group.status === "ready");
-  const verification = verificationFor(request);
   return {
     groups,
     items,
     canStart,
-    expectedItems: items.filter((item) => !item.groupId || byGroup.get(item.groupId)?.status === "ready")
-      .map(({ id, title, instanceId, groupId, platformId }) => ({
-        id, title, instanceId, ...(groupId && { groupId }), platformId, verification,
-      })),
+    expectedItems,
     selectedCount: request.collection.groups?.reduce(
       (count, group) => count + group.members.length,
       0,
@@ -385,7 +394,11 @@ export function projectExecutionGroups(
       });
       const planned = plan?.platformId === item.platformId &&
         plan.instanceId === item.instanceId && plan.groupId === item.groupId;
+      // Follow the frozen plan, including older builds that required restoration
+      // on every group. Unconfirmed cleanup is never an intentional keep.
+      const restore = plan?.verification?.checks.some((c) => c.required && c.id === "restore");
       const verified = verifiedUnit && planned &&
+        raw.restoration === (restore ? "passed" : "not-required") &&
         plan.verification?.checks.every((check) => {
           if (!check.required) return true;
           const results = checks.filter((result) => result.id === check.id);

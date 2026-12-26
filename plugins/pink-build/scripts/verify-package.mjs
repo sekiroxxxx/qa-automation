@@ -82,7 +82,7 @@ export async function verifyPackage(root) {
       assert.ok(plan.canStart && plan.items.every((item) => item.status === "ready"), name);
       assert.equal(plan.plannedSubmissions, mode === "build" ? 1 : 0, name);
       assert.equal(plan.expectedItems.length, Object.keys(fields).length, name);
-      const checks = ["readback", "restore"];
+      const checks = ["readback"];
       if (mode === "build") {
         assert.equal(plan.groups.length, 1, name);
         checks.push("task-submission", "task-terminal", "native-build", "success-card");
@@ -90,11 +90,18 @@ export async function verifyPackage(root) {
       for (const item of plan.expectedItems) {
         assert.equal(item.platformId, "web-desktop", name);
         const required = item.verification.checks.filter((c) => c.required).map((c) => c.id);
+        assert.equal(required.includes("restore"), mode === "configuration", name);
         for (const id of checks) assert.ok(required.includes(id), `${name} 缺少检查 ${id}`);
       }
       const native = await json(join(cwd, "pink-build", plan.id, "preview.json"));
       assert.equal(native.runtimeVerified, false);
       assert.equal(native.buildSubmitted, false);
+      assert.equal(native.steps.cases.length, 1, name);
+      assert.equal(
+        native.steps.cases[0].finally.some((step) => step.op === "restore"),
+        mode === "configuration",
+        name,
+      );
       const steps = native.steps.cases.flatMap((entry) => entry.steps);
       for (const [key, value] of Object.entries(fields))
         assert.equal(steps.find((s) => s.op === "set" && s.field === key)?.value, value, name);
