@@ -13,7 +13,7 @@ mock.module(new URL('../executor/adapters/creator3/session.mjs', import.meta.url
                 await onPanelOpen();
                 session.openPanel();
             }
-            return {};
+            return { host: { version: session.version, projectPath: session.project }, builder: {} };
         },
         readCreator3QueueWhenReady: async () => assert.fail('No live queue is needed for the mocked observation'),
     },
@@ -109,6 +109,59 @@ test('Builder evidence does not override missing ownership, risk, unreadable ins
     }
     await assert.rejects(assertInteractive({ ...session, version: '2.4.15', inspectWindow: () => ({ ...evidence, loginPending: true }) }), /无法确认原窗口/);
     await assert.rejects(assertInteractive({ ...session, inspectWindow() { throw new Error('read failed'); } }), /无法确认原窗口/);
+});
+
+test('only a successful explicit re-read after a Builder change restores execution eligibility', async () => {
+    const { prepareCases, createCaseExecution } = await import('../executor/index.mjs');
+    const platform = { categoryId: 'native', platformId: 'web-desktop' };
+    const history = { automationOwned: true, humanEditing: true, loginPending: false, safeToClose: false,
+        reasons: ['input-observed'], builderEdits: 3 };
+    let evidence = history, opened = 0, action;
+    const session = { version: '3.8.8', project: '/fixture/project', inspectWindow: () => evidence,
+        status: () => ({ state: 'connected' }), openPanel() { opened++; } };
+    const read = () => prepareCases(session, { platformId: platform.platformId });
+    observe = async ({ guardInteraction }) => {
+        await guardInteraction();
+        await action?.(guardInteraction);
+        return { status: 'passed', buildSubmitted: false, tasks: { unchanged: true }, restoration: { status: 'passed' },
+            platforms: [{ id: platform.platformId, categoryId: 'native', status: 'read', editableFields: [] }] };
+    };
+    for (const reason of ['modal-visible', 'modified', 'frame-unreadable', 'document-loading']) {
+        evidence = { ...history, reasons: [...history.reasons, reason] };
+        await assert.rejects(read(), /无法确认原窗口/);
+    }
+    evidence = { ...history, loginPending: true };
+    await assert.rejects(read(), /登录/);
+    assert.equal(opened, 0);
+    evidence = history;
+    assert.equal((await read()).status, 'passed');
+    action = async guard => { evidence = { ...history, builderEdits: 4 }; await guard(); };
+    await assert.rejects(read(), /Builder/);
+    action = guard => guard('configuration');
+    await assert.rejects(read(), /无法确认原窗口/);
+    action = undefined;
+    const execute = createCaseExecution({ cases: [{ platform, steps: [], useCurrentConfiguration: true }] });
+    await assert.rejects(execute(session), /Builder/);
+    assert.equal((await read()).status, 'passed');
+    assert.equal((await execute(session)).status, 'passed');
+    evidence = { ...history, builderEdits: 6 };
+    await assert.rejects(execute(session), /Builder/);
+    const previous = observe;
+    let holdReason = 'unconfirmed';
+    observe = async input => {
+        const report = await previous(input);
+        if (!input.selections) {
+            report.status = 'partial';
+            report.holdReason = holdReason;
+            report.platforms.push({ id: 'other', status: 'unavailable' });
+        }
+        return report;
+    };
+    assert.equal((await read()).status, 'partial');
+    await assert.rejects(execute(session), /Builder/);
+    holdReason = undefined;
+    assert.equal((await read()).status, 'partial');
+    assert.equal((await execute(session)).status, 'passed');
 });
 
 test('execution validates the target, prepared scope and empty draft before opening Creator', async () => {

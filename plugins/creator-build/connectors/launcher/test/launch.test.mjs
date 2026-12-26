@@ -3,7 +3,9 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import * as nodePath from 'node:path';
 import { test } from 'node:test';
-import { dashboardRequest } from '../dashboard.mjs';
+import { runInNewContext } from 'node:vm';
+import { dashboardDriver, dashboardRequest } from '../dashboard.mjs';
+import { dashboardWitness } from '../dashboard-ownership.mjs';
 import { cdpArgs, deadline, findCdpEndpoint } from '../common.mjs';
 import { observedCreatorPage, pagePath } from '../creator-session.mjs';
 import {
@@ -21,7 +23,7 @@ const appPath = '/test-install/3.8.7/CocosCreator.app';
 const project = '/test-project';
 const editor = { file: appPath, version: '3.8.7', progress: 'finish', state: 'success' };
 
-function withDashboard(t, { editors = [editor], registered = true, open, pathModule = nodePath } = {}) {
+function withDashboard(t, { editors = [editor], registered = true, open, onLookup, pathModule = nodePath } = {}) {
   const trace = [];
   let launchOptions = '--enable-logging';
   const profile = {
@@ -35,8 +37,10 @@ function withDashboard(t, { editors = [editor], registered = true, open, pathMod
       return { callback(fn) {
         if (channel === 'lib-editor:query') fn(null, { creator: editors });
         else if (channel === 'lib-editor:add') { editors.push({ ...editor, file: args[0] }); fn(null, undefined); }
-        else if (channel === 'lib-project:queryAll')
+        else if (channel === 'lib-project:queryAll') {
+          onLookup?.();
           fn(null, registered ? [{ path: '/test-project', version: '3.8.7' }] : []);
+        }
         else if (channel === 'lib-project:add') { registered = true; fn(null, []); }
         else throw new Error('Unexpected IPC ' + channel);
       } };
@@ -57,6 +61,85 @@ function withDashboard(t, { editors = [editor], registered = true, open, pathMod
   });
   return { trace, getLaunchOptions: () => launchOptions };
 }
+
+for (const legacy of [false, true]) test('Dashboard add and reopen after search: ' + (legacy ? 'old document' : 'cold attach'), async t => {
+  let modal = false, lateDialog = false, opened = 0;
+  const events = {};
+  const d = withDashboard(t, { editors: [], open() { opened++; return true; } });
+  const runtime = { require: globalThis.require, Dashboard: globalThis.Dashboard, setTimeout, clearTimeout,
+    document: { querySelectorAll: () => modal ? [{ getClientRects: () => [1] }] : [] },
+    addEventListener: (name, fn) => events[name] = fn };
+  if (legacy) Object.defineProperty(runtime, '__qaDashboardWitness', { value: () => false });
+  const evaluate = (fn, input) => runInNewContext('(' + fn + ')', runtime)(input);
+  const token = 'upgrade', target = { appPath, version: editor.version, token };
+  evaluate(dashboardWitness, { token, install: true });
+  assert.equal(evaluate(dashboardWitness, { token, action: 'close' }), !legacy);
+  events.input({ isTrusted: true });
+  const driver = dashboardDriver({ processes: () => [] }, { evaluate }, { resourcesPath: '/test' }, 1,
+    { token, verify() {}, intent() { if (lateDialog) modal = true; }, complete() {} }, action => {
+      if (!evaluate(dashboardWitness, { token, action })) throw new Error('blocked');
+    });
+  const add = () => driver.serial(() => driver.register(target, Date.now() + 5000));
+  modal = true;
+  await assert.rejects(add(), /blocked/);
+  assert.equal(d.trace.length, 0);
+  modal = false;
+  lateDialog = true;
+  await assert.rejects(add(), /弹窗/);
+  assert.equal(driver.pendingOperation, undefined);
+  assert.equal(d.trace.length, 0);
+  lateDialog = modal = false;
+  assert.equal((await add()).ready, true);
+  assert.equal((await add()).ready, true);
+  assert.equal(d.trace.filter(([name]) => name === 'lib-editor:add').length, 1);
+  assert.equal(opened, 0);
+  assert.equal((await evaluate(dashboardRequest, { ...target, action: 'open', project, portArgs: cdpArgs })).accepted, true);
+  assert.equal(opened, 1);
+  assert.equal(evaluate(dashboardWitness, { token, action: 'close' }), false);
+  assert.equal(evaluate(dashboardWitness, { token: 'stale', action: 'open' }), false);
+});
+
+test('Dashboard launch after input rechecks the target and late dialogs before dispatch', async t => {
+  const editors = [{ ...editor }], events = {}, receipts = [];
+  let modal = false, opens = 0, duringLookup;
+  const d = withDashboard(t, { editors, onLookup: () => duringLookup?.(), open() { opens++; return false; } });
+  const runtime = { require: globalThis.require, Dashboard: globalThis.Dashboard, setTimeout, clearTimeout,
+    document: { querySelectorAll: () => modal ? [{ getClientRects: () => [1] }] : [] },
+    addEventListener: (name, fn) => events[name] = fn };
+  const evaluate = (fn, input) => runInNewContext('(' + fn + ')', runtime)(input);
+  const token = 'owner';
+  assert.equal(evaluate(dashboardWitness, { token, install: true }), true);
+  events.pointerdown({ isTrusted: true });
+  events.input({ isTrusted: true });
+  const control = { token, verify() {}, intent() {}, complete: reply => receipts.push(reply) };
+  const driver = dashboardDriver({ processes: () => [] }, { evaluate }, { resourcesPath: '/test' }, 1, control, action => {
+    if (!evaluate(dashboardWitness, { token, action })) throw new Error('blocked');
+  });
+  const selected = { appPath, version: editor.version };
+  const launch = () => driver.serial(() => driver.launch(selected, { project }, { until: Date.now() + 5000 }));
+  modal = true;
+  await assert.rejects(driver.register(selected, Date.now() + 5000), /blocked/);
+  modal = false;
+  duringLookup = () => { editors[0].upgrading = true; };
+  await assert.rejects(launch(), /未就绪/);
+  editors[0].upgrading = false;
+  duringLookup = () => { modal = true; };
+  await assert.rejects(launch(), /弹窗/);
+  assert.equal(driver.pendingOperation, undefined);
+  assert.equal(opens, 0);
+  assert.equal(receipts.length, 2);
+  modal = false;
+  duringLookup = undefined;
+  await assert.rejects(launch(), /Dashboard 拒绝打开/); // simulated native rejection
+  assert.equal(opens, 1);
+  assert.equal(d.getLaunchOptions(), '--enable-logging');
+  assert.equal(evaluate(dashboardWitness, { token, action: 'close' }), false);
+  duringLookup = () => evaluate(dashboardWitness, { token: 'replacement', install: true });
+  await assert.rejects(launch(), { outcome: 'unknown' });
+  await assert.rejects(launch(), /状态不明/);
+  assert.equal(opens, 1);
+  assert.equal(receipts.length, 3);
+});
 
 test('Dashboard selects the exact install without repeating an existing registration', async t => {
   const d = withDashboard(t);

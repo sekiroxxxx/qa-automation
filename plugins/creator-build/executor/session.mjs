@@ -749,7 +749,7 @@ export class CreatorSessions {
                 // Connection and observation alone don't authorize navigation,
                 // preference changes or a build. Close is checked separately.
                 if (!connectionOnly && this.session.inspectWindow) {
-                    try { await assertInteractive(this.session, signal); }
+                    try { await assertInteractive(this.session, signal, this.lifecycle.current?.kind === 'prepare' ? {} : undefined); }
                     catch (error) {
                         throw Object.assign(error, { outcome: error.outcome === 'stopped' ? 'stopped' : 'blocked', preserve: true });
                     }

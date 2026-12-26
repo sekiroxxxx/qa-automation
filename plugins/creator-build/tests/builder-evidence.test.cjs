@@ -423,6 +423,44 @@ test('Android paths follow the registered package while the program service repo
     }
 });
 
+test('Android user changes between the initial snapshot and either write are never overwritten', async () => {
+    const { configureAndroidTools, readAndroidToolState } = await import('../executor/adapters/creator3/android-tools.mjs');
+    for (const field of ['androidSDK', 'androidNDK']) {
+        const profile = { androidSDK: { path: '/old/sdk' }, androidNDK: { path: '/old/ndk' } };
+        const writes = [];
+        const session = toolEditor(profile, {}, { write(key) {
+            writes.push(key);
+            if (key === 'androidSDK' && field === 'androidNDK') profile.androidNDK = { path: '/manual' };
+        } });
+        const evaluate = session.page.evaluate;
+        session.page.evaluate = (fn, arg) => {
+            if (field === 'androidSDK' && arg?.key === field) profile[field].option = 'manual';
+            return evaluate(fn, arg);
+        };
+        const { items } = await configureAndroidTools(session, {}, { rejected: [], requested: [...sdkRequest.requested,
+            { field: 'ndkPath', preference: 'androidNDK', title: 'NDK', path: '/new/ndk' }] });
+        assert.equal(items[field === 'androidSDK' ? 0 : 1].values.status, 'failed');
+        assert.ok(!writes.includes(field));
+        assert.deepEqual(profile[field], field === 'androidSDK' ? { path: '/old/sdk', option: 'manual' } : { path: '/manual' });
+        assert.deepEqual((await readAndroidToolState(session)).pending, []);
+    }
+});
+
+test('Android no-op NDK reports a concurrent change instead of its old matching path', async () => {
+    const { configureAndroidTools } = await import('../executor/adapters/creator3/android-tools.mjs');
+    const root = require('node:os').tmpdir();
+    const writes = [], profile = { androidNDK: { path: root } };
+    const session = toolEditor(profile, {}, { write(key) {
+        writes.push(key);
+        profile.androidNDK = { path: '/manual' };
+    } });
+    const { items } = await configureAndroidTools(session, {}, { rejected: [], requested: [...sdkRequest.requested,
+        { field: 'ndkPath', preference: 'androidNDK', title: 'NDK', path: root }] });
+    assert.deepEqual(writes, ['androidSDK']);
+    assert.equal(items[1].values.status, 'failed');
+    assert.equal(items[1].values.path, '/manual');
+});
+
 test('missing, ambiguous or changed Android registration cannot redirect a preference write', async () => {
     const { configureAndroidTools, readAndroidToolState } = await import('../executor/adapters/creator3/android-tools.mjs');
     for (const packages of [[], [...toolPackages('program'), ...toolPackages('android')], toolPackages('program')]) {

@@ -62,16 +62,24 @@ export async function inspectAndroidToolPaths(input) {
 async function accessToolProfile(input) {
     const reading = typeof input === 'string';
     const key = reading ? input : input.key;
-    const owners = Editor.Package.getPackages({ enable: true }).filter(pkg => {
+    const owners = () => Editor.Package.getPackages({ enable: true }).filter(pkg => {
         const registration = pkg.info?.contributions?.program;
         // 3.7.2 registers keys directly, newer Android packages use properties.
         const fields = registration?.properties ?? registration;
         return !pkg.invalid && fields && Object.prototype.hasOwnProperty.call(fields, key);
     });
-    const owner = owners.length === 1 && owners[0].name;
+    const registrations = owners();
+    const owner = registrations.length === 1 && registrations[0].name;
     if (owner !== 'program' && owner !== 'android') return null;
     if (!reading) {
         if (owner !== input.owner) return null;
+        // Re-read the whole setting in the owning renderer. A path-only
+        // comparison would overwrite a concurrent edit to a sibling option.
+        let current;
+        try { current = await Editor.Profile.getConfig(owner, key, 'global') ?? null; }
+        catch { return null; }
+        const live = owners();
+        if (live.length !== 1 || live[0].name !== owner || JSON.stringify(current) !== input.expected) return null;
         try { await Editor.Profile.setConfig(owner, key, input.value, 'global'); return {}; }
         catch { return { error: 'Creator 返回工具路径写入失败，请重新查询已保存的设置' }; }
     }
@@ -238,11 +246,10 @@ export async function readAndroidToolState(session, target) {
     return { ...state, profileOwner: profile.owner };
 }
 
-async function writeToolPath(session, connection, tool) {
+async function writeToolPath(session, connection, tool, before) {
     const waiting = () => toolResult(tool, pending.has(tool.field) ? 'unknown' : 'skipped', '',
         'Creator 的上一项工具路径写入待确认');
     if (pending.size) return waiting();
-    const before = await readConfig(connection, tool.preference).catch(() => undefined);
     connection.check();
     if (!before) return toolResult(tool, 'failed', '', '无法确认 Creator 工具路径的配置归属或保存值，未写入');
     const current = before.config;
@@ -253,9 +260,14 @@ async function writeToolPath(session, connection, tool) {
     const unchanged = await sameDirectory(current?.path, tool.path);
     connection.check();
     if (unchanged) {
-        const item = preferenceResult(tool, 'read', before);
+        const live = await readConfig(connection, tool.preference).catch(() => undefined);
+        connection.check();
+        if (!live || live.owner !== before.owner) return toolResult(tool, 'failed', '', '无法核实当前配置归属，未写入');
+        if (live.config?.path !== current.path)
+            return preferenceResult(tool, 'failed', live, '工具路径在配置期间已变化，已保留当前值');
+        const item = preferenceResult(tool, 'read', live);
         item.title += '（读到相同路径，本次未写入）';
-        return { ...item, localPath: before.localPath };
+        return { ...item, localPath: live.localPath };
     }
     if (pending.size) return waiting();
 
@@ -263,7 +275,7 @@ async function writeToolPath(session, connection, tool) {
         expected: tool.path, previous: current?.path ?? '', acknowledged: false };
     pending.set(tool.field, operation);
     const writing = connection.page.evaluate(accessToolProfile,
-        { owner: before.owner, key: tool.preference, value: { ...current, path: tool.path } })
+        { owner: before.owner, key: tool.preference, expected: JSON.stringify(current), value: { ...current, path: tool.path } })
         .then(result => {
             if (result === null) {
                 operation.notIssued = true;
@@ -275,7 +287,7 @@ async function writeToolPath(session, connection, tool) {
         }, () => {});
     await withDeadline(() => writing, deadline(15000), 'android-tools-configuration').catch(() => {});
     connection.check();
-    if (operation.notIssued) return toolResult(tool, 'failed', '', '工具路径的配置归属发生变化，未写入');
+    if (operation.notIssued) return toolResult(tool, 'failed', '', '工具路径的配置归属或原值无法核实，未写入');
     const saved = await readConfig(connection, tool.preference).catch(() => undefined);
     connection.check();
     const confirmed = settle(tool, operation, saved);
@@ -309,6 +321,11 @@ export async function configureAndroidTools(session, input, inspected) {
     connection.check();
     const unresolved = new Map(pending);
     await settlePending(session, input);
+    // Capture both targets before changing either. A user may edit NDK while
+    // the SDK save is awaiting its acknowledgement.
+    const baseline = await Promise.all(requested.map(tool =>
+        readConfig(connection, tool.preference).catch(() => undefined)));
+    connection.check();
     const items = [...rejected];
     for (const [index, field] of requested.entries()) {
         const prior = unresolved.get(field.field);
@@ -319,7 +336,7 @@ export async function configureAndroidTools(session, input, inspected) {
         let item;
         try {
             connection.check();
-            const { localPath, ...result } = await writeToolPath(session, connection, field);
+            const { localPath, ...result } = await writeToolPath(session, connection, field, baseline[index]);
             item = result;
             items.push(item);
             connection.check();

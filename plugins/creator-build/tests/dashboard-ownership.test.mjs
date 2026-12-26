@@ -159,15 +159,33 @@ test('R8/R10: a replacement process cannot provide an old receipt or issue a sec
     await assert.rejects(next.intent('register'), /待核对/);
 });
 
-test('C03/C05: same document survives focus and reconnect, never input or document replacement', () => {
+test('C03/C05: ordinary input permits verified open and registration but never restores close rights', () => {
     const listeners = {};
-    const runtime = { document: { querySelectorAll: () => [] }, addEventListener: (type, fn) => listeners[type] = fn };
-    const probe = install => runInNewContext('(' + dashboardWitness + ')({token:"launch", install:' + install + '})', runtime);
+    let modal = false;
+    const runtime = { document: { querySelectorAll: () => modal ? [{ getClientRects: () => [1] }] : [] },
+        addEventListener: (type, fn) => listeners[type] = fn };
+    const probe = (install, action, token = 'launch') => runInNewContext(
+        '(' + dashboardWitness + ')(' + JSON.stringify({ token, install, action }) + ')', runtime);
     assert.equal(probe(false), false);
+    assert.equal(probe(false, 'open'), false);
     assert.equal(probe(true), true);
     listeners.focus?.({ isTrusted: true });
     assert.equal(probe(false), true);
-    listeners.keydown({ isTrusted: true });
+    modal = true;
+    assert.equal(probe(false, 'open'), false);
+    listeners.pointerdown({ isTrusted: true });
+    modal = false;
+    for (const kind of ['pointerdown', 'keydown', 'input', 'paste', 'drop']) {
+        listeners[kind]({ isTrusted: true });
+        assert.equal(probe(false, 'open'), true);
+        assert.equal(probe(false, 'open', 'stale'), false);
+        assert.equal(probe(false, 'register'), true);
+        for (const action of ['create', 'close']) assert.equal(probe(false, action), false);
+    }
+    probe(true, undefined, 'next');
+    assert.equal(probe(false, 'open'), false);
+    assert.equal(probe(false, 'open', 'next'), true);
+    assert.equal(probe(false, 'close', 'next'), false);
     assert.equal(probe(false), false);
 });
 

@@ -349,6 +349,8 @@ export async function openBuilder(session, { signal, onPanelOpen, onStage, exist
                     networkTimeout: view.networkTimeout } }) };
             }
             if (kind === 'preferences') return await api.builder.preferences.get(platform);
+            if (kind === 'sud-linkage-disabled')
+                return (await api.builder.preferences.get('openpaas'))?.packages?.openpaas?.autoBuildWithOtherPlatforms === false;
             if (kind === 'agc-config-state') {
                 const options = await api.builder.preferences.get(platform);
                 const stored = options?.packages?.['huawei-agc']?.serviceConfigPath;
@@ -561,7 +563,7 @@ export async function openBuilder(session, { signal, onPanelOpen, onStage, exist
         readAgcConfig: platform => callBuilderModel('agc-config-state', platform),
         preferences: {
             get: platform => callBuilderModel('preferences', platform),
-            async disableAutomaticSudLinkage({ initial, audit, signal, authorize } = {}) {
+            async disableAutomaticSudLinkage({ initial, audit, signal, authorize, guard } = {}) {
                 if (!initial || !audit) return callBuilderModel('disable-automatic-sud-linkage');
                 // A preference call may coincide with a change of view. Unlike
                 // the verified 2.x mount there is no known 3.x transition to own.
@@ -577,7 +579,15 @@ export async function openBuilder(session, { signal, onPanelOpen, onStage, exist
                     }
                 };
                 await check();
-                await authorize?.();
+                const disabled = await callBuilderModel('sud-linkage-disabled');
+                await check();
+                if (disabled) {
+                    audit.write = 'not-needed';
+                    audit.stage = 'complete';
+                    return;
+                }
+                await guard?.();
+                await authorize?.('configuration');
                 if (signal?.aborted) throw new Error('RUN_STOP_REQUESTED');
                 audit.stage = 'write';
                 audit.write = 'pending';

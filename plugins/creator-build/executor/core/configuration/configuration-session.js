@@ -94,8 +94,9 @@ function createFormDriver({ control, frame, metadata, wait, flush, readSavedGame
                 const label = choiceLabel(metadata(field), value, field.key);
                 await authorize?.();
                 await locator.click();
-                await write();
-                await frame().getByRole('option', { name: label, exact: true }).click();
+                const { clickObservedOption } = await import('../../../connectors/launcher/observed-controls.mjs');
+                await clickObservedOption(frame().getByRole('option', { name: label, exact: true }), authorize,
+                    () => { cancelWrite = beginWrite?.(); });
             } else if (field.type === 'boolean') await setToggle(locator, field, current, value, write);
             else {
                 const { fillObservedControl } = await import('../../../connectors/launcher/observed-controls.mjs');

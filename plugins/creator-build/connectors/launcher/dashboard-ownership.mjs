@@ -166,19 +166,21 @@ export async function dashboardOwnership(app, dataDirectory, host) {
 
 // Each new connection must establish its own observation. Rebinding a
 // document cannot clear user input. Focus alone is never a takeover.
-export function dashboardWitness({ token, install }) {
-  const key = '__qaDashboardWitness';
+export function dashboardWitness({ token, install, action }) {
+  // The original hook is non-configurable and cannot distinguish actions.
+  // Leave it in place. A previous owner never grants permission to quit.
+  const key = '__qaDashboardWitnessV2';
   if (install && !Object.hasOwn(globalThis, key)) {
-    let taken = false, current = token;
+    let taken = Object.hasOwn(globalThis, '__qaDashboardWitness'), current = token;
     for (const event of ['pointerdown', 'keydown', 'input', 'paste', 'drop'])
       addEventListener(event, e => { if (e.isTrusted) taken = true; }, true);
-    Object.defineProperty(globalThis, key, { value(id, bind) {
-      if (taken) return false;
+    Object.defineProperty(globalThis, key, { value(id, bind, operation) {
       if (bind) current = id;
-      return id === current;
+      if (id !== current || (taken && operation !== 'open' && operation !== 'register')) return false;
+      if (Array.from(document.querySelectorAll('input[type=password], [aria-modal=true], dialog[open], [role=dialog]'))
+        .some(element => element.getClientRects().length)) return 'modal';
+      return true;
     } });
   }
-  return globalThis[key]?.(token, install) === true &&
-    !Array.from(document.querySelectorAll('input[type=password], [aria-modal=true], dialog[open]'))
-      .some(element => element.getClientRects().length);
+  return globalThis[key]?.(token, install, action) === true;
 }

@@ -156,9 +156,9 @@ async function observeBuilder({ host, onStage, guardInteraction, builder, view, 
     // Guard the actual action, including cleanup, after any asynchronous
     // preflight. A lost permission is final for this observation.
     let denied, restoring = false;
-    async function authorize() {
+    async function authorize(action) {
         if (denied) throw denied;
-        try { await guardInteraction?.(); }
+        try { await guardInteraction?.(action); }
         catch (error) {
             denied = Object.assign(error, { stopObservation: true, preserveWindow: true });
             report.interactionBlocked = error.message;
@@ -372,6 +372,8 @@ async function observeBuilder({ host, onStage, guardInteraction, builder, view, 
                 await verifyControls(true);
                 const artifacts = captureArtifacts(identity.projectPath, output, identity.creatorVersion);
                 await authorize();
+                // A manual submission can arrive during the final form/window checks.
+                await callBuilder('guard');
                 checkStop();
                 onStage?.('submission');
                 observedPrimary = undefined;

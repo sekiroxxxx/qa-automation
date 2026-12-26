@@ -318,6 +318,8 @@ async function collectObservation(input, api, adapter) {
                 if (!isDeepStrictEqual(await adapter.navigation(), owned)) {
                     throw Object.assign(new Error('OBSERVATION_FORM_CHANGED'), { stopObservation: true });
                 }
+                // Even the already-open form may change without a navigation or a further click.
+                await input.authorize?.();
                 if (!row.reason) row.status = 'read';
             } catch (error) {
                 row.reason = error.message;

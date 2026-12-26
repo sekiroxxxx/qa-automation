@@ -8,8 +8,16 @@ import { sameInstallation, samePath } from '../../shared/platform-paths.mjs';
 // Executed in the verified Dashboard renderer. Keep all arguments explicit.
 export async function dashboardRequest(input) {
   const { token, operationId, action } = input;
-  const witness = () => !token || globalThis.__qaDashboardWitness?.(token) === true;
-  if (['create','open','register'].includes(action) && !witness()) throw new Error('Dashboard 控制已变化');
+  const witness = () => !token || globalThis.__qaDashboardWitnessV2?.(token, false, action);
+  const blocked = { accepted: false, reason: '请在 Dashboard 处理弹窗后重试',
+    ...(action === 'register' && { version: input.version, appPath: input.appPath }) };
+  const authorized = () => {
+    const status = witness();
+    // Only a verified document can attest to a refusal before dispatch.
+    if ((action === 'open' || action === 'register') && status === 'modal') return false;
+    if (status !== true) throw new Error('Dashboard 控制已变化');
+    return true;
+  };
   async function invokeDashboard({
     action, appPath, executable, resourcesPath, version, project, portArgs, directory, name, dashboardRender, onlineTemplate, requireRegistered,
   }) {
@@ -71,7 +79,7 @@ export async function dashboardRequest(input) {
       if (!editor) {
         if (records.some(e => e.version === version && !selectedEditor(e)))
           throw new Error('Dashboard 已登记该版本的另一份安装');
-        if (!witness()) throw new Error('Dashboard 控制已变化');
+        if (!authorized()) return blocked;
         await send('lib-editor:add', isWin && executable ? executable : appPath, true);
         records = await editors();
         editor = matchEditor(records);
@@ -168,7 +176,7 @@ export async function dashboardRequest(input) {
           throw new Error(reason + '，目标目录已出现，结果待核对');
         return { created: false, reason };
       }
-      if (!witness() || fs.lstatSync(destination, { throwIfNoEntry: false }))
+      if (witness() !== true || fs.lstatSync(destination, { throwIfNoEntry: false }))
         return { created: false, reason: '建项前控制权或目标目录已变化' };
       if (onlineTemplate) {
         const product = {
@@ -205,13 +213,15 @@ export async function dashboardRequest(input) {
       if (!registered) {
         if (requireRegistered) throw new Error('Dashboard 未登记本轮创建的工程');
         // Dashboard 2.2.2 的静默参数拼写为 slient。既有记录由查询命中，不重复导入。
-        if (!witness()) throw new Error('Dashboard 控制已变化');
+        if (!authorized()) return blocked;
         const issues = await send('lib-project:add', project, { version, slient: true });
         if (!Array.isArray(issues) || issues.length !== 0) throw new Error('Dashboard 拒绝登记工程');
         registered = await findProject(project);
       }
       if (!registered || registered.version !== version) throw new Error('Dashboard 工程登记的实际版本不匹配');
 
+      // The selected installation may have changed during the project lookup.
+      editor = await requireReadyEditor();
       profile = req('@base/electron-profile').load('global://editor.json');
       original = profile.get('launch_options', { type: 'current' });
       defaults = profile.get('launch_options', { type: 'deep' }) || '';
@@ -224,7 +234,7 @@ export async function dashboardRequest(input) {
     }
 
     const options = [defaults, ...portArgs].filter(Boolean).join(' ');
-    if (!witness()) throw new Error('Dashboard 控制已变化');
+    if (!authorized()) return blocked;
     try {
       profile.set('launch_options', options);
       if (profile.get('launch_options', { type: 'deep' }) !== options)
@@ -241,7 +251,7 @@ export async function dashboardRequest(input) {
         throw new Error('Dashboard 启动参数未恢复');
     }
   }
-  const result = await invokeDashboard(input);
+  const result = ['create','open','register'].includes(action) && !authorized() ? blocked : await invokeDashboard(input);
   // Includes restoration of launch_options. A timeout on the client does
   // not turn a later native reply into permission to repeat the request.
   if (operationId && action !== 'reconcile') globalThis.__qaDashboardReceipt = { operationId, result };
@@ -282,7 +292,7 @@ export function dashboardDriver(host, page, app, pid, control, authorize) {
   }
 
   async function dispatch(stage, target, action, signal, operationId = randomUUID()) {
-    await authorize();
+    await authorize(stage === 'dashboard' ? 'open' : stage);
     await control.intent(stage, operationId, target);
     if (signal?.aborted) {
       await control.complete({ stopped: true });
@@ -329,9 +339,12 @@ export function dashboardDriver(host, page, app, pid, control, authorize) {
       return { ...pending, receipt: result };
     },
     acknowledge() { uncertainStage = undefined; },
-    register(selected, until) {
+    async register(selected, until) {
       const target = { appPath: selected.appPath, version: selected.version };
-      return dispatch('register', target, operationId => request({ action: 'register', ...target, executable: selected.executable, operationId }, until));
+      const result = await dispatch('register', target, operationId =>
+        request({ action: 'register', ...target, executable: selected.executable, operationId }, until));
+      if (result.accepted === false) throw new LaunchError('register', result.reason);
+      return result;
     },
     get pendingOperation() { return uncertainStage; },
     async create(selected, destination, onlineTemplate, until, signal, requestId) {
