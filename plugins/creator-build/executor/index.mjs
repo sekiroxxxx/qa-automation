@@ -1,10 +1,11 @@
-import { observeStage, assertInteractive } from './lifecycle.mjs';
+import { observeStage, assertInteractive, confirmPreparation } from './lifecycle.mjs';
 import { randomUUID } from 'node:crypto';
 import { openBuilder, readCreator3QueueWhenReady } from './adapters/creator3/session.mjs';
 import { openBuilder2, readCreator2Queue } from './adapters/creator2/session.mjs';
 import buildAdapter from './adapters/creator3/frozen-build.js';
 import buildAdapter2 from './adapters/creator2/frozen-build.js';
 import observer from './core/execution/builder-observation.js';
+import { preparationHold } from './core/execution/dispatch-order.js';
 import automaticVersion from './core/planning/automatic-version.js';
 import caseSteps from './core/planning/case-steps.js';
 import agc from './core/configuration/agc-material.js';
@@ -37,7 +38,7 @@ export async function assertBuilderIdle(session, signal) {
     return queue;
 }
 
-async function openReadyBuilder(session, signal) {
+async function openReadyBuilder(session, signal, guard) {
     if (signal?.aborted) throw Object.assign(new Error('RUN_STOP_REQUESTED'), { outcome: 'stopped', stage: 'builder-startup' });
     const open = session.version?.startsWith('2.') ? openBuilder2 : openBuilder;
     let startupAudit, stage;
@@ -48,7 +49,7 @@ async function openReadyBuilder(session, signal) {
         stage = value;
     }
     async function onPanelOpen() {
-        await assertInteractive(session);
+        await guard();
         if (signal?.aborted) throw Object.assign(new Error('RUN_STOP_REQUESTED'), { outcome: 'stopped' });
         observeStage(session, 'builder-opening');
         startupAudit = { stage: 'builder-opening', identity,
@@ -79,13 +80,13 @@ async function openReadyBuilder(session, signal) {
     }
 }
 
-async function withBuilder(session, platformIds, signal, action) {
+async function withBuilder(session, platformIds, signal, action, guard = () => assertInteractive(session)) {
     if (active.has(session)) throw new Error('BUILDER_EXECUTOR_BUSY');
     active.add(session);
     try {
-        const builder = await openReadyBuilder(session, signal);
+        const builder = await openReadyBuilder(session, signal, guard);
         if (signal?.aborted) throw Object.assign(new Error('RUN_STOP_REQUESTED'), { outcome: 'stopped' });
-        await assertInteractive(session);
+        await guard();
         observeStage(session, 'observation');
         if (session.version?.startsWith('2.') || platformIds.length && !platformIds.some(androidApiLevel.isAndroidBuildPlatform))
             return await action(builder);
@@ -103,15 +104,18 @@ async function withBuilder(session, platformIds, signal, action) {
 }
 
 export async function prepareCases(session, {
-    platformId, platformIds = platformId === undefined ? [] : [platformId], signal, formChecks,
+    platformId, platformIds = platformId === undefined ? [] : [platformId], signal, formChecks, automatic = false,
 } = {}) {
     if (!Array.isArray(platformIds) || new Set(platformIds).size !== platformIds.length
         || platformIds.some(id => typeof id !== 'string' || !identifier.test(id))) throw new Error('BUILDER_PLATFORMS_INVALID');
     const requested = [...platformIds];
+    const preparation = {};
+    // authorize() handles cancellation independently so bounded cleanup can still inspect ownership.
+    const guard = action => assertInteractive(session, undefined, action === 'configuration' ? undefined : preparation);
     return withBuilder(session, requested, signal, async builder => {
         observeStage(session, 'configuration-check');
         const report = await observeBuilder({ ...builder, platformIds: requested, signal, formChecks,
-            onStage: (stage, write) => observeStage(session, stage, write), guardInteraction: () => assertInteractive(session) });
+            onStage: (stage, write) => observeStage(session, stage, write), guardInteraction: guard });
         if (builder.platformMap) report.platformMap = builder.platformMap;
         if (session.status?.().state === 'disconnected') report.pageClosed = true;
         if (report.status === 'failed' || report.status === 'stopped') return { ...report, cases: [] };
@@ -125,8 +129,11 @@ export async function prepareCases(session, {
                 steps: basicSteps(fields, platform),
             };
         });
+        if (!automatic && cases.length && ['passed', 'partial'].includes(report.status) &&
+            !report.preserveWindow && !preparationHold(report) && !signal?.aborted)
+            confirmPreparation(session, preparation);
         return { ...report, cases };
-    });
+    }, guard);
 }
 
 export async function prepareVersionBuild(session, { targetItemId, expectedTarget, signal } = {}) {
@@ -142,7 +149,7 @@ export async function prepareVersionBuild(session, { targetItemId, expectedTarge
         holdReason = 'BUILD_CASE_TARGET_CHANGED';
     } else if (!signal?.aborted) {
         try {
-            report = await prepareCases(session, { signal });
+            report = await prepareCases(session, { signal, automatic: true });
         } catch (error) {
             report.error = error?.message || String(error);
             if (error.preserve) report.detachOnly = true;

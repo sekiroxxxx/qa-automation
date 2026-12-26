@@ -175,6 +175,19 @@ test('a registered SUD get(false) mounts SUD but preserves the original Web Mobi
     });
 });
 
+test('2.x unrelated input permits verified preference update and restoration, no unnecessary update', async t => {
+    for (const linked of [false, true]) {
+        const f = await fixture(t, { linked });
+        f.session.inspectWindow = () => ({ automationOwned: true, safeToClose: false, humanEditing: true,
+            reasons: ['input-observed'], loginPending: false, builderEdits: 0 });
+        f.hooks.get = () => f.input('keydown');
+        const report = await f.prepare();
+        success(report, mobile);
+        assert.equal(f.linked, false);
+        assert.equal(f.calls.filter(call => call === 'update:openpaas').length, Number(linked));
+    }
+});
+
 test('an already ready panel is reused on consecutive preparations', async t => {
     const f = await fixture(t, { initial: sud });
     success(await f.prepare(), sud);
@@ -668,6 +681,18 @@ test('2.4.12 Web Desktop preserves an explicit false through UI, save, admission
     assert.deepEqual(report.tasks.newNativeIds, ['web-1']);
 });
 
+test('input after admission allows tracking the same native task without another click', async t => {
+    let taken = false;
+    const { row, report, calls } = await explicitDesktop(t, {
+        onReceipt() { taken = true; },
+        guardInteraction() { if (taken) throw new Error('input after admission'); },
+    });
+    assert.equal(taken, true);
+    assert.equal(row.task.id, 'web-1');
+    assert.equal(report.status, 'passed', report.error || row.reason);
+    assert.deepEqual(calls.filter(c => ['intent','click','receipt'].includes(c)), ['intent','click','receipt']);
+});
+
 test('no click if the durable intent cannot be recorded', async t => {
     const { row, calls, report } = await explicitDesktop(t, { beforeSubmit: async () => { throw new Error('intent rejected'); } });
     assert.equal(calls.includes('click'), false);
@@ -693,6 +718,34 @@ test('a saved explicit false requires no control write but still has matching na
     assert.equal(row.artifactCheck.path, file);
     assert.equal(row.artifactCheck.sha256, require('node:crypto').createHash('sha256').update('current').digest('hex'));
 });
+
+for (const action of ['search', 'search-stop', 'edit-undo', 'manual-build']) {
+    test('input during submission intent: ' + action, async t => {
+        const { assertInteractive } = await import('../executor/lifecycle.mjs');
+        const controller = new AbortController();
+        let history = false, builderEdits = 0;
+        const session = { inspectWindow: () => ({ automationOwned: true, humanEditing: history, loginPending: false,
+            reasons: history ? ['input-observed'] : [], safeToClose: !history, builderEdits }) };
+        const { report, row, calls } = await explicitDesktop(t, {
+            signal: controller.signal, guardInteraction: () => assertInteractive(session),
+            beforeSubmit(f, setChecked) {
+                history = true;
+                if (action === 'search-stop') controller.abort();
+                if (action === 'edit-undo') { setChecked(true); setChecked(false); builderEdits += 2; }
+                if (action === 'manual-build') f.tasks = [{ id: 'outside', state: 'building', platform: 'web-desktop' }];
+            },
+        });
+        assert.equal(calls.filter(c => c === 'click').length, Number(action === 'search'));
+        if (action === 'search') assert.equal(row.outcome, 'passed', row.reason);
+        else {
+            assert.equal(report.buildSubmitted, false);
+            if (action === 'search-stop') assert.equal(row.configurationRestoration.status, 'passed');
+            else assert.equal(calls.slice(calls.indexOf('intent')).includes('write'), false);
+            if (action === 'edit-undo') assert.match(report.interactionBlocked, /Builder/);
+            if (action === 'manual-build') assert.ok(require('../executor/core/execution/dispatch-order').executionHold(report));
+        }
+    });
+}
 
 test('R7: takeover while writing the intent prevents the click and every cleanup write', async t => {
     let taken = false;
@@ -936,6 +989,7 @@ async function archivedDesktop(t, options = {}) {
     const { EventEmitter } = require('node:events');
     const events = new EventEmitter();
     const f = await explicitDesktop(t, { ...options, plugin: true, afterClick() {
+        options.afterClick?.(f);
         events.emit('console', { type: () => 'error', text: () => 'fixture error token=fixture-secret' });
     } });
     const { session } = f;
@@ -967,6 +1021,16 @@ async function archivedDesktop(t, options = {}) {
     assert.ok(record);
     return { f, record, outputDirectory, id };
 }
+
+test('a search after the first click preserves the receipt and next independent group on the same editor', async t => {
+    const { f, record } = await archivedDesktop(t, { repeat: true, afterClick({ session }) {
+        session.inspectWindow = () => ({ automationOwned: true, humanEditing: true, loginPending: false,
+            reasons: ['input-observed'], safeToClose: false, builderEdits: 0 });
+    } });
+    assert.deepEqual(record.task.groups.map(g => g.status), ['passed', 'passed']);
+    assert.deepEqual(record.task.groups.map(g => g.nativeTasks[0].id), ['web-1', 'web-2']);
+    assert.equal(f.calls.filter(c => c === 'click').length, 2);
+});
 
 test('a settled native task with missing parameters has a final report, no dispatch hold and no false pass', async t => {
     const { record, f } = await archivedDesktop(t, { repeat: true, submit(task) {

@@ -151,7 +151,7 @@ export async function connectDashboard({ dashboardPath, timeoutMs, dataDirectory
     await control.bind(owner);
     let endpoint, page;
     // Keep the original serial queue and its pending-operation guard across CDP reconnects.
-    const driver = dashboardDriver(host, { evaluate: (...args) => page.evaluate(...args) }, app, pid, control, () => witness(deadline(5000)));
+    const driver = dashboardDriver(host, { evaluate: (...args) => page.evaluate(...args) }, app, pid, control, action => witness(deadline(5000), action));
     let detaching;
     const detach = until => withDeadline(() => {
       if (!browser) return;
@@ -168,11 +168,13 @@ export async function connectDashboard({ dashboardPath, timeoutMs, dataDirectory
       return candidates[0];
     }
     let connected = false;
-    async function witness(until, install = false) {
+    async function witness(until, action = 'close') {
       await control.verify();
       if (!page || mainPage() !== page ||
-          !await withDeadline(() => page.evaluate(dashboardWitness, { token, install }), until, 'dashboard-identity'))
-        throw new LaunchError('dashboard-identity', '请检查原 Dashboard 页面是否已变化、存在待处理的弹窗或已由 QA 接手');
+          !await withDeadline(() => page.evaluate(dashboardWitness, { token, action }), until, 'dashboard-identity'))
+        throw new LaunchError('dashboard-identity', action === 'open'
+          ? '无法核实当前 Dashboard 页面，请检查原窗口并处理弹窗后重试'
+          : '请检查原 Dashboard 页面是否已变化、存在待处理的弹窗或已由 QA 接手');
     }
     async function inspect(until, initialSignal) {
       // The driver verifies the lease before reading the Dashboard version.

@@ -49,10 +49,11 @@ async function withChoiceMenu(control, frame, key, visit, authorize) {
             if (matches.length !== 1 || !matches[0].enabled || await option.count() !== 1 || !await option.isEnabled()) {
                 throw new UiError('UI_CHOICE_UNAVAILABLE', 'Choice must be uniquely available in the current menu: ' + key);
             }
-            await authorize?.();
-            onClick();
-            picking = true;
-            await option.click();
+            const { clickObservedOption } = await import('../../../connectors/launcher/observed-controls.mjs');
+            await clickObservedOption(option, authorize, () => {
+                onClick();
+                picking = true;
+            });
         };
         return await visit({ selected, options, pick });
     } catch (error) {

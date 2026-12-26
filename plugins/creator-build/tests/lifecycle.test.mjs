@@ -102,6 +102,22 @@ test('R1: existing panel model timeout leaves no permanent hold even after origi
     assert.deepEqual(f.calls, ['creator', 'create']);
 });
 
+test('retained Creator accepts preparation and execution after unrelated input on the same PID', async t => {
+    const f = await fixture(t, async session => ({ status: 'passed', buildSubmitted: false, tasks: { idle: true, unchanged: true },
+        restoration: { status: 'passed' }, identity: { creatorVersion: session.version, projectPath: session.project },
+        cases: [{ platform: { categoryId: 'native', platformId: 'web-desktop' }, title: 'Web', editableFields: [], steps: [] }] }));
+    const session = await f.sessions.acquire(f.target, 'first', { targetItemId: 'A', retainWindow: true });
+    await f.sessions.release();
+    session.inspectWindow = () => ({ automationOwned: true, safeToClose: false, humanEditing: true,
+        reasons: ['input-observed'], loginPending: false, builderEdits: 0 });
+    const result = await f.prepare('retry');
+    assert.equal(result.status, 'ready', result.diagnostics?.[0]?.reason);
+    assert.equal(result.actualTarget.pid, 42);
+    assert.equal(await f.sessions.acquire(f.target, 'execute', { targetItemId: 'A' }), session);
+    await f.sessions.release();
+    assert.deepEqual(f.calls, ['creator']);
+});
+
 test('R4: incomplete evidence permits observation but never interactive reuse', async t => {
     for (const reason of ['input-observed','frame-unreadable','observation-missing','frame-changed','document-loading','modal-visible']) {
         const f = await fixture(t);

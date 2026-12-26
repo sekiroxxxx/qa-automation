@@ -9,7 +9,18 @@ export function windowObservation(isEditorWindow, { childFrames = false, entries
   const hooks = new WeakMap();
   let humanEditing = false;
   let started = false;
-  const protect = () => { humanEditing = true; };
+  // Binding notifications and passive reads can arrive in either order.
+  // Never forget an edit when a frame goes away or a connection is replaced.
+  let builderEdits = 0;
+  const revisions = new Map();
+  function observeInput(documentId, revision) {
+    humanEditing = true;
+    const previous = revisions.get(documentId) ?? 0;
+    if (typeof documentId === 'string' && Number.isSafeInteger(revision) && revision > previous) {
+      revisions.set(documentId, revision);
+      builderEdits += revision - previous;
+    }
+  }
 
   function selected({ browser, page }) {
     const candidates = browser.contexts().flatMap(context => context.pages()).filter(candidate =>
@@ -56,7 +67,8 @@ export function windowObservation(isEditorWindow, { childFrames = false, entries
   }
   async function registerContexts(active) {
     const { browser, page } = active;
-    const owner = { key, protect, isEditorWindow: url => url === page.url() || isEditorWindow(url) };
+    const owner = { key, protect() { humanEditing = true; builderEdits++; },
+      isEditorWindow: url => url === page.url() || isEditorWindow(url) };
     for (const context of browser.contexts()) {
       if (hooks.has(context)) continue;
       const registrations = [];
@@ -65,7 +77,7 @@ export function windowObservation(isEditorWindow, { childFrames = false, entries
         // The script immediately returns on unrelated renderer documents.
         // The binding reports only observed human input, without DOM history.
         await withDeadline(async () => {
-          registrations.push(await context.exposeBinding(key, protect));
+          registrations.push(await context.exposeBinding(key, (_, id, revision) => observeInput(id, revision)));
           registrations.push(await context.addInitScript(observeDocument,
             { key, action: 'init', entries: entries(page), childFrames }));
         }, deadline(1800), 'window-observation');
@@ -89,14 +101,14 @@ export function windowObservation(isEditorWindow, { childFrames = false, entries
       if (!rows.some(row => row.required) || rows.some(row => row.required && !row.state)) reasons.push('frame-unreadable');
       if (rows.some(row => row.required && row.state && (!row.state.tracked || !row.state.ready))) reasons.push('document-loading');
       if (rows.some(row => row.required && row.frame.isDetached?.())) reasons.push('frame-changed');
-      if (rows.some(row => row.state?.inputObserved)) protect();
+      for (const { state } of rows) if (state?.inputObserved) observeInput(state.documentId, state.builderEdits);
       if (humanEditing) reasons.push('input-observed');
       const modified = rows.some(row => row.state?.modified);
       if (modified) reasons.push('modified');
       const loginPending = rows.some(row => row.state?.loginPending);
       if (rows.some(row => row.state?.modalVisible)) reasons.push('modal-visible');
       const safeToClose = reasons.length === 0;
-      return { automationOwned: true, safeToClose, reasons, humanEditing: humanEditing || modified, loginPending };
+      return { automationOwned: true, safeToClose, reasons, humanEditing: humanEditing || modified, loginPending, builderEdits };
     },
     async remove(active) {
       for (const context of active.browser.contexts()) {

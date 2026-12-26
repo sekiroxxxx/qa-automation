@@ -41,20 +41,33 @@ export function separate(a, b) {
     const x = pathKey(a), y = pathKey(b);
     return Boolean(x && y && pathsSeparate(x, y));
 }
-// The connector checks the actual editor and Builder. Disposal permission
-// never participates in an interaction decision.
-export async function assertInteractive(session, signal) {
+// A completed manual re-read can establish a new baseline for this live
+// handle. Reconnecting, previewing or starting another group cannot.
+const observedEdits = new WeakMap();
+export function confirmPreparation(session, preparation) {
+    if (Number.isSafeInteger(preparation.builderEdits)) observedEdits.set(session, preparation.builderEdits);
+}
+export function unchangedInput(session, evidence, preparation) {
+    return evidence?.automationOwned === true && evidence.loginPending === false &&
+        evidence.humanEditing === true && evidence.reasons?.length === 1 && evidence.reasons[0] === 'input-observed' &&
+        Number.isSafeInteger(evidence.builderEdits) && evidence.builderEdits >= 0 &&
+        evidence.builderEdits === (preparation?.builderEdits ?? observedEdits.get(session) ?? 0);
+}
+export async function assertInteractive(session, signal, preparation) {
     if (!session.inspectWindow) return; // legacy connectors
     let window;
     try { window = await session.inspectWindow({ signal }); }
     catch (error) { if (error?.outcome === 'stopped') throw error; }
-    if (window?.automationOwned === true && window.loginPending === false && window.humanEditing === false &&
-        Array.isArray(window.reasons) && !window.reasons.length) return;
+    if (window?.automationOwned === true && window.loginPending === false && Array.isArray(window.reasons)) {
+        if (preparation && Number.isSafeInteger(window.builderEdits)) preparation.builderEdits ??= window.builderEdits;
+        if (unchangedInput(session, window, preparation)) return;
+        if (window.humanEditing === false && !window.reasons.length) return;
+    }
     const reason = window?.loginPending ? loginInstructions :
         window?.reasons?.includes('modal-visible') ? '请先在原窗口处理对话框' :
         window?.reasons?.includes('modified') ? '存在未保存修改' :
-        (window?.reasons?.includes('input-observed') || window?.humanEditing)
-            ? '检测到无法确认来源的输入事件，请保存修改并手动关闭原窗口，再重新获取用例'
+        window?.reasons?.includes('input-observed') && Number.isSafeInteger(window.builderEdits)
+            ? (preparation ? '本次取例期间检测到 Builder 输入' : 'Builder 输入已变化') + '，请结束编辑后重新获取用例'
             : '请检查编辑器和 Builder';
     throw Object.assign(new Error('无法确认原窗口可安全操作，' + reason), { outcome: 'blocked', preserve: true });
 }

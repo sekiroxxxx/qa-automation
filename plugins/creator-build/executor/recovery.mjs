@@ -17,6 +17,7 @@ import * as legacy from './adapters/creator2/session.mjs';
 import { readAndroidToolState } from './adapters/creator3/android-tools.mjs';
 import * as modern from './adapters/creator3/session.mjs';
 import { readSessionQueue } from './index.mjs';
+import { unchangedInput } from './lifecycle.mjs';
 
 export function connectionEvidence(session) {
     return { stage: 'connection', identity: { creatorVersion: session.version, projectPath: session.project } };
@@ -99,8 +100,8 @@ export async function checkRecovery(session, audit, closed) {
         const panel = await modern.openBuilder(session, { existingOnly: true, until: Date.now() + 3000 });
         if (!panel || !history.queueIsIdle(await readSessionQueue(session))) return 'unknown';
         const evidence = await session.inspectWindow();
-        return evidence?.automationOwned === true && evidence.humanEditing === false &&
-            evidence.loginPending === false && evidence.reasons?.length === 0 ? 'safe' : 'unknown';
+        return unchangedInput(session, evidence) || (evidence?.automationOwned === true && evidence.humanEditing === false &&
+            evidence.loginPending === false && evidence.reasons?.length === 0) ? 'safe' : 'unknown';
     }
     if (stage === 'submission') {
         if (audit.configurationPending || closed || !audit.recheckBuild) return 'unknown';
@@ -134,10 +135,12 @@ export async function checkRecovery(session, audit, closed) {
                 (evidence.loginPending !== undefined && evidence.loginPending !== false)) return 'unknown';
             const { reasons = [] } = evidence;
             if (!Array.isArray(reasons)) return 'unknown';
-            if (reasons.length) return evidence.safeToClose === false &&
-                reasons.every(reason => ['input-observed', 'modified'].includes(reason)) ? 'editor' : 'unknown';
-            if (evidence.humanEditing === true && evidence.loginPending === false) return 'editor';
-            if (evidence.humanEditing !== false || evidence.loginPending !== false) return 'unknown';
+            if (!unchangedInput(session, evidence)) {
+                if (reasons.length) return evidence.safeToClose === false &&
+                    reasons.every(reason => ['input-observed', 'modified'].includes(reason)) ? 'editor' : 'unknown';
+                if (evidence.humanEditing === true && evidence.loginPending === false) return 'editor';
+                if (evidence.humanEditing !== false || evidence.loginPending !== false) return 'unknown';
+            }
         } else if (audit.catalogInterrupted || audit.pageClosed) return 'unknown';
         const initial = audit.initialNavigation;
         if (!initial?.category || !['home', 'history'].includes(initial.route)) return 'editor';

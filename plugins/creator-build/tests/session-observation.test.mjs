@@ -172,6 +172,25 @@ test('a disappearing renderer during discovery is not proof that Builder was nev
     assert.deepEqual(events, []);
 });
 
+test('a delayed original panel recovers after search, never after a form edit or with a different PID', async t => {
+    const { session, state, events } = fixture();
+    session.project = await mkdtemp(path.join(tmpdir(), 'creator-late-panel-'));
+    t.after(() => rm(session.project, { recursive: true, force: true }));
+    state.visible = true;
+    session.status = () => ({ state: 'connected', pid: 42 });
+    const audit = { stage: 'builder-opening', buildSubmitted: false,
+        identity: { projectPath: session.project, creatorVersion: session.version, pid: 42 } };
+    const evidence = { automationOwned: true, safeToClose: false, humanEditing: true, loginPending: false,
+        reasons: ['input-observed'], builderEdits: 2 };
+    session.inspectWindow = () => evidence;
+    assert.equal(await checkRecovery(session, audit, false), 'unknown');
+    evidence.builderEdits = 0;
+    assert.equal(await checkRecovery(session, audit, false), 'safe');
+    audit.identity.pid++;
+    assert.equal(await checkRecovery(session, audit, false), 'unknown');
+    assert.ok(!events.includes('open'));
+});
+
 test('a dispatched panel open cannot replay or recover from idle before the original process exits', async t => {
     const project = await mkdtemp(path.join(tmpdir(), 'creator-opening-'));
     t.after(() => rm(project, { recursive: true, force: true }));
@@ -270,6 +289,30 @@ test('missing display data only affects registered targets without a proven entr
     assert.deepEqual(partial.unresolved.map(row => row.id), ['missing', 'untranslated', 'native']);
 });
 
+test('Creator 3 skips only confirmed disabled linkage and rechecks queue and write permission otherwise', async t => {
+    const { session, state, events } = fixture();
+    session.project = await mkdtemp(path.join(tmpdir(), 'creator-read-'));
+    t.after(() => rm(session.project, { recursive: true, force: true }));
+    state.visible = true;
+    const { builder } = await openBuilder(session);
+    const run = audit => builder.preferences.disableAutomaticSudLinkage({
+        initial: { route: 'home', category: undefined }, audit, guard: () => events.push('queue'),
+        authorize(action) { events.push(action); throw new Error('write denied'); },
+    });
+    state.saved = { packages: { openpaas: { autoBuildWithOtherPlatforms: false } } };
+    const audit = {};
+    await run(audit);
+    assert.equal(audit.write, 'not-needed');
+    assert.deepEqual(events, []);
+    for (const saved of [{ packages: { openpaas: { autoBuildWithOtherPlatforms: true } } }, {}]) {
+        state.saved = saved;
+        const denied = {};
+        await assert.rejects(run(denied), /write denied/);
+        assert.equal(denied.write, 'not-started');
+        assert.deepEqual(events.splice(0), ['queue', 'configuration']);
+    }
+});
+
 test('a preference write is guarded by the original route; a later change or missing reply is never replayed', async t => {
     const { session, state, events } = fixture();
     session.project = await mkdtemp(path.join(tmpdir(), 'creator-guard-'));
@@ -337,7 +380,10 @@ test('matching navigation alone cannot release an editor with manual input or a 
     await assert.rejects(sessions.checkAdmission('prepare', [{ projectPath: project }]), /现场待确认/);
     evidence = undefined;
     await assert.rejects(sessions.checkAdmission('prepare', [{ projectPath: project }]), /现场待确认/);
-    evidence = { automationOwned: true, safeToClose: true, humanEditing: false, loginPending: false };
+    evidence = { automationOwned: true, safeToClose: false, humanEditing: true, loginPending: false,
+        reasons: ['input-observed'], builderEdits: 1 };
+    await assert.rejects(sessions.checkAdmission('prepare', [{ projectPath: project }]), /现场待确认/);
+    evidence.builderEdits = 0;
     await sessions.checkAdmission();
     assert.equal(state, 'disconnected');
 });

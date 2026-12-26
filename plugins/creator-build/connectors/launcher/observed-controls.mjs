@@ -1,6 +1,6 @@
 export const controlOwners = new WeakMap();
 
-export const loginInstructions = '请在 Creator 原窗口完成登录，待工程加载后重新获取用例。若提示检测到无法确认来源的输入事件，请保存修改并手动关闭原窗口，再重新获取用例。';
+export const loginInstructions = '请在 Creator 原窗口完成登录，待工程加载后重新获取用例。';
 
 // Runs in the renderer. Never read form values or send dialog text.
 export function visibleLoginPrompt() {
@@ -45,19 +45,50 @@ export function observeDocument({ key, action, entries, childFrames }) {
       builderPanel(),
   });
   if ((action === 'install' || action === 'init') && !window[slot]) {
-    let edited = false, click, edit;
-    const events = ['beforeinput', 'input', 'change', 'drop', 'paste', 'cut', 'keydown'];
+    let used = false, click, edit, builderEdits = 0, checkedEdits = 0, documentId;
+    const builderFields = '.builder-form-page,.configuration-build-buttons';
+    const events = ['beforeinput', 'input', 'change', 'drop', 'paste', 'cut', 'keydown', 'click'];
     const canvasEvents = ['pointerdown', 'mousedown', 'pointermove'];
-    const protect = () => {
-      if (edited) return;
-      edited = true;
+    const protect = (conflict = false) => {
+      if (conflict) {
+        documentId ??= crypto.getRandomValues(new Uint32Array(4)).join('-');
+        builderEdits++;
+      } else if (used) return;
+      used = true;
       // The renderer marker works even while disconnected. This callback only
       // retains observed human input when the local document later disappears.
-      try { Promise.resolve(window[key]?.()).catch(() => {}); } catch {}
+      try { Promise.resolve(window[key]?.(documentId, builderEdits)).catch(() => {}); } catch {}
     };
-    const read = () => ({ ...current(), inputObserved: edited, tracked: true });
+    const read = () => ({ ...current(), inputObserved: used, documentId, builderEdits, tracked: true });
+    // A Builder select can render its list outside the form and commit via
+    // React without a native change event. Compare only the bound trigger's
+    // displayed label locally, never the search text or keystroke.
+    let checkChoice;
+    const automatedChoices = new WeakSet();
+    const observeChoice = event => {
+      checkChoice?.();
+      const path = event.composedPath?.() || [];
+      const option = path.find(node => node.matches?.('.builder-select-option[role=option]'));
+      if (event.type === 'click' && (!option || automatedChoices.delete(option))) return;
+      const list = path.find(node => node.getAttribute?.('role') === 'listbox');
+      const trigger = list?.id
+        ? [...document.querySelectorAll('[aria-expanded=true][aria-controls]')].find(node => node.getAttribute('aria-controls') === list.id)
+        : path.find(node => node.getAttribute?.('aria-expanded') === 'true' && node.getAttribute('aria-controls'));
+      if (!trigger?.closest?.(builderFields)) return;
+      const label = trigger.textContent;
+      const finish = () => {
+        if (checkChoice !== finish) return;
+        checkChoice = undefined;
+        if (!trigger.isConnected || trigger.textContent !== label) protect(true);
+      };
+      checkChoice = finish;
+      setTimeout(finish, 0);
+      protect();
+    };
     const mark = event => {
       if (!event.isTrusted) return;
+      if (event.type === 'click' || event.type === 'keydown') observeChoice(event);
+      if (event.type === 'click') return;
       if (event.type === 'keydown' && ['Tab', 'Shift', 'Control', 'Meta', 'Alt'].includes(event.key)) return;
       if (edit && event.composedPath()[0] === edit.input) {
         if (event.type === 'beforeinput' && !edit.before && !edit.changed && !edit.blurring &&
@@ -80,10 +111,13 @@ export function observeDocument({ key, action, entries, childFrames }) {
         click.count++;
         return;
       }
-      protect();
+      // Extra events inside a synchronous attributed input invalidate that
+      // operation. Outside it, key presses alone never prove a field changed.
+      protect(!!(edit || click) || ((event.type === 'input' || event.type === 'change') &&
+        event.composedPath?.().some(node => node.matches?.(builderFields))));
     };
     const canvasInput = event => {
-      if (!event.isTrusted || edited || (event.type === 'pointermove' && !event.buttons)) return;
+      if (!event.isTrusted || used || (event.type === 'pointermove' && !event.buttons)) return;
       if (event.composedPath().some(node => node.localName === 'canvas')) mark(event);
     };
     for (const event of events) window.addEventListener(event, mark, true);
@@ -94,9 +128,20 @@ export function observeDocument({ key, action, entries, childFrames }) {
         for (const event of canvasEvents) window.removeEventListener(event, canvasInput, true);
         delete window[slot];
       },
-      read,
+      read() {
+        checkChoice?.();
+        checkedEdits = builderEdits;
+        return read();
+      },
+      choice(node, start) {
+        if (!start) return automatedChoices.delete(node);
+        if (builderEdits !== checkedEdits || read().modalVisible || !node.isConnected ||
+            node.getAttribute('role') !== 'option') return false;
+        automatedChoices.add(node);
+        return true;
+      },
       hit(node, x, y) {
-        if (edited || document.readyState !== 'complete' || read().modalVisible) return false;
+        if (builderEdits !== checkedEdits || document.readyState !== 'complete' || read().modalVisible) return false;
         // A hit inside the shadow tree alone cannot rule out an overlay above its host.
         for (;;) {
           const root = node.getRootNode();
@@ -109,7 +154,7 @@ export function observeDocument({ key, action, entries, childFrames }) {
       // Use Chromium's native editing command in one renderer turn. No
       // keyboard event or asynchronous interval is exempt from observation.
       replace(input, before, value) {
-        if (edited || click || edit || !(input instanceof HTMLInputElement) ||
+        if (click || edit || !(input instanceof HTMLInputElement) ||
             !['text', 'number', 'url', 'search', 'tel', 'email'].includes(input.type) ||
             !input.isConnected || input.ownerDocument !== document || input.matches(':disabled') ||
             input.readOnly || input.value !== before || before === value) return false;
@@ -119,7 +164,7 @@ export function observeDocument({ key, action, entries, childFrames }) {
         // Non-composed changes inside shadow DOM do not reach window.
         const local = event => { if (!event.composed) mark(event); };
         const shadow = root === document ? undefined : root;
-        const valid = () => !edited && input.isConnected && !read().modalVisible;
+        const valid = () => builderEdits === checkedEdits && input.isConnected && !read().modalVisible;
         try {
           for (const type of ['beforeinput', 'input', 'change']) shadow?.addEventListener(type, local, true);
           input.focus({ preventScroll: true });
@@ -134,7 +179,7 @@ export function observeDocument({ key, action, entries, childFrames }) {
           if (!valid() || input.value !== value) throw new Error('BUILDER_TEXT_UNCONFIRMED');
           return true;
         } catch (error) {
-          protect();
+          protect(true);
           throw error;
         } finally {
           edit = undefined;
@@ -142,7 +187,7 @@ export function observeDocument({ key, action, entries, childFrames }) {
         }
       },
       toggle(input, before, value) {
-        if (edited || click || !(input instanceof HTMLInputElement) || input.type !== 'checkbox' ||
+        if (edit || click || !(input instanceof HTMLInputElement) || input.type !== 'checkbox' ||
             !input.isConnected || input.ownerDocument !== document || input.matches(':disabled') ||
             input.readOnly || input.indeterminate || input.checked !== before || value !== !before) return false;
         const box = input.getBoundingClientRect();
@@ -159,11 +204,11 @@ export function observeDocument({ key, action, entries, childFrames }) {
           shadow?.addEventListener('input', local, true);
           shadow?.addEventListener('change', local, true);
           HTMLElement.prototype.click.call(input);
-          if (click.count !== 2 || edited || !input.isConnected || input.checked !== value || input.indeterminate)
+          if (click.count !== 2 || builderEdits !== checkedEdits || !input.isConnected || input.checked !== value || input.indeterminate)
             throw new Error('BUILDER_CHECKBOX_UNCONFIRMED');
           return true;
         } catch (error) {
-          protect();
+          protect(true);
           throw error;
         } finally {
           click = undefined;
@@ -199,6 +244,31 @@ async function reachable(handle, key) {
     frame = frame.parentFrame();
   }
   return !!frame;
+}
+
+// Attribute only the next click on this exact option. Keep Playwright's
+// normal actionability and never fall back to a second click after a loss.
+export async function clickObservedOption(option, authorize, beforeClick) {
+  const page = option.page?.();
+  const owner = page && controlOwners.get(page.context?.());
+  if (!owner) { await authorize?.(); beforeClick?.(); return option.click(); }
+  if (!owner.isEditorWindow(page.url())) throw Object.assign(new Error('BUILDER_WINDOW_CHANGED'), { stopObservation: true });
+  const handle = await option.elementHandle();
+  if (!handle) throw new Error('BUILDER_OPTION_UNAVAILABLE');
+  const mark = start => handle.evaluate((node, { key, start }) =>
+    window[Symbol.for(key)]?.choice(node, start), { key: owner.key, start });
+  try {
+    await authorize?.();
+    try {
+      if (!await mark(true)) throw new Error('BUILDER_OPTION_UNAVAILABLE');
+      beforeClick?.();
+      try { await handle.click(); }
+      catch (error) {
+        owner.protect();
+        throw Object.assign(error, { inputPerformed: true, stopObservation: true });
+      }
+    } finally { await mark(false).catch(() => {}); }
+  } finally { await handle.dispose().catch(() => {}); }
 }
 
 // false means no click was attempted. A lost evaluation result must never

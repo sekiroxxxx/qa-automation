@@ -9,7 +9,7 @@ import { chromium } from 'playwright-core';
 import vm from 'node:vm';
 import { connectBrowser, inspectCreatorWindow, observedCreatorPage } from '../connectors/launcher/creator-session.mjs';
 import { windowObservation } from '../connectors/launcher/window-observation.mjs';
-import { loginInstructions, setObservedCheckbox, visibleLoginPrompt } from '../connectors/launcher/observed-controls.mjs';
+import { clickObservedOption, loginInstructions, setObservedCheckbox, visibleLoginPrompt } from '../connectors/launcher/observed-controls.mjs';
 import { remaining, withDeadline } from '../connectors/launcher/common.mjs';
 import { assertInteractive } from '../executor/lifecycle.mjs';
 import choiceMenu from '../executor/core/configuration/choice-menu.js';
@@ -80,7 +80,7 @@ test('readiness and CDP timeouts identify the phase without assuming an expired 
 function renderer() {
     const events = new Map(), modal = { visible: false };
     const context = vm.createContext({
-        crypto,
+        crypto, setTimeout,
         document: { readyState: 'complete', querySelectorAll(selector) {
             return modal.visible && selector.includes('dialog') ? [{ getClientRects: () => [1] }] : [];
         } },
@@ -102,7 +102,7 @@ function fixture() {
     const context = Object.assign(new EventEmitter(), {
         pages: () => [page],
         exposeBinding(key, fn) {
-            for (const item of frames) item.window[key] = async () => fn({});
+            for (const item of frames) item.window[key] = async (...args) => fn({}, ...args);
         },
         addInitScript() {},
     });
@@ -110,6 +110,116 @@ function fixture() {
     page.context = () => context;
     const monitor = windowObservation(url => url === 'controlled', { childFrames: true });
     return { frames, browser, page, active: { browser, page }, monitor };
+}
+
+test('focus, caret movement and outside search permit reuse, a Builder edit and undo still revoke writes', async () => {
+    const { frames, active, monitor } = fixture();
+    const session = { inspectWindow: () => monitor.inspect(active) };
+    const prep = {};
+    const read = () => assertInteractive(session, undefined, prep);
+    const form = { matches: selector => selector.includes('.builder-form-page') };
+    const field = { matches: selector => selector.includes('input'), closest: () => form };
+    const fire = (...path) => frames[0].events.get('input')({ isTrusted: true, type: 'input', composedPath: () => path });
+    await monitor.begin(active);
+    frames[0].context.document.activeElement = field;
+    await read();
+    await assertInteractive(session);
+    assert.equal((await session.inspectWindow()).safeToClose, true);
+    frames[0].events.get('keydown')({ isTrusted: true, type: 'keydown', key: 'ArrowRight', composedPath: () => [field, form] });
+    await read();
+    assert.equal((await session.inspectWindow()).builderEdits, 0);
+    assert.equal((await session.inspectWindow()).safeToClose, false);
+    await assertInteractive(session);
+    fire({ matches: () => false }); // search outside the form
+    await read();
+    assert.equal((await session.inspectWindow()).safeToClose, false);
+    await assertInteractive(session);
+    frames[0].modal.visible = true;
+    await assert.rejects(read(), /对话框/);
+    frames[0].modal.visible = false;
+    await read();
+    fire(field, form);
+    fire(field, form); // undo
+    assert.equal((await session.inspectWindow()).builderEdits, 2);
+    await assert.rejects(read(), /本次取例/);
+    await assertInteractive(session, undefined, {});
+    await assert.rejects(assertInteractive(session), /Builder/);
+    assert.equal((await session.inspectWindow()).safeToClose, false);
+    await monitor.remove(active);
+});
+
+test('portal choices distinguish navigation and the bound automated click from manual changes and undo', async () => {
+    const { frames, page, active, monitor } = fixture();
+    const { context, events } = frames[0];
+    const trigger = { textContent: 'A', isConnected: true, closest: selector => selector.includes('.builder-form-page'),
+        getAttribute: name => ({ 'aria-expanded': 'true', 'aria-controls': 'levels' })[name] };
+    const list = { id: 'levels', getAttribute: name => name === 'role' ? 'listbox' : null };
+    const option = { isConnected: true, getAttribute: name => name === 'role' ? 'option' : null,
+        matches: selector => selector.includes('.builder-select-option') };
+    context.document.querySelectorAll = selector => selector.includes('[aria-controls]') ? [trigger] : [];
+    await monitor.begin(active);
+    const session = { inspectWindow: () => monitor.inspect(active) };
+    const check = () => assertInteractive(session);
+    const select = (value, key) => {
+        const type = key ? 'keydown' : 'click';
+        events.get(type)({ type, key, isTrusted: true, composedPath: () => key ? [trigger] : [option, list] });
+        trigger.textContent = value;
+    };
+    select('A', 'ArrowDown');
+    select('A', 'Enter');
+    await check();
+    const handle = { evaluate: async (fn, args) => vm.runInContext('(' + fn + ')', context)(option, args),
+        click: () => select('B'), dispose: async () => {} };
+    await clickObservedOption({ page: () => page, elementHandle: () => handle }, check);
+    await check();
+    const read = {};
+    await assertInteractive(session, undefined, read);
+    select('A');
+    select('B');
+    await assert.rejects(assertInteractive(session, undefined, read), /Builder/);
+    assert.equal((await session.inspectWindow()).builderEdits, 2);
+    select('A', 'Enter');
+    select('B', 'Enter');
+    assert.equal((await session.inspectWindow()).builderEdits, 4);
+    frames[0] = renderer();
+    await assert.rejects(check(), /Builder/);
+    assert.equal((await session.inspectWindow()).builderEdits, 4);
+    await monitor.remove(active);
+});
+
+for (const type of ['enum', 'game']) for (const lost of [false, true]) {
+    test('choice write boundary: ' + type + (lost ? ' lost click' : ' refused before click'), async () => {
+        const { createFormDriver } = await import('../executor/core/configuration/configuration-session.js');
+        const { frames, page, active, monitor } = fixture();
+        const { context } = frames[0];
+        const emitter = new EventEmitter();
+        page.on = emitter.on.bind(emitter);
+        page.off = emitter.off.bind(emitter);
+        await monitor.begin(active);
+        let open = false, writes = 0, clicks = 0;
+        const node = { isConnected: lost, getAttribute: name => name === 'role' ? 'option' : null };
+        const handle = { evaluate: async (fn, args) => vm.runInContext('(' + fn + ')', context)(node, args),
+            click: async () => { clicks++; throw new Error('lost reply'); }, dispose: async () => {} };
+        const option = { page: () => page, elementHandle: () => handle, count: () => 1, isEnabled: () => true };
+        const labels = ['1 (Old)', '2 (New)'];
+        const control = { count: () => 1, isEnabled: () => true, isVisible: () => true, innerText: () => labels[0],
+            getAttribute: key => ({ id: 'choice', 'aria-expanded': String(open), 'aria-controls': 'choices' })[key],
+            click: () => { open = !open; } };
+        const list = { count: () => 1, getAttribute: () => 'listbox', isVisible: () => open,
+            waitFor: ({ state }) => assert.equal(open, state === 'visible'),
+            getByRole: (_, options) => options.includeHidden
+                ? { evaluateAll: () => labels.map(label => ({ enabled: true, label })) } : option };
+        const frame = { page: () => page, getByRole: () => option,
+            locator: selector => selector === '[id="choices"]' ? list : control };
+        const driver = createFormDriver({ control: () => control, frame: () => frame,
+            metadata: () => ({ enum: ['1', '2'], enumDescriptions: labels }), authorize() {} });
+        await assert.rejects(driver.set({ control: type, key: 'choice' }, '2', '1', () => { writes++; }),
+            error => error.inputPerformed === lost && (!lost || error.stopObservation === true));
+        assert.equal(writes, Number(lost));
+        assert.equal(clicks, Number(lost));
+        if (type === 'game' && !lost) assert.equal(open, false);
+        await monitor.remove(active);
+    });
 }
 
 test('Creator 3 guards the editor and current Builder without inspecting background targets', async () => {
@@ -130,7 +240,7 @@ test('Creator 3 guards the editor and current Builder without inspecting backgro
     assert.equal(frames[0].events.size, 0);
 });
 
-test('an unbound choice menu never sends a cleanup key, while unattributed input still blocks interaction', async () => {
+test('an unbound choice menu never sends a cleanup key, escape alone does not revoke interaction', async () => {
     const { frames, active, monitor } = fixture();
     await monitor.begin(active);
     const session = { inspectWindow: () => monitor.inspect(active) };
@@ -155,8 +265,8 @@ test('an unbound choice menu never sends a cleanup key, while unattributed input
         assert.deepEqual((await monitor.inspect(active)).reasons, []);
     }
     frames[0].events.get('keydown')({ isTrusted: true, type: 'keydown', key: 'Escape' });
-    await assert.rejects(assertInteractive(session), error => error.outcome === 'blocked' && error.preserve === true &&
-        /无法确认来源的输入事件.*保存.*手动关闭/.test(error.message));
+    await assertInteractive(session);
+    assert.equal((await session.inspectWindow()).safeToClose, false);
     await monitor.remove(active);
 });
 
@@ -185,7 +295,10 @@ test('login needs a visible sign-in prompt, not an unrelated modal or a password
     assert.equal(afterLogin.loginPending, false);
     assert.equal(afterLogin.safeToClose, false);
     assert.deepEqual(afterLogin.reasons, ['input-observed']);
-    assert.match(loginInstructions, /无法确认来源的输入事件.*保存.*手动关闭.*重新获取用例/);
+    await assertInteractive({ inspectWindow: () => monitor.inspect(active) }, undefined, {});
+    await assertInteractive({ inspectWindow: () => monitor.inspect(active) });
+    assert.match(loginInstructions, /登录.*重新获取用例/);
+    assert.doesNotMatch(loginInstructions, /关闭原窗口/);
 });
 
 for (const stage of ['classify', 'install']) for (const failure of ['error', 'timeout']) {
@@ -335,7 +448,7 @@ test('window activation alone never blocks reuse, an edit in a child frame does'
 
 // Model the renderer's native edit synchronously. Actual Chromium event
 // ordering and Creator form persistence are checked separately by QA.
-for (const mode of ['text', 'number', 'extra-input', 'manual-before', 'manual-after', 'lost-result',
+for (const mode of ['text', 'number', 'search', 'extra-input', 'manual-before', 'manual-after', 'lost-result',
     'overlay', 'checkbox-overlay', 'lost-write', 'missing-reply']) {
     const lifecycleCase = ['overlay', 'checkbox-overlay', 'lost-write', 'missing-reply'].includes(mode);
     test((lifecycleCase ? 'R12' : 'R6') + ': control-local input attribution: ' + mode, async t => {
@@ -347,7 +460,8 @@ for (const mode of ['text', 'number', 'extra-input', 'manual-before', 'manual-af
         page.context = () => browser.contexts()[0];
         const number = mode === 'number', before = number ? 1 : 'old', target = number ? 23 : 'new';
         let saved = before, edits = 0;
-        const fire = (type, node) => events.get(type)({ type, isTrusted: true, composedPath: () => [node] });
+        const fire = (type, node) => events.get(type)({ type, isTrusted: true, composedPath: () =>
+            node === input ? [node, { matches: selector => selector.includes('.builder-form-page') }] : [node] });
         const { document } = context;
         context.HTMLInputElement = class {};
         const input = Object.assign(new context.HTMLInputElement(), {
@@ -436,7 +550,8 @@ for (const mode of ['text', 'number', 'extra-input', 'manual-before', 'manual-af
             }
             return monitor.remove(active);
         }
-        if (mode === 'manual-before') fire('keydown', input);
+        if (mode === 'search') { fire('keydown', input); fire('input', { matches: () => false }); }
+        if (mode === 'manual-before') fire('input', input);
         const run = () => applyObservedCase({ identity: { adapter: 'creator3' }, authorize: check,
             testCase: { platform: { platformId: 'web' }, requirements: [], operations: [{
                 purpose: 'name', binding: { controlId: 'name', key: 'name' }, before, target,
@@ -445,8 +560,8 @@ for (const mode of ['text', 'number', 'extra-input', 'manual-before', 'manual-af
             waitFor: async read => assert.ok(await read()), api: async () => ({ name: saved }) });
         if (['extra-input', 'manual-before', 'lost-result'].includes(mode)) await assert.rejects(run());
         else assert.equal((await run()).saved.name, target);
-        if (mode === 'manual-after') fire('keydown', input);
-        if (['text', 'number'].includes(mode)) await check();
+        if (mode === 'manual-after') fire('change', input);
+        if (['text', 'number', 'search'].includes(mode)) await check();
         else await assert.rejects(check());
         assert.equal(edits, mode === 'manual-before' ? 0 : 1);
         await monitor.remove(active);

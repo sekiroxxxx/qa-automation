@@ -11,7 +11,7 @@ function watchPanel(child) {
     let protectNavigation = child;
     let unwatch;
     const edits = ['beforeinput', 'input', 'change'];
-    const events = [...edits, 'pointerdown', 'keydown', 'click'];
+    const events = [...edits, 'pointerdown', 'click'];
     const onInput = event => {
         if (!event.isTrusted || (!protectNavigation && !edits.includes(event.type))) return;
         if (panel?.$el && !event.composedPath().includes(panel.$el)) return;
@@ -100,7 +100,8 @@ export async function disableSudLinkage({ root, monitor, navigation, routes, api
         }
     }
     async function preference(write = false) {
-        await authorize?.();
+        await authorize?.(write ? 'configuration' : undefined);
+        if (write) audit.write = 'pending';
         const expected = { ...owned, platform: routes.get(owned.platform) || owned.platform };
         return monitor.evaluate((watch, args) => watch.preference(args), { apiPath, platform, expected, write });
     }
@@ -122,7 +123,6 @@ export async function disableSudLinkage({ root, monitor, navigation, routes, api
             await check();
             if (signal?.aborted) throw new Error('RUN_STOP_REQUESTED');
             audit.stage = 'write';
-            audit.write = 'pending';
             await preference(true);
             await check();
             audit.stage = 'readback';
