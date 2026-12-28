@@ -11,15 +11,16 @@ export function windowObservation(isEditorWindow, { childFrames = false, entries
   let started = false;
   // Binding notifications and passive reads can arrive in either order.
   // Never forget an edit when a frame goes away or a connection is replaced.
-  let builderEdits = 0;
+  let builderEdits = 0, buildActions = 0;
   const revisions = new Map();
-  function observeInput(documentId, revision) {
+  function observeInput(documentId, revision, actions = 0) {
     humanEditing = true;
-    const previous = revisions.get(documentId) ?? 0;
-    if (typeof documentId === 'string' && Number.isSafeInteger(revision) && revision > previous) {
-      revisions.set(documentId, revision);
-      builderEdits += revision - previous;
-    }
+    if (typeof documentId !== 'string' || !Number.isSafeInteger(revision) || !Number.isSafeInteger(actions)) return;
+    const previous = revisions.get(documentId) ?? { revision: 0, actions: 0 };
+    if (revision <= previous.revision && actions <= previous.actions) return;
+    builderEdits += Math.max(0, revision - previous.revision);
+    buildActions += Math.max(0, actions - previous.actions);
+    revisions.set(documentId, { revision: Math.max(revision, previous.revision), actions: Math.max(actions, previous.actions) });
   }
 
   function selected({ browser, page }) {
@@ -68,6 +69,7 @@ export function windowObservation(isEditorWindow, { childFrames = false, entries
   async function registerContexts(active) {
     const { browser, page } = active;
     const owner = { key, protect() { humanEditing = true; builderEdits++; },
+      buildRevision: () => builderEdits + buildActions,
       isEditorWindow: url => url === page.url() || isEditorWindow(url) };
     for (const context of browser.contexts()) {
       if (hooks.has(context)) continue;
@@ -77,7 +79,7 @@ export function windowObservation(isEditorWindow, { childFrames = false, entries
         // The script immediately returns on unrelated renderer documents.
         // The binding reports only observed human input, without DOM history.
         await withDeadline(async () => {
-          registrations.push(await context.exposeBinding(key, (_, id, revision) => observeInput(id, revision)));
+          registrations.push(await context.exposeBinding(key, (_, id, revision, actions) => observeInput(id, revision, actions)));
           registrations.push(await context.addInitScript(observeDocument,
             { key, action: 'init', entries: entries(page), childFrames }));
         }, deadline(1800), 'window-observation');
@@ -101,7 +103,7 @@ export function windowObservation(isEditorWindow, { childFrames = false, entries
       if (!rows.some(row => row.required) || rows.some(row => row.required && !row.state)) reasons.push('frame-unreadable');
       if (rows.some(row => row.required && row.state && (!row.state.tracked || !row.state.ready))) reasons.push('document-loading');
       if (rows.some(row => row.required && row.frame.isDetached?.())) reasons.push('frame-changed');
-      for (const { state } of rows) if (state?.inputObserved) observeInput(state.documentId, state.builderEdits);
+      for (const { state } of rows) if (state?.inputObserved) observeInput(state.documentId, state.builderEdits, state.buildActions);
       if (humanEditing) reasons.push('input-observed');
       const modified = rows.some(row => row.state?.modified);
       if (modified) reasons.push('modified');

@@ -6,15 +6,21 @@ function watchPanel(child) {
     const panel = child ? undefined : Editor.Panel.find('builder')?._vm;
     if (!child && !panel) throw new Error('OBSERVATION_PANEL_CHANGED');
     let interrupted;
-    // During programmatic mounts and restoration there are no automated
-    // pointer/keyboard actions. Menu and tab inspection can generate those.
+    // Only a navigation or task action can take over an owned transition.
+    // The live field observer handles custom controls in the host and iframe.
     let protectNavigation = child;
     let unwatch;
-    const edits = ['beforeinput', 'input', 'change'];
-    const events = [...edits, 'pointerdown', 'click'];
+    const events = ['input', 'change', 'click'];
     const onInput = event => {
-        if (!event.isTrusted || (!protectNavigation && !edits.includes(event.type))) return;
-        if (panel?.$el && !event.composedPath().includes(panel.$el)) return;
+        if (!event.isTrusted) return;
+        const path = event.composedPath?.() ?? [];
+        if (panel?.$el && !path.includes(panel.$el)) return;
+        if (event.type === 'click') {
+            if (!protectNavigation || !path.some(node => !node.disabled && node.matches?.(
+                '.platform-card,.home-tab[aria-selected=false],.home-footer-history,.builder-application-back,' +
+                '.home-footer-build,button[data-build-action]'))) return;
+        } else if (path[0]?.matches?.('input[type=search],[role=searchbox]') &&
+            path.some(node => node.matches?.('.builder-scene-box .builder-search,.builder-select-filter,.history-search'))) return;
         interrupted = 'OBSERVATION_USER_INPUT';
     };
     for (const event of events) window.addEventListener(event, onInput, true);

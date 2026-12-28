@@ -8,7 +8,7 @@ import { executeCases, prepareVersionBuild } from '../executor/index.mjs';
 import { checkRecovery, executionEvidence } from '../executor/recovery.mjs';
 import { createPlugin } from '../plugin/index.mjs';
 import { CreatorSessions } from '../executor/session.mjs';
-import { summarizeTasks } from '../executor/core/execution/builder-observation.js';
+import { observeBuilder, summarizeTasks } from '../executor/core/execution/builder-observation.js';
 import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 
@@ -311,6 +311,35 @@ test('Creator 3 skips only confirmed disabled linkage and rechecks queue and wri
         assert.equal(denied.write, 'not-started');
         assert.deepEqual(events.splice(0), ['queue', 'configuration']);
     }
+});
+
+test('SUD checkpoints precede 2.x mounting reads but only actual 3.x writes', async t => {
+    const { session, state, events } = fixture();
+    session.project = await mkdtemp(path.join(tmpdir(), 'creator-linkage-'));
+    t.after(() => rm(session.project, { recursive: true, force: true }));
+    state.visible = true;
+    const { builder } = await openBuilder(session);
+    const run = (version, preferences) => observeBuilder({
+        host: { version, projectPath: session.project }, view: { root: {} }, platformIds: ['web-desktop'],
+        builder: { getSupportedPlatforms: () => ['openpaas'], preferences },
+        readCatalog: () => ({ catalog: { categories: [], platforms: [{ id: 'openpaas', categoryId: 'game' }] } }),
+        readQueue: () => ({ tasks: [], free: true }), readNative: () => ({ records: [], count: 0, taskRecords: {} }),
+        createNavigationAdapter: () => ({ navigation: () => ({ route: 'home', category: undefined }) }),
+        onStage: stage => events.push(stage),
+    });
+    state.readPreference = () => {
+        events.push('read');
+        return { packages: { openpaas: { autoBuildWithOtherPlatforms: state.linked } } };
+    };
+    state.linked = false;
+    await run(session.version, builder.preferences);
+    assert.deepEqual(events.splice(0), ['read', 'observation']);
+    state.linked = state.lostReply = true;
+    const lost = await run(session.version, builder.preferences);
+    assert.deepEqual(events.splice(0), ['read', 'configuration', 'write']);
+    assert.equal(lost.configurationPending, true);
+    await run('2.4.12', { disableAutomaticSudLinkage() { events.push('mount'); } });
+    assert.deepEqual(events, ['configuration', 'mount', 'observation']);
 });
 
 test('a preference write is guarded by the original route; a later change or missing reply is never replayed', async t => {

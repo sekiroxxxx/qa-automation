@@ -374,7 +374,7 @@ function toolEditor(profile, runtime, hooks = {}) {
                 return profile[key];
             },
             async setConfig(pkg, key, value, scope) {
-                profile[key] = value;
+                profile[key] = structuredClone(value);
                 hooks.write?.(key, pkg, scope);
             },
         },
@@ -434,16 +434,30 @@ test('Android user changes between the initial snapshot and either write are nev
         } });
         const evaluate = session.page.evaluate;
         session.page.evaluate = (fn, arg) => {
-            if (field === 'androidSDK' && arg?.key === field) profile[field].option = 'manual';
+            if (field === 'androidSDK' && arg?.key === field) profile[field].path = '/manual';
             return evaluate(fn, arg);
         };
         const { items } = await configureAndroidTools(session, {}, { rejected: [], requested: [...sdkRequest.requested,
             { field: 'ndkPath', preference: 'androidNDK', title: 'NDK', path: '/new/ndk' }] });
         assert.equal(items[field === 'androidSDK' ? 0 : 1].values.status, 'failed');
         assert.ok(!writes.includes(field));
-        assert.deepEqual(profile[field], field === 'androidSDK' ? { path: '/old/sdk', option: 'manual' } : { path: '/manual' });
+        assert.deepEqual(profile[field], { path: '/manual' });
         assert.deepEqual((await readAndroidToolState(session)).pending, []);
     }
+});
+
+test('Android path update merges into live options without reinstating removed fields', async () => {
+    const { configureAndroidTools } = await import('../executor/adapters/creator3/android-tools.mjs');
+    const profile = { androidSDK: { path: '/old/sdk', removed: true } };
+    const session = toolEditor(profile, {});
+    const evaluate = session.page.evaluate;
+    session.page.evaluate = (fn, arg) => {
+        if (arg?.key === 'androidSDK') profile.androidSDK = { option: 'manual', path: '/old/sdk' };
+        return evaluate(fn, arg);
+    };
+    const result = await configureAndroidTools(session, {}, sdkRequest);
+    assert.equal(result.items[0].values.status, 'saved');
+    assert.deepEqual(profile.androidSDK, { option: 'manual', path: '/new/sdk' });
 });
 
 test('Android no-op NDK reports a concurrent change instead of its old matching path', async () => {
