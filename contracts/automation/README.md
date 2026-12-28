@@ -119,3 +119,7 @@ npm run build
 - 新宿主对 Creator 构建要求验证清单，保留旧记录读取。跨版本交付先验证实际宿主、执行器及其声明的能力，不能仅靠协议主版本号判断。
 
 修改时同步验证 [契约样例](tests/automatic-build.test.mjs)、[宿主结果对账](../../qa-workbench/src/main/plugin-host/result-accounting.test.ts)、[自动发现](../../qa-workbench/src/main/plugin-host/automatic-accounting.test.ts) 和 [Creator 判据](../../plugins/creator-build/tests/artifact-verification.test.cjs)。
+
+### 不展开平台的单项观察
+
+显式声明 `supportsItemVerification` 的用例链路使用 `preview.itemVerification: true`，零次原生提交。集合不分组，每个实例在 `items` 和 `expectedItems` 各对应一项，执行项 ID 与实例 ID 一致。后者的 `verification.checks` 冻结独立预期。通过和失败均需逐项提供同一编号、预期和可直接比较的实测值，受阻或中断的未测项明确标为跳过或未知。每项提供本轮相对证据路径和唯一匹配的 `artifacts` 文件及其 SHA-256。JSON 证据内的 `taskId`、`status`、`checks` 须与本轮执行项相符。归档按原计划回看，证据变化不改写历史。此能力与平台展开、原生构建验证和目标队列互斥。见[选区样例](../../plugins/pink-editor/README.md)。

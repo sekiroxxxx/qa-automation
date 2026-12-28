@@ -1,5 +1,5 @@
 import { mkdir, readdir, readFile, realpath, stat } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { dirname, resolve, join, relative, isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -137,7 +137,7 @@ export class PluginHost {
   private ready() {
     if (this.closing) throw new Error("宿主正在切换或退出，请刷新后重试");
   }
-  async load() {
+  async load(onlyDirectory?: string) {
     this.descriptors = [];
     this.errors = [];
     const entries = await readdir(this.options.pluginsDirectory, {
@@ -148,7 +148,7 @@ export class PluginHost {
       return [];
     });
     for (const entry of entries
-      .filter((e) => e.isDirectory())
+      .filter((e) => e.isDirectory() && (onlyDirectory === undefined || e.name === onlyDirectory))
       .sort((a, b) => a.name.localeCompare(b.name))) {
       try {
         const root = await realpath(
@@ -306,6 +306,28 @@ export class PluginHost {
     }
     const project = async (scope?: ConfirmedScope, issue?: string) => {
       const issues = issue ? [issue] : [];
+      if (scope?.items.some((item) => item.itemVerification)) {
+        for (const row of task.items) {
+          if (!row.evidence.length)
+            issues.push(row.title + " 缺少本轮观察证据");
+          for (const proof of row.evidence) {
+            const files = record?.artifacts.filter((a) => a.kind === "evidence" && a.path === proof.path);
+            try {
+              if (!proof.path || proof.error || files?.length !== 1 || !files[0].sha256 || files[0].error)
+                throw new Error("缺少唯一的证据文件及摘要");
+              const bytes = await this.readArtifact(directory, proof.path);
+              if (!bytes.length || createHash("sha256").update(bytes).digest("hex") !== files[0].sha256)
+                throw new Error("证据为空或摘要不符");
+              const report = JSON.parse(bytes.toString("utf8"));
+              if (report.taskId !== task.id || report.status !== row.status ||
+                  !isDeepStrictEqual(report.checks, row.checks))
+                throw new Error("证据与本轮任务、结论或逐项检查不一致");
+            } catch (e) {
+              issues.push(row.title + " 证据无法核实：" + String(e));
+            }
+          }
+        }
+      }
       if (scope?.automaticPlan) {
         const local = this.receipts.has(task.pluginId + ":" + task.id);
         issues.push(
@@ -463,7 +485,8 @@ export class PluginHost {
         (!record.reportState && hasFinalReport(recordTask))
       ) {
         const task = await this.reconcile(recordTask, record, directory);
-        this.finishedSummaries.set(directory, {
+        // Observation evidence may change independently of record.json.
+        if (!record.preview.itemVerification) this.finishedSummaries.set(directory, {
           stamp,
           receipt: this.receipts.get(task.pluginId + ":" + task.id),
           task,
@@ -754,6 +777,7 @@ export class PluginHost {
       chain?.caseTargets,
       chain?.supportsGroupVerification,
       chain?.supportsPlatformVerification === true,
+      chain?.supportsItemVerification === true,
     );
     const key = pluginId + ":" + preview.id;
     if (this.issued.has(key)) {
@@ -781,7 +805,7 @@ export class PluginHost {
     const { request, preview, context, scope } = expected;
     if (!preview.canStart)
       throw new Error(preview.reason || "执行器未允许开始此计划");
-    if (context || raw != null) {
+    if (context || raw != null || preview.itemVerification) {
       const checked = confirmationSchema.safeParse(raw);
       if (!checked.success)
         throw new Error("缺少当前宿主的确认凭据，请重新预览");
@@ -1552,14 +1576,17 @@ export class PluginHost {
     const detail = await this.detail(ref);
     const artifact = detail.record?.artifacts.find((a) => a.id === artifactId);
     if (!artifact?.path) throw new Error(artifact?.error || "本轮没有该文件");
-    const root = await realpath(this.directory(ref)),
-      path = await realpath(resolve(root, artifact.path)),
+    return (await this.readArtifact(this.directory(ref), artifact.path)).toString("utf8");
+  }
+  private async readArtifact(directory: string, file: string) {
+    const root = await realpath(directory),
+      path = await realpath(resolve(root, file)),
       rel = relative(root, path);
     if (!rel || rel.startsWith("..") || isAbsolute(rel))
       throw new Error("文件不在本轮归档目录内");
     if ((await stat(path)).size > 32 * 1024 * 1024)
       throw new Error("文件过大，请从本轮目录查看");
-    return readFile(path, "utf8");
+    return readFile(path);
   }
   runDirectory(ref: TaskRef) {
     return this.directory(ref);

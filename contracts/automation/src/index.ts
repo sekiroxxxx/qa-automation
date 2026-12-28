@@ -258,6 +258,8 @@ export const pluginSchema = z.object({
         supportsPrepareCases: z.boolean().optional(),
         supportsExecutionGroups: z.boolean().optional(),
         supportsGroupVerification: z.boolean().optional(),
+        // One observation per selected instance, without a native submission.
+        supportsItemVerification: z.boolean().optional(),
         // Each selected instance expands once per target.platforms entry.
         supportsPlatformVerification: z.boolean().optional(),
         supportsAutomaticBuild: z.boolean().optional(),
@@ -283,6 +285,13 @@ export const pluginSchema = z.object({
           !chain.caseTargets ||
           (chain.selectionMode === "cases" && !chain.targetQueue),
         "按项用例与仅接入队列须分别声明",
+      )
+      .refine(
+        (chain) => !chain.supportsItemVerification ||
+          (chain.selectionMode === "cases" && !chain.supportsGroupVerification &&
+            !chain.supportsPlatformVerification && !chain.supportsExecutionGroups &&
+            !chain.caseTargets && !chain.targetQueue && !chain.supportsAutomaticBuild),
+        "单项观察不能混用构建、平台展开或分组能力",
       )
       .refine(
         (chain) => !chain.supportsPlatformVerification ||
@@ -526,6 +535,7 @@ export const previewSchema = z.object({
   selectedCount: z.number().int().nonnegative(),
   resolvedCount: z.number().int().nonnegative().nullable(),
   plannedSubmissions: submissionCount,
+  itemVerification: z.literal(true).optional(),
   expectedItems: z.array(expectedItemSchema).optional(),
   groups: z
     .array(
@@ -676,6 +686,7 @@ export const recordSchema = z
         id: text,
         title: text,
         kind: z.enum(["report", "result", "log", "evidence"]),
+        sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
         path: text.optional(),
         error: text.optional(),
       }),
