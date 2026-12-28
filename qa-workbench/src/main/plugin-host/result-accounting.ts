@@ -21,6 +21,11 @@ import {
   discoveredScope,
 } from "./automatic-accounting.js";
 
+function observationChecks(plan?: Verification) {
+  return !!plan && plan.checks.every((check) =>
+    check.id !== "native-build" && (!check.required || check.expected != null));
+}
+
 const expectationSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -30,9 +35,12 @@ const expectationSchema = z.object({
   instanceId: z.string().optional(),
   caseId: z.string().optional(),
   verification: executionVerificationSchema.optional(),
+  itemVerification: z.literal(true).optional(),
   disposition: z.enum(["blocked", "not-applicable"]).optional(),
 }).refine(
-  (item) => item.platformId || !item.verification || verificationSchema.safeParse(item.verification).success,
+  (item) => item.itemVerification
+    ? !item.platformId && !item.groupId && !item.targetItemId && observationChecks(item.verification)
+    : item.platformId || !item.verification || verificationSchema.safeParse(item.verification).success,
   "单目标验证缺少原生构建检查",
 );
 const scopeSchema = z.object({
@@ -140,14 +148,42 @@ function validatePlatformPlan(request: TaskRequest, preview: TaskPreview) {
     throw new Error("预计提交次数与平台及执行模式不一致");
 }
 
-/** A startable grouped preview must account for every selected group and member. */
+/** Unexpanded observations bind one check list to each instance. */
+function validateObservationPlan(request: TaskRequest, preview: TaskPreview) {
+  const selected = new Set(request.collection.cases.map((row) => row.instanceId));
+  const matches = (row: ExpectedItem) =>
+    selected.has(row.id) && row.instanceId === row.id &&
+    !row.platformId && !row.targetItemId && !row.groupId;
+  const expected = preview.expectedItems;
+  if (!preview.itemVerification || !selected.size || request.collection.groups ||
+      request.targetDefinitions || preview.automaticPlan || preview.groups ||
+      preview.plannedSubmissions !== 0 || preview.selectedCount !== selected.size ||
+      preview.resolvedCount !== selected.size || preview.items.length !== selected.size ||
+      new Set(preview.items.map((row) => row.id)).size !== selected.size ||
+      preview.items.some((row) => !matches(row) || row.verification || row.status !== "ready") ||
+      expected?.length !== selected.size || new Set(expected.map((row) => row.id)).size !== selected.size ||
+      expected.some((row) => !matches(row) || !observationChecks(row.verification)))
+    throw new Error("单项观察必须逐一确认实例与独立预期，且不得提交构建");
+}
+
 export function validateGroupPlan(
   request: TaskRequest,
   preview: TaskPreview,
   descriptor?: CaseTargets,
   supportsGroupVerification = false,
   supportsPlatformVerification?: boolean,
+  supportsItemVerification?: boolean,
 ) {
+  // Live loading requires the capability. Offline reads use the frozen marker.
+  if (supportsItemVerification || preview.itemVerification) {
+    if (supportsItemVerification === false || descriptor || supportsGroupVerification ||
+        supportsPlatformVerification || request.target.buildMode === "automatic")
+      throw new Error("链路不支持独立的单项观察");
+    if (preview.canStart) validateObservationPlan(request, preview);
+    else if (supportsItemVerification === undefined)
+      throw new Error("归档中没有可开始的单项观察计划");
+    return;
+  }
   if (request.target.buildMode === "automatic") {
     if (preview.canStart && supportsGroupVerification && !preview.automaticPlan?.requiresGroupVerification)
       throw new Error("自动预览未确认发现后每组必须提供验证清单");
@@ -315,7 +351,7 @@ export function confirmedScope(
       platformId && (status === "blocked" || status === "not-applicable") ? [[id, status] as const] : []));
     return {
       legacy: false,
-      ...((request.targetDefinitions || expanded) && {
+      ...((request.targetDefinitions || expanded || preview.itemVerification) && {
         caseTargets: descriptor,
         requestDigest: requestDigest(request),
         target: structuredClone(request.target),
@@ -331,6 +367,7 @@ export function confirmedScope(
         instanceId: item.instanceId,
         caseId: item.instanceId ? byId.get(item.instanceId)?.caseId : undefined,
         verification: structuredClone(item.verification),
+        itemVerification: preview.itemVerification,
       })),
     };
   }
@@ -398,6 +435,7 @@ export function sameConfirmedScope(
         i.platformId === other.platformId &&
         i.disposition === other.disposition &&
         i.instanceId === other.instanceId &&
+        i.itemVerification === other.itemVerification &&
         isDeepStrictEqual(i.verification, other.verification) &&
         i.caseId === other.caseId
       );
@@ -525,6 +563,10 @@ export function accountResults(
   }
   if (scope) {
     const expanded = !scope.automaticPlan && scope.items.some((item) => item.platformId);
+    if (scope.items.some((item) => item.itemVerification) &&
+        (task.caseTargets || task.targetQueue || task.groups?.length ||
+          !isDeepStrictEqual(task.requestedTarget, scope.target)))
+      problems.push("单项观察回报与确认目标不一致");
     const groupResults = new Map(task.groups?.map((row) => [row.groupId, row]));
     const nativeOwners = new Map<string, string>();
     const submissions = new Map<string, string>();
@@ -690,6 +732,36 @@ export function accountResults(
               affectedItems.add(item.id);
               problems.push("执行项与预检结论不一致：" + item.id);
             }
+            continue;
+          }
+          if (item.itemVerification && item.verification) {
+            const label = `执行项「${item.title}」（${item.id}）`;
+            const complete = row.status === "passed" || row.status === "failed";
+            const plan = item.verification.checks;
+            const results = new Map(row.checks.map((c) => [c.id, c]));
+            const before = problems.length;
+            if (row.platformId || row.nativeTasks.length || results.size !== row.checks.length ||
+                row.checks.some((c) => !plan.some((p) => p.id === c.id)))
+              problems.push(label + "检查重复或混入未确认的检查、平台或原生任务");
+            let failed = false;
+            for (const check of plan) {
+              const c = results.get(check.id);
+              if (!c && !check.required) continue;
+              if (!c || !isDeepStrictEqual(c.expected, check.expected)) {
+                problems.push(label + "缺少检查或预期不一致：" + check.id);
+                continue;
+              }
+              if (!complete && (c.status === "skipped" || c.status === "unknown")) continue;
+              const matches = isDeepStrictEqual(c.actual, check.expected);
+              if (c.actual == null || c.status !== (matches ? "passed" : "failed"))
+                problems.push(label + "缺少实测值或判定不一致：" + check.id);
+              if (check.required && !matches) failed = true;
+            }
+            if ((complete && (row.status === "failed") !== failed) ||
+                (task.outcome === "passed" && row.status !== "passed") ||
+                (scope.items.length === 1 && task.outcome !== row.status))
+              problems.push(label + "逐项结论与终态不一致");
+            if (before !== problems.length || issue) affectedItems.add(item.id);
             continue;
           }
           if (item.verification && (row.status === "passed" || task.outcome === "passed")) {

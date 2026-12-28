@@ -25,6 +25,7 @@ async function fingerprint(root: string, entry: string) {
           !dir &&
           ![
             "builtin-cases",
+            "cases",
             "plugin",
             "executor",
             "connectors",
