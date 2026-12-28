@@ -541,7 +541,7 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
         const steps = testCase.intent.steps.flatMap(step => step.rule
             ? runnable.operations.filter(op => op.purpose === step.purpose) : [step]);
         const verification = verificationFor(identity.creatorVersion, { platform: testCase.platform, steps });
-        const prepared = await api('prepare-build', [testCase.id, async finalCheck => {
+        const verifyControls = async finalCheck => {
             if (!await ownsForm()) throw Object.assign(new Error('CASE_FORM_CHANGED'), { stopObservation: true });
             await recheck?.();
             if (!finalCheck) return;
@@ -561,10 +561,22 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
                 });
                 throw new Error('BUILD_FORM_BLOCKED');
             }
-        }]);
-        attempted = true;
-        input.phase?.('submission', platformId);
-        await button.click({ noWaitAfter: true });
+        };
+        const { clickObservedBuild } = await import('../../../connectors/launcher/observed-controls.mjs');
+        let prepared;
+        const issued = await clickObservedBuild(button, async () => {
+            prepared = await api('prepare-build', [testCase.id, verifyControls]);
+            attempted = true;
+            input.phase?.('submission', platformId);
+        }, input.signal);
+        if (!issued) {
+            attempted = false;
+            prepared?.cancelUnsent();
+            if (input.signal?.aborted) throw new Error('RUN_STOP_REQUESTED');
+            throw Object.assign(new Error('构建按钮或操作现场已变化，本次未点击'), {
+                inputRefused: true, stopObservation: true,
+            });
+        }
         input.phase?.('receipt', platformId);
         submissionReceipt = await waitForSubmittedTask({ read: async () => {
             const tasks = await api('build-receipts');

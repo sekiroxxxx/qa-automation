@@ -563,7 +563,7 @@ export async function openBuilder(session, { signal, onPanelOpen, onStage, exist
         readAgcConfig: platform => callBuilderModel('agc-config-state', platform),
         preferences: {
             get: platform => callBuilderModel('preferences', platform),
-            async disableAutomaticSudLinkage({ initial, audit, signal, authorize, guard } = {}) {
+            async disableAutomaticSudLinkage({ initial, audit, signal, authorize, guard, beforeWrite } = {}) {
                 if (!initial || !audit) return callBuilderModel('disable-automatic-sud-linkage');
                 // A preference call may coincide with a change of view. Unlike
                 // the verified 2.x mount there is no known 3.x transition to own.
@@ -589,6 +589,7 @@ export async function openBuilder(session, { signal, onPanelOpen, onStage, exist
                 await guard?.();
                 await authorize?.('configuration');
                 if (signal?.aborted) throw new Error('RUN_STOP_REQUESTED');
+                beforeWrite?.();
                 audit.stage = 'write';
                 audit.write = 'pending';
                 await callBuilderModel('disable-automatic-sud-linkage');

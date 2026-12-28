@@ -9,7 +9,7 @@ import { chromium } from 'playwright-core';
 import vm from 'node:vm';
 import { connectBrowser, inspectCreatorWindow, observedCreatorPage } from '../connectors/launcher/creator-session.mjs';
 import { windowObservation } from '../connectors/launcher/window-observation.mjs';
-import { clickObservedOption, loginInstructions, setObservedCheckbox, visibleLoginPrompt } from '../connectors/launcher/observed-controls.mjs';
+import { clickObservedBuild, clickObservedOption, loginInstructions, setObservedCheckbox, visibleLoginPrompt } from '../connectors/launcher/observed-controls.mjs';
 import { remaining, withDeadline } from '../connectors/launcher/common.mjs';
 import { assertInteractive } from '../executor/lifecycle.mjs';
 import choiceMenu from '../executor/core/configuration/choice-menu.js';
@@ -80,7 +80,11 @@ test('readiness and CDP timeouts identify the phase without assuming an expired 
 function renderer() {
     const events = new Map(), modal = { visible: false };
     const context = vm.createContext({
-        crypto, setTimeout,
+        crypto, setTimeout, MutationObserver: class {
+            constructor(callback) { this.callback = callback; }
+            observe(node) { this.node = node; node.notify = this.callback; }
+            disconnect() { delete this.node.notify; }
+        },
         document: { readyState: 'complete', querySelectorAll(selector) {
             return modal.visible && selector.includes('dialog') ? [{ getClientRects: () => [1] }] : [];
         } },
@@ -148,14 +152,146 @@ test('focus, caret movement and outside search permit reuse, a Builder edit and 
     await monitor.remove(active);
 });
 
+test('scene and bundle filters do not hide edits to a real field or numeric steps without input events', async () => {
+    const { frames, active, monitor } = fixture();
+    const { events } = frames[0];
+    await monitor.begin(active);
+    const form = { matches: selector => selector.includes('.builder-form-page') };
+    const filter = { matches: selector => selector.includes('input[type=search]') };
+    const input = { value: '1056' };
+    const box = { matches: selector => selector === '.builder-input.is-number',
+        closest: () => form, querySelector: () => input };
+    const fire = (type, path, key) => events.get(type)({ type, key, isTrusted: true, composedPath: () => [...path, form] });
+    const edits = async () => (await monitor.inspect(active)).builderEdits;
+    for (const type of ['input', 'change']) fire(type, [filter,
+        { matches: s => s === '.builder-search' }, { matches: s => s === '.builder-scene-box' }]);
+    fire('keydown', [input, box], 'ArrowRight');
+    fire('keydown', [input, box], 'ArrowDown'); // already at minimum
+    assert.equal(await edits(), 0);
+    fire('keydown', [input, box], 'ArrowUp');
+    input.value = '1057';
+    fire('keydown', [input, box], 'ArrowDown');
+    input.value = '1056';
+    assert.equal(await edits(), 2);
+    fire('input', [filter]); // same input type, outside a verified query
+    fire('input', [{ type: 'text' }]);
+    assert.equal(await edits(), 4);
+    await monitor.remove(active);
+});
+
+test('only changed business values count as edits after clear or link commands without native change events', async () => {
+    const { frames, active, monitor } = fixture();
+    const { events } = frames[0];
+    await monitor.begin(active);
+    const send = (...path) => events.get('click')({ type: 'click', isTrusted: true, composedPath: () => path });
+    const edits = async () => (await monitor.inspect(active)).builderEdits;
+    const inForm = s => s.includes('.builder-form-page');
+    const field = { value: 'query', type: 'search', closest: inForm,
+        matches: s => field.type === 'search' && s.includes('input[type=search]') };
+    const box = { isConnected: true, querySelector: () => field };
+    const clear = { matches: s => s.includes('.builder-input-clear') || (s.includes(':disabled') && clear.disabled),
+        closest: () => box };
+    const revision = () => frames[0].window[Symbol.for(monitor.key)].buildRevision();
+    send(clear, { matches: s => s === '.builder-search' }, { matches: s => s === '.builder-scene-box' });
+    field.value = '';
+    assert.equal(await edits(), 0);
+    field.type = 'text';
+    send(clear);
+    clear.disabled = true;
+    field.value = 'original';
+    send(clear);
+    assert.equal(revision(), 0);
+    assert.equal(await edits(), 0);
+    clear.disabled = false;
+    send(clear);
+    assert.equal(revision(), 1);
+    assert.equal(await edits(), 0);
+    field.value = '';
+    box.notify();
+    field.value = 'original';
+    assert.equal(await edits(), 1);
+    let linked = false;
+    const action = { dataset: { buildAction: 'compile' }, closest: () => group };
+    const bar = { isConnected: true, querySelectorAll: () => [action] };
+    const group = { querySelector: s => s === '.build-button-link' ? link : action };
+    const link = { matches: s => s.includes('.build-button-link'), classList: { contains: () => linked },
+        closest: s => s === '.builder-build-buttons' ? bar : s === '.build-button-action' ? group : inForm(s) };
+    send(link);
+    bar.notify(); // unrelated re-render
+    assert.equal(await edits(), 1);
+    linked = true;
+    send(link);
+    linked = false;
+    assert.equal(await edits(), 3);
+    await monitor.remove(active);
+});
+
+test('Build uses the pinned node once, rejecting local and sibling actions even after a passive read', async () => {
+    const { frames, active, monitor, page, browser } = fixture();
+    const { context, events, modal } = frames[0];
+    const { document } = context;
+    page.frames = () => [frames[0].frame];
+    browser.contexts()[0].pages = () => [page, { ...page, mainFrame: () => frames[1].frame, frames: () => [frames[1].frame] }];
+    await monitor.begin(active);
+    let clicks = 0, interrupt, lost = false;
+    context.HTMLElement = class { click() { clicks++; } };
+    const node = Object.assign(new context.HTMLElement(), {
+        isConnected: true, ownerDocument: document, getRootNode: () => document,
+        closest: s => s === '.configuration-build-buttons' ? {} : null,
+        matches: s => s.includes('button[data-build-action'), getAttribute: k => k === 'data-build-action' ? 'build' : null,
+        getBoundingClientRect: () => ({ x: 0, y: 0, width: 20, height: 20 }),
+    });
+    document.elementFromPoint = () => node;
+    const handle = { isVisible: () => true, isEnabled: () => true, boundingBox: node.getBoundingClientRect,
+        ownerFrame: () => ({ parentFrame: () => null }), scrollIntoViewIfNeeded() {}, waitForElementState() {},
+        async dispose() {}, async evaluate(fn, data) {
+            if (typeof data === 'object') interrupt?.();
+            const result = vm.runInContext('(' + fn + ')', context)(node, data);
+            if (lost && result === true) throw new Error('click reply lost');
+            return result;
+        } };
+    const button = { page: () => page, elementHandle: () => handle, click: () => assert.fail('fallback click') };
+    const manual = (source, type, key) => source.get(type)({ type, isTrusted: true, key, button: 0, composedPath: () => [node] });
+    for (const [type, key] of [['pointerdown'], ['keydown', 'Enter'], ['keydown', ' '], ['click']]) {
+        assert.equal(await clickObservedBuild(button, async () => {
+            manual(frames[1].events, type, key);
+            await monitor.inspect(active);
+        }), false);
+    }
+    interrupt = () => manual(events, 'click');
+    assert.equal(await clickObservedBuild(button, () => monitor.inspect(active)), false);
+    for (const selector of ['.home-footer-build', '.build-button-link']) {
+        const command = { matches: s => s.includes(selector), getAttribute: () => null,
+            closest: s => s === '.builder-build-buttons' ? {} : s === '.build-button-action'
+                ? { querySelector: () => ({ dataset: { buildAction: 'compile' } }) } : null };
+        interrupt = () => events.get('click')({ type: 'click', isTrusted: true, composedPath: () => [command] });
+        assert.equal(await clickObservedBuild(button, () => monitor.inspect(active)), false);
+        assert.equal((await monitor.inspect(active)).builderEdits, 0);
+    }
+    interrupt = () => { modal.visible = true; };
+    assert.equal(await clickObservedBuild(button, () => monitor.inspect(active)), false);
+    modal.visible = false;
+    interrupt = undefined;
+    assert.equal(clicks, 0);
+    assert.equal(await clickObservedBuild(button, async () => {
+        manual(events, 'keydown', 'ArrowRight');
+        await monitor.inspect(active);
+    }), true);
+    assert.equal(clicks, 1);
+    lost = true;
+    await assert.rejects(clickObservedBuild(button, () => monitor.inspect(active)), /click reply lost/);
+    assert.equal(clicks, 2);
+    assert.equal((await monitor.inspect(active)).safeToClose, false);
+    await monitor.remove(active);
+});
+
 test('portal choices distinguish navigation and the bound automated click from manual changes and undo', async () => {
     const { frames, page, active, monitor } = fixture();
     const { context, events } = frames[0];
     const trigger = { textContent: 'A', isConnected: true, closest: selector => selector.includes('.builder-form-page'),
         getAttribute: name => ({ 'aria-expanded': 'true', 'aria-controls': 'levels' })[name] };
     const list = { id: 'levels', getAttribute: name => name === 'role' ? 'listbox' : null };
-    const option = { isConnected: true, getAttribute: name => name === 'role' ? 'option' : null,
-        matches: selector => selector.includes('.builder-select-option') };
+    const option = { isConnected: true, getAttribute: name => name === 'role' ? 'option' : null };
     context.document.querySelectorAll = selector => selector.includes('[aria-controls]') ? [trigger] : [];
     await monitor.begin(active);
     const session = { inspectWindow: () => monitor.inspect(active) };
@@ -184,6 +320,38 @@ test('portal choices distinguish navigation and the bound automated click from m
     frames[0] = renderer();
     await assert.rejects(check(), /Builder/);
     assert.equal((await session.inspectWindow()).builderEdits, 4);
+    await monitor.remove(active);
+});
+
+test('a Builder shadow trigger owns its portal across delayed changes without counting focus or highlighting', async () => {
+    const { frames, active, monitor } = fixture();
+    const { events } = frames[0];
+    const host = { closest: selector => selector.includes('.builder-form-page') };
+    const menu = { id: 'menu', getAttribute: name => name === 'role' ? 'listbox' : null };
+    const trigger = { textContent: 'A', isConnected: true, getRootNode: () => ({ host }),
+        getAttribute: name => ({ 'aria-controls': 'menu', 'aria-expanded': 'true' })[name] };
+    const option = { textContent: 'B', getAttribute: name => name === 'role' ? 'option' : null };
+    const send = (type, path, key) => events.get(type)({ isTrusted: true, type, key, composedPath: () => path });
+    const count = async () => (await monitor.inspect(active)).builderEdits;
+    await monitor.begin(active);
+    send('click', [trigger, host]);
+    send('keydown', [option, menu], 'ArrowDown');
+    const search = { matches: selector => selector.includes('input[type=search]') };
+    send('input', [search, menu, { matches: selector => selector.includes('.builder-form-page') }]);
+    assert.equal(await count(), 0);
+    send('click', [option, menu]);
+    assert.equal(await count(), 1); // the label has not rendered yet
+    trigger.textContent = 'B';
+    option.textContent = 'A';
+    send('keydown', [option, menu], 'Enter');
+    trigger.textContent = 'A';
+    assert.equal(await count(), 2);
+    send('keydown', [trigger, host], 'Enter');
+    assert.equal(await count(), 2);
+    trigger.textContent = 'C';
+    trigger.notify();
+    trigger.textContent = 'A';
+    assert.equal(await count(), 3);
     await monitor.remove(active);
 });
 

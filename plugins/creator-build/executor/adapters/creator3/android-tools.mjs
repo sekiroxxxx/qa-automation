@@ -73,14 +73,15 @@ async function accessToolProfile(input) {
     if (owner !== 'program' && owner !== 'android') return null;
     if (!reading) {
         if (owner !== input.owner) return null;
-        // Re-read the whole setting in the owning renderer. A path-only
-        // comparison would overwrite a concurrent edit to a sibling option.
+        // Only the path belongs to this request. Preserve other live options.
         let current;
         try { current = await Editor.Profile.getConfig(owner, key, 'global') ?? null; }
         catch { return null; }
         const live = owners();
-        if (live.length !== 1 || live[0].name !== owner || JSON.stringify(current) !== input.expected) return null;
-        try { await Editor.Profile.setConfig(owner, key, input.value, 'global'); return {}; }
+        if (live.length !== 1 || live[0].name !== owner ||
+            (current !== null && (typeof current !== 'object' || Array.isArray(current))) ||
+            current?.path !== input.previousPath) return null;
+        try { await Editor.Profile.setConfig(owner, key, { ...current, path: input.path }, 'global'); return {}; }
         catch { return { error: 'Creator 返回工具路径写入失败，请重新查询已保存的设置' }; }
     }
     const config = await Editor.Profile.getConfig(owner, key, 'global') ?? null;
@@ -275,7 +276,7 @@ async function writeToolPath(session, connection, tool, before) {
         expected: tool.path, previous: current?.path ?? '', acknowledged: false };
     pending.set(tool.field, operation);
     const writing = connection.page.evaluate(accessToolProfile,
-        { owner: before.owner, key: tool.preference, expected: JSON.stringify(current), value: { ...current, path: tool.path } })
+        { owner: before.owner, key: tool.preference, previousPath: current?.path, path: tool.path })
         .then(result => {
             if (result === null) {
                 operation.notIssued = true;

@@ -45,50 +45,152 @@ export function observeDocument({ key, action, entries, childFrames }) {
       builderPanel(),
   });
   if ((action === 'install' || action === 'init') && !window[slot]) {
-    let used = false, click, edit, builderEdits = 0, checkedEdits = 0, documentId;
+    let used = false, click, edit, builderEdits = 0, checkedEdits = 0, buildActions = 0, documentId;
     const builderFields = '.builder-form-page,.configuration-build-buttons';
     const events = ['beforeinput', 'input', 'change', 'drop', 'paste', 'cut', 'keydown', 'click'];
-    const canvasEvents = ['pointerdown', 'mousedown', 'pointermove'];
-    const protect = (conflict = false) => {
-      if (conflict) {
+    const pointerEvents = ['pointerdown', 'mousedown', 'pointermove'];
+    const protect = (conflict = false, invalidateClick = false) => {
+      if (conflict || invalidateClick) {
         documentId ??= crypto.getRandomValues(new Uint32Array(4)).join('-');
-        builderEdits++;
+        if (invalidateClick) buildActions++;
+        else builderEdits++;
       } else if (used) return;
       used = true;
       // The renderer marker works even while disconnected. This callback only
       // retains observed human input when the local document later disappears.
-      try { Promise.resolve(window[key]?.(documentId, builderEdits)).catch(() => {}); } catch {}
+      try { Promise.resolve(window[key]?.(documentId, builderEdits, buildActions)).catch(() => {}); } catch {}
     };
-    const read = () => ({ ...current(), inputObserved: used, documentId, builderEdits, tracked: true });
-    // A Builder select can render its list outside the form and commit via
-    // React without a native change event. Compare only the bound trigger's
-    // displayed label locally, never the search text or keystroke.
-    let checkChoice;
+    const read = () => ({ ...current(), inputObserved: used, documentId, builderEdits, buildActions, tracked: true });
+    // A popup can be outside the trigger's shadow root. Keep the Builder
+    // trigger to resolve its aria-controls link when the option is selected.
+    let opener, checkBinding;
     const automatedChoices = new WeakSet();
-    const observeChoice = event => {
-      checkChoice?.();
-      const path = event.composedPath?.() || [];
-      const option = path.find(node => node.matches?.('.builder-select-option[role=option]'));
-      if (event.type === 'click' && (!option || automatedChoices.delete(option))) return;
-      const list = path.find(node => node.getAttribute?.('role') === 'listbox');
-      const trigger = list?.id
-        ? [...document.querySelectorAll('[aria-expanded=true][aria-controls]')].find(node => node.getAttribute('aria-controls') === list.id)
-        : path.find(node => node.getAttribute?.('aria-expanded') === 'true' && node.getAttribute('aria-controls'));
-      if (!trigger?.closest?.(builderFields)) return;
-      const label = trigger.textContent;
-      const finish = () => {
-        if (checkChoice !== finish) return;
-        checkChoice = undefined;
-        if (!trigger.isConnected || trigger.textContent !== label) protect(true);
+    const inForm = node => {
+      for (let current = node; current; current = current.getRootNode?.()?.host)
+        if (current.closest?.(builderFields)) return true;
+      return false;
+    };
+    // Track just the activated binding across React's delayed render.
+    const watchBinding = (root, changed) => {
+      checkBinding?.(true);
+      const watcher = new MutationObserver(() => finish());
+      const finish = end => {
+        if (checkBinding !== finish) return;
+        const edited = root.isConnected && changed();
+        if (!end && !edited && root.isConnected) return;
+        watcher.disconnect();
+        checkBinding = undefined;
+        if (edited) protect(true);
       };
-      checkChoice = finish;
-      setTimeout(finish, 0);
+      checkBinding = finish;
+      watcher.observe(root, { childList: true, characterData: true, subtree: true, attributeFilter: ['class', 'value'] });
+    };
+    const queryField = (field, path) => field?.matches?.('input[type=search],[role=searchbox]') &&
+      (path.some(node => node.getAttribute?.('role') === 'listbox' || node.matches?.('.builder-select-filter,.history-search')) ||
+       (path.some(node => node.matches?.('.builder-scene-box')) && path.some(node => node.matches?.('.builder-search'))));
+    const observeCommand = path => {
+      const button = path.find(node => node.matches?.('button.builder-input-clear,button.build-button-link'));
+      if (!button || button.matches(':disabled,[aria-disabled=true]')) return;
+      if (button.matches('.builder-input-clear')) {
+        const box = button.closest('.builder-input');
+        const field = box?.querySelector('input');
+        if (!field || !inForm(field) || field.disabled || field.readOnly || !field.value || queryField(field, path)) return;
+        watchBinding(box, () => box.querySelector('input')?.value === '');
+      } else {
+        const bar = button.closest('.builder-build-buttons');
+        const action = button.closest('.build-button-action')?.querySelector('button[data-build-action]')?.dataset.buildAction;
+        if (!bar || !action) return;
+        // A history record's connector does not describe the active form.
+        if (inForm(button)) {
+          const linked = button.classList.contains('is-linked');
+          watchBinding(bar, () => {
+            const target = [...bar.querySelectorAll('button[data-build-action]')].find(node => node.dataset.buildAction === action);
+            const link = target?.closest('.build-button-action')?.querySelector('.build-button-link');
+            return link && link.classList.contains('is-linked') !== linked;
+          });
+        }
+      }
+      // The command invalidates an in-flight click. Subsequent operations
+      // see an edit only if the bound value actually changes.
+      protect(false, true);
+    };
+    const observeChoice = event => {
+      const path = event.composedPath?.() || [];
+      const option = path.find(node => node.getAttribute?.('role') === 'option');
+      const direct = !option && path.find(node => node.matches?.('button,[role=combobox]') ||
+        (node.getAttribute?.('aria-controls') && !node.matches?.('input[type=search],[role=searchbox]')));
+      if (direct && inForm(direct)) opener = direct;
+      if (event.type === 'click' && (!option || automatedChoices.delete(option))) return;
+      if (event.type === 'keydown') {
+        const space = event.key === ' ' && !path[0]?.matches?.('input,textarea,[contenteditable=true]');
+        if (event.isComposing || (event.key !== 'Enter' && !space)) return;
+      }
+      const list = path.find(node => node.getAttribute?.('role') === 'listbox');
+      let trigger = direct;
+      if (list?.id) {
+        const bound = node => node?.isConnected && node.getAttribute('aria-controls') === list.id && inForm(node);
+        const find = root => [...root.querySelectorAll('[aria-controls]')].find(bound);
+        const root = list.getRootNode?.() ?? document;
+        trigger = bound(opener) ? opener : find(root) ?? (root !== document && find(document));
+      }
+      if (!trigger || !inForm(trigger)) return;
+      const id = trigger.getAttribute('aria-controls');
+      if (!id) return;
+      const root = trigger.getRootNode?.() ?? document;
+      const menu = list ?? root.getElementById?.(id) ?? document.getElementById?.(id);
+      if (menu && menu.getAttribute('role') !== 'listbox') return;
+      if (!list && trigger.getAttribute('aria-expanded') !== 'true' && !menu?.getClientRects().length) return;
+      const active = trigger.getAttribute('aria-activedescendant') || menu?.getAttribute('aria-activedescendant');
+      const item = option ?? (active && menu?.querySelectorAll
+        ? [...menu.querySelectorAll('[role=option]')].find(node => node.id === active) : undefined);
+      if (item?.matches?.(':disabled,[aria-disabled=true],[data-disabled]')) return;
+      checkBinding?.(true);
+      // An enabled, distinct option is already targeted even if the caption
+      // is rendered later. Moving the active highlight alone never comes here.
+      const label = trigger.textContent;
+      const selected = item?.getAttribute('aria-selected');
+      if (selected === 'false' || (selected !== 'true' && item?.textContent?.trim() &&
+          item.textContent.trim() !== label.trim())) return protect(true);
+      // Keyboard selection without an active option id: keep only this
+      // trigger under observation across delayed renders and passive reads.
+      watchBinding(trigger, () => trigger.textContent !== label);
       protect();
+    };
+    // Builder's number stepper assigns .value directly. Compare on the next
+    // event or observation, before a second step can undo the first.
+    let checkNumber;
+    const numberStep = event => {
+      if (!event.isTrusted) return;
+      checkNumber?.(true);
+      if (event.type === 'mouseup') return;
+      const box = event.composedPath?.().find(node => node.matches?.('.builder-input.is-number'));
+      const field = box?.querySelector?.('input[type=number]');
+      if (!field || field.disabled || field.readOnly || !inForm(box)) return;
+      const before = field.value;
+      const finish = end => {
+        if (checkNumber !== finish) return;
+        const changed = field.value !== before;
+        if (!end && !changed) return;
+        checkNumber = undefined;
+        if (changed) protect(true);
+      };
+      checkNumber = finish;
+      if (event.type !== 'mousedown') setTimeout(() => finish(true), 0);
+    };
+    const buildButton = 'button[data-build-action="build"]';
+    const manualBuild = event => {
+      const button = event.composedPath?.().find(node => node.matches?.('button[data-build-action],button.builder-preview-retry,button.home-footer-build'));
+      if (!button || button.disabled) return;
+      if (button.matches('.home-footer-build') || ['build', 'rebuild', 'stage:build'].includes(button.getAttribute('data-build-action')) ||
+          (button.matches('.builder-preview-retry') && /^(重新构建|Rebuild)$/i.test(button.innerText.trim())))
+        protect(false, true);
     };
     const mark = event => {
       if (!event.isTrusted) return;
+      if (event.type === 'keydown' && ['ArrowUp', 'ArrowDown'].includes(event.key)) numberStep(event);
+      if (event.type === 'click' || (event.type === 'keydown' && ['Enter', ' '].includes(event.key))) manualBuild(event);
       if (event.type === 'click' || event.type === 'keydown') observeChoice(event);
-      if (event.type === 'click') return;
+      if (event.type === 'click') return observeCommand(event.composedPath?.() ?? []);
       if (event.type === 'keydown' && ['Tab', 'Shift', 'Control', 'Meta', 'Alt'].includes(event.key)) return;
       if (edit && event.composedPath()[0] === edit.input) {
         if (event.type === 'beforeinput' && !edit.before && !edit.changed && !edit.blurring &&
@@ -113,34 +215,51 @@ export function observeDocument({ key, action, entries, childFrames }) {
       }
       // Extra events inside a synchronous attributed input invalidate that
       // operation. Outside it, key presses alone never prove a field changed.
-      protect(!!(edit || click) || ((event.type === 'input' || event.type === 'change') &&
-        event.composedPath?.().some(node => node.matches?.(builderFields))));
+      const path = event.composedPath?.() ?? [];
+      protect(!!(edit || click) || (!queryField(path[0], path) && (event.type === 'input' || event.type === 'change') &&
+        path.some(node => node.matches?.(builderFields))));
     };
-    const canvasInput = event => {
-      if (!event.isTrusted || used || (event.type === 'pointermove' && !event.buttons)) return;
+    const pointerInput = event => {
+      if (!event.isTrusted) return;
+      if (event.type === 'pointerdown' && event.button === 0) manualBuild(event);
+      if (event.type === 'mousedown' && event.button === 0) numberStep(event);
+      if (event.type === 'pointermove' && event.buttons) checkNumber?.();
+      if (used || (event.type === 'pointermove' && !event.buttons)) return;
       if (event.composedPath().some(node => node.localName === 'canvas')) mark(event);
     };
     for (const event of events) window.addEventListener(event, mark, true);
-    for (const event of canvasEvents) window.addEventListener(event, canvasInput, true);
+    for (const event of pointerEvents) window.addEventListener(event, pointerInput, true);
+    window.addEventListener('wheel', numberStep, true);
+    window.addEventListener('mouseup', numberStep, true);
     Object.defineProperty(window, slot, { configurable: true, value: {
       remove() {
+        checkNumber?.(true);
+        checkBinding?.(true);
+        opener = undefined;
         for (const event of events) window.removeEventListener(event, mark, true);
-        for (const event of canvasEvents) window.removeEventListener(event, canvasInput, true);
+        for (const event of pointerEvents) window.removeEventListener(event, pointerInput, true);
+        window.removeEventListener('wheel', numberStep, true);
+        window.removeEventListener('mouseup', numberStep, true);
         delete window[slot];
       },
       read() {
-        checkChoice?.();
+        checkNumber?.();
+        checkBinding?.();
         checkedEdits = builderEdits;
         return read();
       },
       choice(node, start) {
         if (!start) return automatedChoices.delete(node);
+        checkNumber?.(true);
+        checkBinding?.(true);
         if (builderEdits !== checkedEdits || read().modalVisible || !node.isConnected ||
             node.getAttribute('role') !== 'option') return false;
         automatedChoices.add(node);
         return true;
       },
       hit(node, x, y) {
+        checkNumber?.(true);
+        checkBinding?.(true);
         if (builderEdits !== checkedEdits || document.readyState !== 'complete' || read().modalVisible) return false;
         // A hit inside the shadow tree alone cannot rule out an overlay above its host.
         for (;;) {
@@ -150,6 +269,18 @@ export function observeDocument({ key, action, entries, childFrames }) {
           if (root.mode !== 'open') return false;
           node = root.host;
         }
+      },
+      // A passive read may update checkedEdits. The submission uses its own
+      // fixed revision, captured before the final queue and window checks.
+      buildRevision() { return builderEdits + buildActions; },
+      submit(button, revision) {
+        if (!button.isConnected || button.ownerDocument !== document || !button.matches(buildButton) ||
+            button.matches(':active,:disabled,[aria-disabled=true]') || !button.closest('.configuration-build-buttons')) return false;
+        const rect = button.getBoundingClientRect();
+        if (this.buildRevision() !== revision || !rect.width || !rect.height ||
+            !this.hit(button, rect.x + rect.width / 2, rect.y + rect.height / 2) || read().modified) return false;
+        HTMLElement.prototype.click.call(button);
+        return true;
       },
       // Use Chromium's native editing command in one renderer turn. No
       // keyboard event or asynchronous interval is exempt from observation.
@@ -244,6 +375,40 @@ async function reachable(handle, key) {
     frame = frame.parentFrame();
   }
   return !!frame;
+}
+
+// Pin the exact node before preparing the submission. A refused click and a
+// lost renderer reply have different meanings and neither can be replayed.
+export async function clickObservedBuild(button, authorize, signal) {
+  // Non-DOM adapters supply just a command. A real locator must have a live
+  // owner; failed validation never falls back to a second input path.
+  if (!button.page && !button.elementHandle) {
+    await authorize();
+    if (signal?.aborted) return false;
+    await button.click({ noWaitAfter: true });
+    return true;
+  }
+  if (!button.page || !button.elementHandle) return false;
+  const page = button.page();
+  const owner = controlOwners.get(page.context());
+  if (!owner?.isEditorWindow(page.url())) return false;
+  const revision = owner.buildRevision();
+  const handle = await button.elementHandle();
+  if (!handle) return false;
+  try {
+    if (!await reachable(handle, owner.key)) return false;
+    const local = await handle.evaluate((_, key) => window[Symbol.for(key)]?.buildRevision(), owner.key);
+    if (!Number.isSafeInteger(local) || owner.buildRevision() !== revision) return false;
+    await authorize();
+    if (signal?.aborted || owner.buildRevision() !== revision || controlOwners.get(page.context()) !== owner ||
+        !owner.isEditorWindow(page.url())) return false;
+    const issued = await handle.evaluate((node, { key, local }) => {
+      const observer = window[Symbol.for(key)];
+      return observer ? observer.submit(node, local) : false;
+    }, { key: owner.key, local });
+    if (typeof issued !== 'boolean') throw new Error('BUILD_CLICK_UNCONFIRMED');
+    return issued;
+  } finally { await handle.dispose().catch(() => {}); }
 }
 
 // Attribute only the next click on this exact option. Keep Playwright's

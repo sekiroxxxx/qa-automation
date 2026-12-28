@@ -310,8 +310,11 @@ async function observeBuilder({ host, onStage, guardInteraction, builder, view, 
                 await authorize();
             }
             if (!plan && method === 'disable-sud-linkage' && registered.includes('openpaas')) {
-                onStage?.('configuration');
-                const result = await builder.preferences.disableAutomaticSudLinkage({ ...args[0], authorize });
+                // Creator 2 can mount a different platform during get(). Creator 3
+                // only needs a durable checkpoint when it actually issues update().
+                const beforeWrite = () => onStage?.('configuration');
+                if (identity.adapter === 'creator2') beforeWrite();
+                const result = await builder.preferences.disableAutomaticSudLinkage({ ...args[0], authorize, beforeWrite });
                 onStage?.('observation');
                 return result;
             }
@@ -371,9 +374,10 @@ async function observeBuilder({ host, onStage, guardInteraction, builder, view, 
                 }
                 await verifyControls(true);
                 const artifacts = captureArtifacts(identity.projectPath, output, identity.creatorVersion);
-                await authorize();
-                // A manual submission can arrive during the final form/window checks.
+                // Read both queues after validation, then check for edits and
+                // dialogs that arrived during those reads. No further async preflight.
                 await callBuilder('guard');
+                await authorize();
                 checkStop();
                 onStage?.('submission');
                 observedPrimary = undefined;
@@ -381,7 +385,16 @@ async function observeBuilder({ host, onStage, guardInteraction, builder, view, 
                 prepared = { ...output, caseId };
                 resolved = undefined;
                 (report.preparedBuilds ||= []).push(intent);
-                return { baselineTaskIds: baseline.taskIds, outputPath, artifacts };
+                return { baselineTaskIds: baseline.taskIds, outputPath, artifacts,
+                    // Only an explicit pre-click refusal can release this attempt.
+                    // An evaluation error leaves prepared intact for reconciliation.
+                    cancelUnsent() {
+                        if (prepared?.caseId !== caseId || report.preparedBuilds.at(-1) !== intent)
+                            throw new Error('BUILD_CASE_OUT_OF_ORDER');
+                        report.preparedBuilds.pop();
+                        prepared = undefined;
+                        onStage?.('observation');
+                    } };
             }
             if (prepared && method === 'build-receipts') return readEvidence(readReceipts, 'receipt');
             if (prepared && method === 'record-receipt') {

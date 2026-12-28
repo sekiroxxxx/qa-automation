@@ -32,8 +32,8 @@ async function fixture(t, { initial = mobile, linked = false, ready = true, incl
         removeEventListener(name, fn) { if (handlers.get(name) === fn) handlers.delete(name); },
     });
     const window = eventWindow(events);
-    f.input = type => events.get(type)?.({ isTrusted: true, type });
-    f.childInput = () => childEvents.get('input')?.({ isTrusted: true, type: 'input' });
+    f.input = (type, path = []) => events.get(type)?.({ isTrusted: true, type, composedPath: () => path });
+    f.childInput = (type = 'input', path = []) => childEvents.get(type)?.({ isTrusted: true, type, composedPath: () => path });
     let selected = initial.platform, watcher;
     const panel = f.panel = {
         local: {
@@ -180,12 +180,35 @@ test('2.x unrelated input permits verified preference update and restoration, no
         const f = await fixture(t, { linked });
         f.session.inspectWindow = () => ({ automationOwned: true, safeToClose: false, humanEditing: true,
             reasons: ['input-observed'], loginPending: false, builderEdits: 0 });
-        f.hooks.get = () => f.input('keydown');
+        f.hooks.get = () => {
+            f.input('keydown');
+            const path = [{ matches: s => s.includes('input[type=search]') },
+                { matches: s => s.includes('.builder-scene-box .builder-search') }];
+            for (const type of ['pointerdown', 'click', 'beforeinput', 'input', 'change']) f.input(type, path);
+        };
         const report = await f.prepare();
         success(report, mobile);
         assert.equal(f.linked, false);
         assert.equal(f.calls.filter(call => call === 'update:openpaas').length, Number(linked));
     }
+});
+
+test('2.x caret placement and unchanged stepper clicks do not interrupt the SUD mount or return home', async t => {
+    const f = await fixture(t, { linked: true });
+    const clicks = send => {
+        for (const selector of ['input', '.builder-number-down', '.builder-number-actions button']) {
+            const path = [{ matches: s => s === selector }];
+            send('pointerdown', path);
+            send('click', path);
+        }
+    };
+    f.hooks.get = () => { clicks(f.input); clicks(f.childInput); };
+    f.hooks.invoke = () => clicks(f.input);
+    // Include the embedded document only during the preference operation.
+    f.frames = [f.child];
+    f.hooks.update = () => { f.frames = []; };
+    success(await f.prepare(), mobile);
+    assert.equal(f.linked, false);
 });
 
 test('an already ready panel is reused on consecutive preparations', async t => {
@@ -286,7 +309,8 @@ test('history rebuild never triggers a preference read, write or navigation', as
 
 for (const [what, interfere] of [
     ['manual input even on the expected platform', f => f.input('input')],
-    ['manual platform selection', f => f.input('pointerdown')],
+    ['manual platform selection', f => f.input('click', [{ matches: s => s.includes('.platform-card') }])],
+    ['manual Build All', f => f.input('click', [{ matches: s => s.includes('.home-footer-build') }])],
     ['different platform', f => { f.panel.local.actualPlatform = 'web-desktop'; }],
     ['different category', f => { f.panel.activeCategory = 'game'; }],
     ['different route', f => { f.panel.route = 'history'; }],
@@ -549,7 +573,8 @@ test('a closed panel during get keeps the original failure and page evidence', a
 test('user takeover while returning home prevents the remaining restore actions', async t => {
     const f = await fixture(t);
     f.hooks.invoke = action => {
-        if (action === 'home' && f.panel.local.actualPlatform === 'web-desktop') f.input('pointerdown');
+        if (action === 'home' && f.panel.local.actualPlatform === 'web-desktop')
+            f.input('click', [{ matches: s => s.includes('.home-footer-history') }]);
     };
     const report = await f.prepare();
     assert.equal(report.restoration.status, 'failed');
@@ -629,7 +654,11 @@ async function explicitDesktop(t, options = {}) {
         f.tasks = buildHistory.flatMap(group => group.targets.map(row => ({ id: row.taskId, state: row.status, platform: row.platform })));
     }
     session.page.frames = () => [{ evaluate: async () => ({ invalid: options.invalid || [] }) }];
-    session.page.mainFrame().getByRole = () => ({ ...common, async click() {
+    let validated = false;
+    session.page.mainFrame().getByRole = () => ({ ...common, ...options.buildButton, isEnabled() {
+        validated = !!f.intent;
+        return true;
+    }, async click() {
         calls.push('click');
         const id = buildHistory.length + 1;
         primary = { taskId: 'web-' + id, status: 'success', platform: 'web-desktop',
@@ -648,6 +677,13 @@ async function explicitDesktop(t, options = {}) {
     const { observeBuilder } = require('../executor/core/execution/builder-observation');
     const { createBuildSession } = require('../executor/adapters/creator2/frozen-build');
     const binding = await openBuilder2(session);
+    if (options.atFinalQueue) {
+        const read = binding.readQueue;
+        binding.readQueue = async () => {
+            if (validated) { validated = false; options.atFinalQueue(f); }
+            return read();
+        };
+    }
     const run = { id: 'explicit-web', signal: options.signal,
         async beforeSubmit(intent) {
             calls.push('intent'); f.intent = intent;
@@ -744,6 +780,51 @@ for (const action of ['search', 'search-stop', 'edit-undo', 'manual-build']) {
             if (action === 'edit-undo') assert.match(report.interactionBlocked, /Builder/);
             if (action === 'manual-build') assert.ok(require('../executor/core/execution/dispatch-order').executionHold(report));
         }
+    });
+}
+
+for (const action of ['search', 'edit-undo', 'modal', 'stop', 'manual-build']) {
+    test('interference at final queue read: ' + action, async t => {
+        const { assertInteractive } = await import('../executor/lifecycle.mjs');
+        const controller = new AbortController();
+        let reached = false;
+        const session = { inspectWindow: () => ({ automationOwned: true, loginPending: false,
+            humanEditing: reached, reasons: !reached ? [] : action === 'modal' ? ['modal-visible'] : ['input-observed'],
+            builderEdits: reached && action === 'edit-undo' ? 2 : 0 }) };
+        const { calls, report } = await explicitDesktop(t, { signal: controller.signal,
+            guardInteraction: () => assertInteractive(session), atFinalQueue(f) {
+                reached = true;
+                if (action === 'stop') controller.abort();
+                if (action === 'manual-build') f.tasks = [{ id: 'outside', state: 'building', platform: 'web-desktop' }];
+            } });
+        assert.equal(reached, true);
+        assert.equal(calls.filter(c => c === 'click').length, Number(action === 'search'));
+        assert.equal(report.buildSubmitted, action === 'search');
+        if (action === 'edit-undo' || action === 'modal') assert.ok(report.interactionBlocked);
+    });
+}
+
+for (const lost of [false, true]) {
+    test('final renderer ' + (lost ? 'reply lost preserves submission' : 'refusal releases only the unissued click'), async t => {
+        const { controlOwners } = await import('../connectors/launcher/observed-controls.mjs');
+        const context = {};
+        controlOwners.set(context, { key: 'fixture', isEditorWindow: () => true, buildRevision: () => 0 });
+        const handle = { isVisible: () => true, isEnabled: () => true, boundingBox: () => ({}),
+            scrollIntoViewIfNeeded() {}, waitForElementState() {}, ownerFrame: () => ({ parentFrame: () => null }),
+            async dispose() {}, async evaluate(_, args) {
+                if (typeof args === 'string') return 0;
+                if (lost) throw new Error('lost click reply');
+                return false;
+            } };
+        const { report, row, calls } = await explicitDesktop(t, { buildButton: {
+            page: () => ({ context: () => context, url: () => 'fixture' }), elementHandle: () => handle,
+        } });
+        assert.equal(calls.filter(c => c === 'intent').length, 1);
+        assert.equal(calls.includes('click'), false);
+        assert.equal(row.submission.status, lost ? 'unknown' : 'not-submitted');
+        assert.equal(report.buildSubmitted, lost ? null : false);
+        assert.equal(report.preparedBuilds.length, Number(lost));
+        assert.equal(Boolean(require('../executor/core/execution/dispatch-order').executionHold(report)), lost);
     });
 }
 
