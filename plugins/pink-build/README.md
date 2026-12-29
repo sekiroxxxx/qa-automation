@@ -1,6 +1,6 @@
 # PinK 构建执行后端
 
-本页供**源码开发和打包**使用。已经拿到独立包时，直接读包内 README。它来自[分发包使用指南](USAGE.md)，包含两平台命令、改写练习和换人复验步骤。工作台当前只开放 Creator，PinK 通过公开 CLI 运行。
+本页供**源码开发和打包**使用。已经拿到独立包时，直接读包内 README。它来自[分发包使用指南](USAGE.md)，包含两平台命令、改写练习和换人复验步骤。使用桌面开发版单跑构建或接续编辑器检查，见[PinK 集合验收](../../docs/pink-suite-acceptance.md)。
 
 ```text
 plugin/          公共接口适配、任务与归档；internal/ 为原生进程协议
@@ -114,7 +114,7 @@ node .\dist\cli\index.js preview "D:\PinK QA\configuration.json" "D:\PinK QA\out
 npm run package
 ```
 
-默认生成 `release/pink-build/`，目标目录必须尚不存在。保留已有包时，可在 `npm run build` 后执行 `node scripts/package.mjs /absolute/destination` 指定新目录。每个系统和架构单独打包。交付整个目录，包含插件入口、运行依赖、Node 及许可、字段定义和展示信息、两份示例及已有实例交接示例。工作台可发现插件，当前 PinK 的 QA 入口仍为 CLI。
+默认生成 `release/pink-build/`，目标目录必须尚不存在。保留已有包时，可在 `npm run build` 后执行 `node scripts/package.mjs /absolute/destination` 指定新目录。每个系统和架构单独打包。交付整个目录，包含插件入口、运行依赖、Node 及许可、字段定义和展示信息、两份示例及已有实例交接示例。工作台可发现构建插件，独立构建包不含编辑器插件。
 
 打包自动执行[离线验包](scripts/verify-package.mjs)。它使用包内运行时读取字段并预览两个示例，核对就绪状态、检查项和提交数，不连接产品。也可用 `node scripts/verify-package.mjs /absolute/destination` 复核同版本的包。验包通过后，再由接手人从仓库外按包内 README 复验。签名材料、完整工程和运行结果不随包分发。
 

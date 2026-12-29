@@ -1,6 +1,6 @@
 # PinK 层级选区与属性同步
 
-这是一个通过工作台正式宿主运行的编辑器用例。它不启动 PinK，不提交构建，也不需要平台或构建类别。工作台图形界面保持原有入口。安装条件和人工准备见[练习说明](../../docs/pink-editor-exercise.md)及[选区观察](../../examples/pink-editor/selection.md)。
+这是一个通过工作台正式宿主运行的编辑器用例。它不启动 PinK，不提交构建，也不需要平台或构建类别。桌面开发版操作见[PinK 集合验收](../../docs/pink-suite-acceptance.md)。安装条件和人工准备见[练习说明](../../docs/pink-editor-exercise.md)及[选区观察](../../examples/pink-editor/selection.md)。
 
 ## 作为整轮中的一步
 

@@ -177,6 +177,48 @@ test("ambiguous batch times and duplicate matching cards stop instead of accepti
   );
 });
 
+test("PinK 0.0.2.4 history accepts exact success labels only on the matching task's success badge", async (t) => {
+  const visible = { getClientRects: () => [{}] };
+  const toggle = {
+    ...visible,
+    innerText: "Build\n12.29 12:13:46\n1 targets\nsuccess · 1",
+    getAttribute: () => "true",
+  };
+  const badge = {
+    ...visible,
+    innerText: "✓ success",
+    classList: { contains: (name: string): boolean => name === "history-status-success" },
+  };
+  const row = (id: string, status: typeof badge) => ({
+    ...visible,
+    getAttribute: () => id,
+    closest: () => ({ querySelector: () => toggle }),
+    querySelector: () => ({ textContent: "Web Desktop - web-desktop" }),
+    querySelectorAll: () => [status],
+  });
+  const rows = [row("previous", { ...badge }), row("current", badge)];
+  const builder = await adapter(t, {
+    querySelector: () => visible,
+    querySelectorAll: (selector: string) => selector === ".history-page" ? [visible] : rows,
+  } as unknown as Document);
+  builder.bindHistoryPlatformTitle(platform, platformTitle);
+  await builder.revealTask({
+    id: "current", platform, state: "success", progress: 1, createdAt: 1798517626358,
+  });
+  const read = () => builder.successText("web-desktop", platform);
+  for (const label of ["success", "Success", "成功"]) {
+    badge.innerText = "✓ " + label;
+    assert.equal(await read(), label);
+  }
+  for (const label of ["SUCCESS", "not success", "success · 1", "failed"]) {
+    badge.innerText = "✓ " + label;
+    assert.equal(await read(), undefined);
+  }
+  badge.innerText = "✓ success";
+  badge.classList.contains = () => false;
+  assert.equal(await read(), undefined);
+});
+
 test("actual card adapter uses the verified platform title, not the icon URL, and retains mismatch evidence", async (t) => {
   for (const [locale, title, success] of [
     ["en", "Web Desktop", "Success"],

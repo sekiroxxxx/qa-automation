@@ -1,14 +1,15 @@
 # qa-automation
 
-供 QA 和研发共同使用的自动化测试工具。仓库包含 QA Workbench 桌面工作台、Creator 与 PinK 构建执行器，以及两者使用的公共契约。开发和交付统一以 [main](https://github.com/sekiroxxxx/qa-automation/tree/main) 为主线。
+供 QA 和研发共同使用的自动化测试工具。仓库包含 QA Workbench 桌面工作台、Creator 构建、PinK 编辑器和构建执行器，以及公共契约。开发和交付统一以 [main](https://github.com/sekiroxxxx/qa-automation/tree/main) 为主线。
 
-工作台当前开放 Creator 构建测试。QA 可以按版本配置工程、获取平台用例、保存稳定修订、确认计划、查看结果并复验。PinK 构建后端可以独立运行。人工测试与 PinK 工作区保留在源码中，当前界面不开放。
+工作台默认进入 Creator 构建测试。QA 可以按版本配置工程、获取平台用例、保存稳定修订、确认计划、查看结果并复验。体验 PinK 请用本仓库的桌面开发版或命令行。两者共用同一份测试集合，可单跑编辑器检查、单跑 Web 构建，也可按顺序执行并回看整轮。已有 Creator 试用包沿用包内说明。
 
 ## 选择入口
 
 | 我想做什么 | 从这里开始 |
 | --- | --- |
 | 第一次运行 Creator，或查找上次构建 | [配套包使用说明](qa-workbench/TRIAL-BUNDLED.md) · [独立工作台](qa-workbench/TRIAL.md) |
+| 用 PinK 单跑、组合运行或复验一步 | [从准备环境到验收](docs/pink-suite-acceptance.md) · [可移植集合和命令行](qa-workbench/examples/README.md) |
 | 排查测试结果、提交问题、复验修复 | [QA 复验与交接](docs/qa-handoff.md) |
 | 构建、调试、验证工作台或组包 | [工作台开发说明](qa-workbench/README.md) |
 | 扩展平台参数、增加产物判据、使用 CLI | [Creator 执行器](plugins/creator-build/README.md) · [接入器](plugins/creator-build/connectors/launcher/README.md) |
@@ -28,8 +29,8 @@
 
 ## 维护边界
 
-- [跨业务复验](docs/qa-handoff.md#架构复验)使用真实 PinK 后端的离线样本及隔离实例验证管理与对账能力。PinK UI 和人工入口保持关闭。
-- 公共工作台负责数据、导航、任务观察和恢复。Creator 自行组织业务页面。共享控件和构建组件按需组合，历史集合只保留原数据。
+- [跨业务复验](docs/qa-handoff.md#架构复验)覆盖管理和对账。PinK 的桌面与实机验收分开记录。旧面板和人工入口保持关闭。
+- 公共工作台负责数据、导航、任务观察和恢复。各业务组织自己的配置页面。PinK 测试集合只保存业务步骤和修订，本机环境单独绑定。旧个人集合保留原数据。
 - 执行器解释业务约束、操作、判据和证据。产品连接器验证安装、进程、工程和窗口。PinK 与 Creator 各自维护接入逻辑。
 - 公共契约只传递能力、计划和结果。新增平台的产物格式由执行器解释。涉及契约变更时，先更新契约和样例，再构建消费方，验证旧记录仍可读。
 - 用隔离的测试工程、输出和个人数据目录进行开发验证。不要提交实际工程、账号、签名材料、个人设置和运行结果。

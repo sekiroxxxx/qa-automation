@@ -1,19 +1,20 @@
 # PinK 集合执行
 
-工作台公共宿主提供无界面入口。首批接入 PinK 编辑器和构建，暂未接入图形页面。运行需要 Node 24.2+，各包按锁文件安装依赖。按顺序在仓库根目录准备。
+桌面开发版、本机联调服务与命令行共用工作台宿主。当前集合支持 PinK 编辑器和构建。运行需要 Node 24.2+，各包按锁文件安装依赖。按顺序在仓库根目录准备。
 
 ```sh
 npm --prefix contracts/automation run build
 npm --prefix plugins/pink-build run build
 node qa-workbench/scripts/build.mjs --host-only
 node --experimental-test-module-mocks --test qa-workbench/tests/suite-execution.mjs
+node --experimental-test-module-mocks --test qa-workbench/tests/suite-workbench.mjs
 ```
 
-定向检查仅在隔离目录模拟连接、面板观察和构建工作进程，使用真实业务预览、宿主和归档。不能代替产品验收。
+定向检查在隔离目录使用真实业务预览、宿主和归档。工作台检查还会加载编译后的主进程和预加载入口，使用临时本机联调服务，模拟 Electron 窗口与 IPC。检查不启动 PinK，也不代替真实界面和产品验收。
 
 ## 准备和预览
 
-按[编辑器材料说明](../../docs/pink-editor-exercise.md)准备独立测试工程副本和已保存的测试窗口。打开 selfcheck.scene，展开层级并单选 Main Camera。请确认工程适用于 Web Desktop、没有未保存输入或活动任务。仅使用有权操作的实例。程序指向实际可执行文件，Mac 使用应用内的 `Contents/MacOS/PinK`，Windows 使用 `PinK.exe`。CLI 在预览前取程序和工程的真实路径。数据目录须独立于工程、插件和个人目录。
+按[编辑器材料说明](../../docs/pink-editor-exercise.md)准备独立测试工程副本和已保存的测试窗口。打开 selfcheck.scene，展开层级并单选 Main Camera。请确认工程适用于 Web Desktop、没有未保存输入或活动任务。仅使用有权操作的实例。Mac 可选 PinK 的 `.app` 或包内的 `Contents/MacOS/PinK`，Windows 使用 `PinK.exe`。宿主在预览前统一解析程序和工程的真实路径。请按预览中的实际绑定核对。数据目录须独立于工程、插件和个人目录。
 
 ```sh
 node qa-workbench/scripts/suite.mjs --data "$QA_DATA" \
@@ -46,6 +47,10 @@ node qa-workbench/scripts/suite.mjs --data "$QA_DATA" --recover "$RUN_ID"
 复验请从集合副本中移除已完成且无须再执行的步骤，只保留受影响的步骤及必要依赖。显式指定 `--repeat-of "$RUN_ID"`，重新预览并确认。若删去续接来源，先核对是否授权变成独立构建。该参数只关联原轮，仍会执行副本内所有已确认步骤。原轮已核实收尾但文件后来丢失时可显式复验。整轮缺终报、受理或现场未决时只能查原记录、人工核实，本入口不会补写整轮终态或由其派生复验。没有自动续跑和自动重试。
 
 ## 工作台接入
+
+开发版默认从仓库的 `plugins` 目录加载，已保存的执行器目录优先。两条 PinK 链路都需要构建后的连接器。普通浏览器预览没有本机执行能力。工作台移除执行器后，保留原数据目录和输出目录即可回看历史，不恢复控制权。
+
+仅交换集合 JSON。新一轮用本机绑定重新预览，界面和命令行不能交换确认凭据。只有 `suiteStartRejection(error)` 返回明确原因时才可将启动标为未受理。超时或响应丢失时请按原请求号查询，不能自动重新派发。
 
 `automationHandlers` 暴露 `previewSuite({requestId,draftId,inputRev,suite,environment,repeatOf?})`、`startSuite(plan.confirmation)`、`listSuiteRuns()`、`suiteDetail(runId)`、`stopSuite(runId,hostId)`。请求号用新 UUID，确认重传沿用原凭据。同草稿修改后推进 inputRev 重新预览，执行中可另编辑下一轮。环境绑定提供规范程序、工程和数字端口。UI 应校验响应仍对应当前草稿。临时集合无需入库，固定修订引用在更新时显式改副本。编辑器和构建用已安装静态定义，旧 Creator 动态定义和独立入口仍走原逻辑。
 
