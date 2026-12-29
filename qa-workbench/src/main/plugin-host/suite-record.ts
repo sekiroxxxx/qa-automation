@@ -14,6 +14,15 @@ import { atomicWrite, json, publishImmutable, readJson } from "../files.js";
 import { digest, startRef } from "./start-ledger.js";
 import type { PluginHost } from "./index.js";
 
+export class SuiteNotPublished extends Error {
+  constructor(
+    readonly runId: string,
+    cause: unknown,
+  ) {
+    super("整轮初始记录未发布", { cause });
+  }
+}
+
 // The request UUID is known before dispatch. A lost acknowledgement never
 // requires a fresh request. Only the creating host writes subsequent states.
 export class SuiteRecords {
@@ -22,10 +31,14 @@ export class SuiteRecords {
     return join(this.root, z.uuid().parse(id) + ".json");
   }
   async save(run: SuiteRun, first = false) {
-    const save = first ? publishImmutable : atomicWrite;
-    await save(
-      this.path(run.plan.input.requestId),
-      json({ run, checksum: digest(run) }),
+    const { requestId } = run.plan.input;
+    const file = this.path(requestId);
+    const content = json({ run, checksum: digest(run) });
+    if (!first) return atomicWrite(file, content);
+    await publishImmutable(
+      file,
+      content,
+      (cause) => new SuiteNotPublished(requestId, cause),
     );
   }
   async read(id: string) {
@@ -77,6 +90,25 @@ export class SuiteRecords {
   }
 }
 
+// Use only the original settlement. Recovered receipts can explain a result
+// without authorizing another run. Later evidence loss is not a pending start.
+export function repeatBlockedReason(run: SuiteRun): string | undefined {
+  if (!run.finishedAt) return "原轮尚无终报，请先核对原请求";
+  if (run.error) return "原轮记录异常，收尾待核对";
+  for (const [i, step] of run.steps.entries()) {
+    if (["dispatching", "running", "unknown", "waiting"].includes(step.state))
+      return `原轮第 ${i + 1} 步的受理或执行记录仍待核对，不能复验重发`;
+    if (
+      step.taskRef &&
+      (!step.recordDigest ||
+        !step.handoff?.released ||
+        step.handoff.pending ||
+        step.handoff.restoration === "unknown")
+    )
+      return `原轮第 ${i + 1} 步的终报或现场收尾待核对，不能复验重发`;
+  }
+}
+
 type Step = SuiteReport["steps"][number];
 
 async function inspect(
@@ -117,8 +149,15 @@ async function inspect(
   const fingerprint = digest(record);
   if (row.recordDigest && row.recordDigest !== fingerprint)
     issues.push("步骤终报与本轮首次归档不符");
+  // Check the persisted settlement before filling any gaps from a later read.
+  const original =
+    row.recordDigest === fingerprint &&
+    row.originalOutcome === record.task.outcome &&
+    row.handoff &&
+    digest([row.handoff]) === digest([task.handoff]);
   row.recordDigest ??= fingerprint;
   row.originalOutcome ??= record.task.outcome;
+  let resultId: string | undefined;
   const required = record.artifacts.filter((a) => a.required);
   if (!required.length) issues.push("缺少必要原始证据");
   for (const file of required) {
@@ -144,6 +183,11 @@ async function inspect(
           digest([raw.handoff]) !== digest([task.handoff])
         )
           issues.push("原始结果与本轮步骤、前序引用或收尾不一致");
+        else if (
+          original &&
+          record.artifacts.filter((a) => a.kind === "result").length === 1
+        )
+          resultId = file.id;
       }
     } catch (error) {
       issues.push(String(error));
@@ -178,15 +222,14 @@ async function inspect(
   if (!handoff) issues.push("未声明现场收尾状态");
   if (!actual && ["passed", "failed"].includes(task.outcome))
     issues.push("缺少实际实例身份");
-  if (
+  const instanceMismatch =
     actual &&
     (!samePath(actual.executable, String(request.target.executable)) ||
       !samePath(actual.projectPath, String(request.target.projectPath)) ||
       actual.port !== request.target.port ||
       (row.continuation &&
-        digest(actual) !== digest(row.continuation.instance)))
-  )
-    issues.push("实际安装、工程或实例不符合交接条件");
+        digest(actual) !== digest(row.continuation.instance)));
+  if (instanceMismatch) issues.push("实际安装、工程或实例不符合交接条件");
   row.verified = !issues.length;
   row.safe = !!(
     row.verified &&
@@ -197,6 +240,7 @@ async function inspect(
     handoff.restoration !== "unknown" &&
     ["passed", "failed"].includes(task.outcome)
   );
+  if (actual && !instanceMismatch) return resultId;
 }
 
 // Read-only reconstruction. Reconciliation may find an original receipt but
@@ -223,7 +267,9 @@ export async function checkStep(
   }
   if (row.taskRef) {
     try {
-      await inspect(host, plan, row, row.taskRef);
+      const resultId = await inspect(host, plan, row, row.taskRef);
+      if (recover && state.taskRef && resultId)
+        row.verifiedResultArtifactId = resultId;
     } catch (error) {
       row.issues.push(String(error));
     }
@@ -239,6 +285,7 @@ export async function report(
   live: boolean,
 ): Promise<SuiteReport> {
   const { plan } = run;
+  const blocked = repeatBlockedReason(run);
   const steps: Step[] = [];
   for (const [i, state] of run.steps.entries()) {
     const row = await checkStep(host, plan.steps[i], state, !live);
@@ -284,6 +331,8 @@ export async function report(
     runId: plan.input.requestId,
     hostId: host.hostId,
     canStop: live && !run.finishedAt && !run.stopRequested,
+    canRepeat: !blocked,
+    ...(blocked && { repeatBlockedReason: blocked }),
     outcome,
   };
 }

@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import type { State } from "../shared/model";
 import type { SavedCollection } from "../domain/automation/collections";
+import { WorkbenchShell } from "./features/suites/WorkbenchShell";
 import { initializeDraftStore } from "./draftStore";
 import { Feedback } from "./components/Feedback";
 import { PersistenceError } from "./localDatabase";
@@ -95,27 +96,29 @@ export function App() {
     );
   return (
     <Feedback.Provider value={{ text: error, error: !!error }}>
-      <fieldset
-        className="application"
-        disabled={saving}
-        aria-busy={saving}
-        onClick={(e) => {
-          (e.target as HTMLElement)
-            .closest("button")
-            ?.closest("details.more-menu")
-            ?.removeAttribute("open");
-        }}
-      >
-        {error && (
-          <div role="alert" className="feedback error">
-            {error}
-            <button onClick={() => setError("")}>关闭提示</button>
-          </div>
-        )}
-        <Suspense fallback={waiting}>
-          <ActiveModule saved={state.automationCollections} save={save} />
-        </Suspense>
-      </fieldset>
+      <WorkbenchShell library={{ saved: state.automationCollections, save }}>
+        <fieldset
+          className="creator-application"
+          disabled={saving}
+          aria-busy={saving}
+          onClick={(e) => {
+            (e.target as HTMLElement)
+              .closest("button")
+              ?.closest("details.more-menu")
+              ?.removeAttribute("open");
+          }}
+        >
+          {error && (
+            <div role="alert" className="feedback error">
+              {error}
+              <button onClick={() => setError("")}>关闭提示</button>
+            </div>
+          )}
+          <Suspense fallback={waiting}>
+            <ActiveModule saved={state.automationCollections} save={save} />
+          </Suspense>
+        </fieldset>
+      </WorkbenchShell>
     </Feedback.Provider>
   );
 }

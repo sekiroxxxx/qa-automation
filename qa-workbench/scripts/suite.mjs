@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readFile, realpath, stat } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { setTimeout as delay } from "node:timers/promises";
@@ -59,9 +59,6 @@ async function main() {
     ...new Set(suite.steps.map((s) => s.collection.pluginId)),
   ]);
   if (catalog.errors.length) throw Error(catalog.errors.join("；"));
-  const executable = await realpath(f.executable);
-  if (!(await stat(executable)).isFile())
-    throw Error("请选择实际主程序，Mac 使用 .app/Contents/MacOS/PinK");
   const requestId = randomUUID();
   const plan = await api.previewSuite({
     requestId,
@@ -70,8 +67,8 @@ async function main() {
     suite,
     ...(f["repeat-of"] && { repeatOf: f["repeat-of"] }),
     environment: {
-      executable,
-      projectPath: await realpath(f.project),
+      executable: resolve(f.executable),
+      projectPath: resolve(f.project),
       port: Number(f.port ?? 9222),
       ...(f.version !== undefined && { version: f.version }),
       ...(f.materials && { materialsPath: resolve(f.materials) }),

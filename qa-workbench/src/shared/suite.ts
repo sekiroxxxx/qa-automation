@@ -14,6 +14,33 @@ import {
 } from "../domain/automation/suite.js";
 import { pluginSourceSchema, previewContextSchema } from "./automationHost.js";
 
+// Both desktop IPC and the local web service carry errors as plain messages.
+// Recognize only these final, host-issued refusals. Transport and storage
+// failures must still be reconciled by the original request UUID.
+export const suiteRefusal = {
+  superseded: "整轮未受理，草稿已更新，请重新预览",
+  busy: "整轮未受理，已有任务正在执行或收尾，请结束后重新预览",
+  unavailable: "整轮未受理，宿主正在切换或退出，请刷新后重新预览",
+  notReady: "整轮未受理，预览包含不可执行的步骤，请修改后重新预览",
+  unpublished: "整轮未受理，无法写入启动记录，请检查存储空间和权限后重新预览",
+} as const;
+// Only this host-issued envelope carries a variable original-run reason.
+export const repeatRefusalPrefix = "整轮未受理，复验条件已变化。";
+export function suiteStartRejection(error: unknown): string | undefined {
+  // An exception from the isolated preload may have a different prototype.
+  const message =
+    error && typeof error === "object" && "message" in error
+      ? error.message
+      : error;
+  if (
+    typeof message === "string" &&
+    message.startsWith(repeatRefusalPrefix) &&
+    message.length > repeatRefusalPrefix.length
+  )
+    return message;
+  return Object.values(suiteRefusal).find((value) => value === message);
+}
+
 export const suiteConfirmationSchema = z.strictObject({
   requestId: z.uuid(),
   planId: z.uuid(),
@@ -77,11 +104,17 @@ export type SuiteSummary = {
 export type SuiteReport = Omit<SuiteRun, "steps"> & {
   runId: string;
   canStop: boolean;
+  // Eligibility to derive a new plan from the original run, not a start permit.
+  canRepeat?: boolean;
+  repeatBlockedReason?: string;
   hostId: string;
   outcome: "passed" | "failed" | "unknown" | "stopped" | "running" | "blocked";
   steps: (SuiteProgress & {
     task?: AutomationTask;
     artifacts?: AutomationRecord["artifacts"];
+    // Read-only replay of the original result, independent of step completeness.
+    // Recheck the artifact's sha256 against the bytes displayed by the reader.
+    verifiedResultArtifactId?: string;
     directory?: string;
     issues: string[];
     verified: boolean;

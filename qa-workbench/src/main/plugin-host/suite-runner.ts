@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { realpath, stat } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { type TaskPreview } from "@qa/automation-contracts";
 import {
@@ -7,7 +9,9 @@ import {
   type SuiteInput,
 } from "../../domain/automation/suite.js";
 import {
+  repeatRefusalPrefix,
   suiteConfirmationSchema,
+  suiteRefusal,
   type SuitePlan,
   type SuiteRun,
   type SuiteProgress,
@@ -16,12 +20,39 @@ import {
 import { Serial } from "../files.js";
 import { digest, startRef } from "./start-ledger.js";
 import type { PluginHost } from "./index.js";
-import { SuiteRecords, checkStep, report } from "./suite-record.js";
+import {
+  SuiteNotPublished,
+  SuiteRecords,
+  checkStep,
+  repeatBlockedReason,
+  report,
+} from "./suite-record.js";
 import { confirmSource } from "./source.js";
 
 type Live = { run: SuiteRun; done?: Promise<void>; stopSent?: boolean };
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const now = () => new Date().toISOString();
+
+// PinK reports the actual executable and project on handoff. Normalize once
+// before generating any child plan, never rewrite an accepted target.
+async function bindEnvironment(env: SuiteInput["environment"]) {
+  // Resolve the bundle root only. Both selection forms must pass the
+  // in-bundle executable to the plugin's Info.plist and symlink checks.
+  const bundle =
+    process.platform === "darwin" &&
+    /^(.*\.app)(?:\/Contents\/MacOS\/([^/]+))?$/i.exec(resolve(env.executable));
+  if (bundle && bundle[2] && bundle[2] !== "PinK")
+    throw Error("请选择 PinK 应用包或包内的 PinK 主程序");
+  const executable = bundle
+    ? join(await realpath(bundle[1]), "Contents", "MacOS", "PinK")
+    : await realpath(env.executable);
+  if (!(await stat(executable)).isFile())
+    throw Error("请选择 PinK 主程序或 Mac 应用包");
+  const projectPath = await realpath(env.projectPath);
+  if (!(await stat(projectPath)).isDirectory())
+    throw Error("请选择 PinK 测试工程目录");
+  return { ...env, executable, projectPath };
+}
 
 // One owner per desktop host. Only admission, dispatch boundaries and stop
 // are serialized. Never wait for a plugin receipt while holding this queue.
@@ -30,6 +61,7 @@ export class SuiteRunner {
   private queue = new Serial();
   private planning = new Serial();
   private drafts = new Map<string, { inputRev: number; plan?: SuitePlan }>();
+  private refused = new Map<string, string>();
   private live?: Live;
   private failedWrite?: SuiteRun;
   private closing = false;
@@ -47,26 +79,10 @@ export class SuiteRunner {
     for (const { preview } of steps)
       await this.host.discardSuitePreview(preview.pluginId, preview.id);
   }
-  private async checkRepeat({ repeatOf, requestId }: SuiteInput) {
+  private async repeatBlock({ repeatOf, requestId }: SuiteInput) {
     if (!repeatOf) return;
-    if (repeatOf === requestId) throw Error("复验需要新的请求号");
-    // Authorize a new run from the persisted settlement, never a later
-    // projection. A missing artifact is not itself a pending submission.
-    const original = await this.records.read(repeatOf);
-    if (
-      !original.finishedAt ||
-      original.error ||
-      original.steps.some(
-        (s) =>
-          ["dispatching", "running", "unknown", "waiting"].includes(s.state) ||
-          (s.taskRef &&
-            (!s.recordDigest ||
-              !s.handoff?.released ||
-              s.handoff.pending ||
-              s.handoff.restoration === "unknown")),
-      )
-    )
-      throw Error("原轮仍在执行或受理、收尾待核对，禁止复验重发");
+    if (repeatOf === requestId) return "复验需要新的请求号";
+    return repeatBlockedReason(await this.records.read(repeatOf));
   }
   async preview(raw: unknown) {
     this.host.ready();
@@ -77,6 +93,11 @@ export class SuiteRunner {
     const previous = this.drafts.get(draftId);
     if (previous && previous.inputRev > inputRev) throw Error("草稿已过期");
     const ticket: { inputRev: number; plan?: SuitePlan } = { inputRev };
+    if (previous?.plan)
+      this.refused.set(
+        digest(previous.plan.confirmation),
+        suiteRefusal.superseded,
+      );
     this.drafts.set(draftId, ticket);
     const snapshot = structuredClone(raw);
     this.preparing++;
@@ -86,7 +107,9 @@ export class SuiteRunner {
         if (previous?.plan) await this.discard(previous.plan.steps);
         const input = suiteInputSchema.parse(snapshot);
         const { requestId } = input;
-        await this.checkRepeat(input);
+        const blocked = await this.repeatBlock(input);
+        if (blocked) throw Error(blocked);
+        input.environment = await bindEnvironment(input.environment);
         const catalog = this.host.catalog();
         const steps: SuiteStepPlan[] = [];
         try {
@@ -140,7 +163,10 @@ export class SuiteRunner {
           if (this.drafts.get(draftId) !== ticket || this.closing)
             throw Error("整轮草稿已更新");
           if (plan.canStart) ticket.plan = plan;
-          else await this.discard(steps);
+          else {
+            this.refused.set(digest(confirmation), suiteRefusal.notReady);
+            await this.discard(steps);
+          }
           return structuredClone(plan);
         } catch (error) {
           await this.discard(steps);
@@ -163,20 +189,37 @@ export class SuiteRunner {
           throw Error("启动编号已用于另一份计划");
         return { runId };
       }
-      this.host.ready();
-      if (this.closing || this.live) throw Error("宿主正在收尾或已有整轮测试");
+      const key = digest(confirmation);
+      const refused = this.refused.get(key);
+      if (refused) throw Error(refused);
       const ticket = this.drafts.get(confirmation.draftId);
       const plan = ticket?.plan;
-      if (
-        !ticket ||
-        !plan?.canStart ||
-        digest(confirmation) !== digest(plan.confirmation)
-      )
+      if (!ticket || !plan?.canStart || key !== digest(plan.confirmation))
         throw Error("整轮确认已失效，请核对当前计划");
-      await this.checkRepeat(plan.input);
-      this.host.ready();
+      // Only an exact, unused ticket can be definitively refused. Consume it
+      // before awaiting the original run. A missing ticket or missing file
+      // alone cannot prove that a start was not accepted.
+      delete ticket.plan;
+      const refuse = async (reason: string): Promise<never> => {
+        this.refused.set(key, reason);
+        // An executor cache cleanup error cannot revive a revoked ticket.
+        await this.discard(plan.steps).catch((cause) => {
+          throw Error(reason, { cause });
+        });
+        throw Error(reason);
+      };
+      if (this.closing || this.live) return refuse(suiteRefusal.busy);
+      const blocked = await this.repeatBlock(plan.input).catch(
+        () => "无法读取原轮记录，请先核对原请求",
+      );
+      if (blocked) return refuse(repeatRefusalPrefix + blocked);
       if (this.drafts.get(confirmation.draftId) !== ticket)
-        throw Error("整轮草稿已更新");
+        return refuse(suiteRefusal.superseded);
+      try {
+        this.host.ready();
+      } catch {
+        return refuse(suiteRefusal.unavailable);
+      }
       const run: SuiteRun = {
         plan,
         startedAt: now(),
@@ -186,11 +229,12 @@ export class SuiteRunner {
           state: "waiting",
         })),
       };
-      delete ticket.plan;
       this.preparing++;
       try {
         await this.records.save(run, true);
       } catch (error) {
+        if (error instanceof SuiteNotPublished && error.runId === runId)
+          return refuse(suiteRefusal.unpublished);
         await this.discard(plan.steps);
         throw error;
       } finally {

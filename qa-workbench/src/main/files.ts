@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   link,
+  lstat,
   mkdir,
   open,
   readFile,
@@ -92,17 +93,35 @@ export async function atomicWrite(path: string, bytes: string | Uint8Array) {
 export async function publishImmutable(
   path: string,
   bytes: string | Uint8Array,
+  unpublished?: (cause: unknown) => Error,
 ): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
   const temp = path + "." + randomUUID() + ".tmp";
-  const handle = await open(temp, "wx", 0o600);
+  let handle;
   try {
+    await mkdir(dirname(path), { recursive: true });
+    handle = await open(temp, "wx", 0o600);
     try {
       await handle.writeFile(bytes);
       await handle.sync();
     } finally {
       await handle.close();
     }
+  } catch (error) {
+    if (handle) await safeRemove(temp).catch(() => {});
+    // Only staging failed. A concurrent entry (even a dangling symlink)
+    // or an unreadable destination still precludes a definitive refusal.
+    if (
+      unpublished &&
+      (await lstat(path).then(
+        () => false,
+        (e) => e.code === "ENOENT",
+      ))
+    )
+      throw unpublished(error);
+    throw error;
+  }
+  // From the first publication attempt on, preserve the original error.
+  try {
     try {
       await withWindowsRetry(() => link(temp, path));
     } catch (error) {

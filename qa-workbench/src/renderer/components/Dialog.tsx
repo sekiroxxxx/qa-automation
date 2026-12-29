@@ -10,6 +10,8 @@ import {
 import { hasHostAccess } from "../browserBridge";
 import { Feedback } from "./Feedback";
 
+// A modal makes controls outside it inert, including the global stop button.
+export const DialogTaskAction = createContext<ReactNode>(null);
 export const DialogDraftSlot = createContext<HTMLElement | null>(null);
 
 export function Dialog({
@@ -30,6 +32,7 @@ export function Dialog({
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   const feedback = useContext(Feedback);
+  const taskAction = useContext(DialogTaskAction);
   const [draftSlot, setDraftSlot] = useState<HTMLDivElement | null>(null);
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
@@ -60,6 +63,8 @@ export function Dialog({
         <button aria-label="关闭弹窗" onClick={onClose} className="icon-button">
           ×
         </button>
+        {/* showModal focuses the first control. Never default to stopping a run. */}
+        {taskAction}
       </header>
       <DialogDraftSlot.Provider value={draftSlot}>
         <div className="dialog-body">

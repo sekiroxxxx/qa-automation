@@ -36,7 +36,7 @@ export function builderUiLabels(kind: string, label: string): string[] {
           构建: ["Build", "build"],
         }
       : kind === "status"
-        ? { 成功: ["Success"] }
+        ? { 成功: ["Success", "success"] }
         : kind === "enum"
           ? {
               开启: ["On"],

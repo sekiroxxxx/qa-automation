@@ -12,3 +12,5 @@
 @import "../features/creator/execution.css" layer(creator);
 @import "../features/creator/report.css" layer(creator);
 @import "../features/creator/compact.css" layer(creator);
+
+@import "../features/suites/suites.css" layer(suites);
