@@ -67,7 +67,7 @@ export function createCreatorApplication({ sessions, store, planFor, verifyRecei
     function controlled(id, source, action) {
         return sessions.lifecycle ? sessions.lifecycle.run(id, action, source) : action();
     }
-    async function checkPlan(targets, starting = false) {
+    async function checkPlan(targets, plan, starting = false) {
         await sessions.checkAdmission?.('execute', targets);
         if (!sessions.checkAdmission && sessions.uncertain) throw new Error('上一轮现场待确认：' + sessions.uncertain);
         if (starting) {
@@ -75,7 +75,10 @@ export function createCreatorApplication({ sessions, store, planFor, verifyRecei
                 if (target.creationReceiptId) await verifyReceipt(target.creationReceiptId, target);
             }
         }
-        await sessions.checkOwnedTargets?.(targets);
+        // A waiting connection only observes identity. A later close still
+        // performs its own live Builder check in closeOwned.
+        const identityOnly = !!plan.queue && targets.every(target => target.cleanup === 'wait');
+        await sessions.checkOwnedTargets?.(targets, { identityOnly });
         const paths = new Set(targets.filter(t => t.launchMode === 'dashboard').map(t => t.dashboardPath));
         for (const path of paths) await sessions.refreshDashboard?.(path);
         if (shuttingDown) throw new Error('执行器正在退出');
@@ -106,7 +109,7 @@ export function createCreatorApplication({ sessions, store, planFor, verifyRecei
                         const targets = targetsOf(plan);
                         checkTargetSupport(plan, targets);
                         const dependencies = targets.map(item => item.target);
-                        await checkPlan(dependencies);
+                        await checkPlan(dependencies, plan);
                         permits.issue(ticket, { plan, targets, dependencies, revision: stamp(dependencies),
                             references: plan.queue ? [] : confirmed.referencesFor(targets, scope) });
                     });
@@ -133,7 +136,7 @@ export function createCreatorApplication({ sessions, store, planFor, verifyRecei
         const check = () => {
             if (changed(permit)) throw new Error('执行现场已变化，请重新预览');
         };
-        await checkPlan(dependencies, true);
+        await checkPlan(dependencies, plan, true);
         check();
         await store.assertUnused(plan.preview.requestId);
         check();

@@ -72,6 +72,7 @@ import { SessionAccess } from "./session-access.js";
 import { normalizePathKey, samePath } from "../../shared/platformPaths.js";
 
 import { SuiteRunner } from "./suite-runner.js";
+import type { StorageChecks } from "./runtime.js";
 
 export class PluginHost {
   readonly suites: SuiteRunner;
@@ -107,6 +108,7 @@ export class PluginHost {
   private plugins = new Map<string, AutomationPlugin>();
   private descriptors: PluginDescriptor[] = [];
   private errors: string[] = [];
+  private readonly loadErrors = new Map<string, string>();
   private directories = new Map<string, string>();
   // Control is scoped to a start acknowledged by this host instance. Disk
   // snapshots remain readable across restarts, but cannot grant control.
@@ -131,6 +133,9 @@ export class PluginHost {
       pluginsDirectory: string;
       bundledDirectory?: string;
       workbenchBuild?: string;
+      verifyBundledPlugins?: (ids: string[]) => Promise<void>;
+      storage?: StorageChecks;
+      compactOnRead?: boolean;
       outputDirectory: string;
       dataDirectory: string;
       nodePath: string;
@@ -143,9 +148,20 @@ export class PluginHost {
   ready() {
     if (this.closing || this.exiting) throw new Error("宿主正在切换或退出，请刷新后重试");
   }
-  async load(onlyDirectory?: string | string[]) {
+  checkStorage(ids: string[]) {
+    const { storage, dataDirectory, outputDirectory } = this.options;
+    storage?.data(dataDirectory, ids);
+    storage?.output(outputDirectory, ids);
+  }
+  async load(selection?: string | string[] | { pluginIds: string[] }) {
+    const byId = typeof selection === "object" && !Array.isArray(selection);
+    const onlyDirectory = byId ? undefined : selection;
+    // CLI selects the required packages together. Desktop discovery checks
+    // each package separately so one unavailable business does not hide others.
+    if (byId) await this.options.verifyBundledPlugins?.(selection.pluginIds);
     this.descriptors = [];
     this.errors = [];
+    this.loadErrors.clear();
     const entries = await readdir(this.options.pluginsDirectory, {
       withFileTypes: true,
     }).catch((e: NodeJS.ErrnoException) => {
@@ -153,6 +169,11 @@ export class PluginHost {
       this.errors.push("插件目录无法读取：" + e.message);
       return [];
     });
+    // Check identities before importing either copy. Two factories with
+    // one ID would share the same data area, even if neither is selected.
+    const candidates = new Map<string, {
+      name: string; root: string; manifest: { id: string; entry: string };
+    }>();
     for (const entry of entries
       .filter((e) => e.isDirectory() && (onlyDirectory === undefined ||
         (Array.isArray(onlyDirectory) ? onlyDirectory.includes(e.name) : e.name === onlyDirectory)))
@@ -174,6 +195,27 @@ export class PluginHost {
             entry: z.string().min(1),
           })
           .parse(await readJson(manifestPath));
+        // A selected business is identified by its manifest, even when its
+        // folder has a version suffix. Do not import unrelated plugins.
+        if (byId && !selection.pluginIds.includes(manifest.id)) continue;
+        const previous = candidates.get(manifest.id);
+        if (previous) {
+          const issue = `执行器标识重复 ${manifest.id}：${previous.name}、${entry.name}`;
+          this.errors.push(issue);
+          this.loadErrors.set(manifest.id, issue);
+        } else candidates.set(manifest.id, { name: entry.name, root, manifest });
+      } catch (e) {
+        this.errors.push(entry.name + "：" + (e instanceof Error ? e.message : String(e)));
+      }
+    }
+    for (const [id, { name, root, manifest }] of candidates) {
+      if (this.loadErrors.has(id)) continue;
+      try {
+        if (this.options.verifyBundledPlugins) {
+          if (id !== name) throw Error("执行器目录与安装清单标识不符");
+          if (!byId) await this.options.verifyBundledPlugins([id]);
+        }
+        this.checkStorage([id]);
         const file = await realpath(resolve(root, manifest.entry));
         const rel = relative(root, file);
         if (!rel || rel.startsWith("..") || isAbsolute(rel))
@@ -250,12 +292,25 @@ export class PluginHost {
         );
         this.descriptors.push(descriptor);
       } catch (e) {
-        this.errors.push(
-          entry.name + "：" + (e instanceof Error ? e.message : String(e)),
-        );
+        const issue = name + "：" + (e instanceof Error ? e.message : String(e));
+        this.errors.push(issue);
+        this.loadErrors.set(id, issue);
       }
     }
     return this.catalog();
+  }
+  suitePlugin(id: string) {
+    // Two packages claiming one identity must not silently select the first.
+    const issue = this.loadErrors.get(id);
+    if (issue) throw Error(issue);
+    const plugin = this.descriptors.find((p) => p.id === id);
+    if (!plugin) throw Error("未加载执行器：" + id);
+    return plugin;
+  }
+  async confirmSuiteSource(id: string, entry: string) {
+    await this.options.verifyBundledPlugins?.([id]);
+    this.checkStorage([id]);
+    await confirmSource(entry);
   }
   catalog() {
     return {
@@ -530,6 +585,7 @@ export class PluginHost {
   }
   async prepareCases(pluginId: string, input: unknown, raw?: unknown) {
     this.ready();
+    this.checkStorage([pluginId]);
     const request = prepareCasesRequestSchema.parse(input);
     const plugin = this.plugin(pluginId);
     const chain = this.chain(pluginId, request.chainId);
@@ -779,6 +835,11 @@ export class PluginHost {
     this.operations++;
     let preview;
     try {
+      if (request.suite && this.options.verifyBundledPlugins) {
+        await this.options.verifyBundledPlugins([pluginId]);
+        current();
+      }
+      this.checkStorage([pluginId]);
       preview = previewSchema.parse(
         await this.plugin(pluginId).preview(structuredClone(request), scope),
       );
@@ -876,10 +937,14 @@ export class PluginHost {
     let sourceFailure: string | undefined;
     try {
       const source = this.sources.get(pluginId)!;
-      await confirmSource(source.entry).catch((error) => {
+      try {
+        if (!request.suite) await this.options.verifyBundledPlugins?.([pluginId]);
+        await confirmSource(source.entry);
+        this.checkStorage([pluginId]);
+      } catch (error) {
         sourceFailure = "执行器来源无法确认，未派发：" + String(error);
         throw new IntentWriteError(sourceFailure);
-      });
+      }
       await this.ledger.begin(
         snapshot,
         descriptor.version,
@@ -982,6 +1047,7 @@ export class PluginHost {
       };
       this.receipts.set(key, receipt);
       try {
+        this.options.storage?.data(this.options.dataDirectory, [pluginId]);
         await atomicWrite(
           this.receiptPath({ pluginId, taskId: task.id }),
           json(receipt),
@@ -1072,16 +1138,20 @@ export class PluginHost {
         return saved.resolution;
       }
       const descriptor = this.descriptors.find((p) => p.id === pluginId);
+      const current = this.sources.get(pluginId);
       if (
         !saved.snapshot ||
         saved.pluginVersion !== descriptor?.version ||
-        saved.entry !== this.sources.get(pluginId)?.entry ||
+        saved.entry !== current?.entry ||
         (saved.pluginSource &&
-          saved.pluginSource.codeDigest !==
-            this.sources.get(pluginId)?.codeDigest) ||
+          saved.pluginSource.codeDigest !== current.codeDigest) ||
+        (saved.pluginSource?.workbenchBuild !== undefined &&
+          saved.pluginSource.workbenchBuild !== current.workbenchBuild) ||
         !samePath(saved.output, this.options.outputDirectory)
       )
         return unknownStart(ref, "原执行器或输出位置已变化，请核对原记录");
+      await this.options.verifyBundledPlugins?.([pluginId]);
+      this.checkStorage([pluginId]);
       const plugin = this.plugin(pluginId);
       const route = this.chain(pluginId, chainId);
       let result: StartResolution;
@@ -1435,8 +1505,17 @@ export class PluginHost {
     }
     const archiveVerified = Boolean(final && !imported && !issues.length);
     if (archiveVerified && origin && record) {
+      let compact = this.options.compactOnRead !== false;
+      if (compact && this.options.storage) {
+        try {
+          this.options.storage.data(this.options.dataDirectory, [ref.pluginId]);
+        } catch {
+          // An unsafe cache destination does not invalidate the original record.
+          compact = false;
+        }
+      }
       try {
-        origin = await this.ledger.finish(origin, record);
+        origin = await this.ledger.finish(origin, record, compact);
       } catch (e) {
         issues.push("确认缓存收尾失败：" + String(e));
       }
@@ -1595,6 +1674,7 @@ export class PluginHost {
       )
     )
       throw new Error("已有同编号任务，未替换原记录");
+    this.options.storage?.output(dirname(directory), []);
     await mkdir(dirname(directory), { recursive: true });
     try {
       // Reserve a new run directory; even an incomplete existing archive is owned elsewhere.

@@ -1,1 +1,5 @@
-{ "id": "pink-editor", "entry": "index.mjs" }
+{
+  "id": "pink-editor",
+  "entry": "index.mjs",
+  "requires": { "pink-build": "1.1.0" }
+}

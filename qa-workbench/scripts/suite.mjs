@@ -1,17 +1,24 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { PluginHost } from "../dist-electron/main/plugin-host/index.js";
+import {
+  hasRuntimeLayout,
+  workbenchRuntime,
+} from "../dist-electron/main/plugin-host/runtime.js";
 import { automationHandlers } from "../dist-electron/main/plugin-host/bridge.js";
+import { portableSuite } from "../dist-electron/domain/automation/suite.js";
 
 const str = { type: "string" },
   flag = { type: "boolean" };
 const { values: f } = parseArgs({
   options: {
     data: str,
+    "runtime-root": str,
     suite: str,
     executable: str,
     project: str,
@@ -29,20 +36,67 @@ const print = (value) => console.log(JSON.stringify(value, null, 2));
 const read = async (path) => JSON.parse(await readFile(path, "utf8"));
 if (
   !f.data ||
+  f["runtime-root"] === "" ||
   [f.view, f.recover, f.list, f.suite].filter(Boolean).length !== 1 ||
   (f.run && !f.suite) ||
   (f.suite && (!f.executable || !f.project))
 )
   throw Error(
-    "需要 --data 目录，并选择 --list、--view 运行号、--recover 运行号 或 --suite 集合文件 --executable 程序 --project 工程 [--run]",
+    "需要 --data 数据目录，可指定 --runtime-root 运行根目录（包含 plugins），并选择 --list、--view 运行号、--recover 运行号 或 --suite 集合文件 --executable 程序 --project 工程 [--run]",
   );
+// Both <repo>/qa-workbench/scripts and <resources>/app/scripts use this layout.
+// Never search another installation or read GUI preferences as a fallback.
+const localRoot = resolve(import.meta.dirname, "../..");
+const runtimeRoot = resolve(f["runtime-root"] ?? localRoot);
+const pluginsDirectory = resolve(runtimeRoot, "plugins");
+const data = resolve(f.data);
+const runtime = workbenchRuntime(resolve(import.meta.dirname, ".."));
+const installedTarget = () =>
+  existsSync(resolve(runtimeRoot, "app/build-info.json")) ||
+  hasRuntimeLayout(resolve(runtimeRoot, "app"));
+const { workbenchBuild } = runtime;
+const dataDirectory = resolve(data, "plugins");
+const outputDirectory = resolve(data, "automation");
 const host = new PluginHost({
-  pluginsDirectory: resolve(import.meta.dirname, "../../plugins"),
-  dataDirectory: resolve(f.data, "plugins"),
-  outputDirectory: resolve(f.data, "automation"),
+  pluginsDirectory,
+  bundledDirectory: workbenchBuild ? resolve(localRoot, "plugins") : undefined,
+  workbenchBuild,
+  dataDirectory,
+  outputDirectory,
+  verifyBundledPlugins: runtime.verifySelection ? verifySelection : undefined,
+  // A read before source and data-path checks must not compact old snapshots.
+  compactOnRead:
+    Boolean(f.suite) || (!runtime.verifySelection && !installedTarget()),
   nodePath: process.execPath,
 });
+console.error(
+  JSON.stringify({
+    runtimeRoot,
+    pluginsDirectory,
+    dataDirectory: data,
+    workbenchBuild,
+    nodePath: process.execPath,
+    nodeVersion: process.version,
+  }),
+);
 const api = automationHandlers(() => host);
+async function verifySelection(pluginIds) {
+  if (!runtime.verifySelection) {
+    if (installedTarget())
+      throw Error("请使用运行目录配套的 Node 和 app/scripts/suite.mjs");
+    return;
+  }
+  await runtime.verifySelection(runtimeRoot, process.execPath, pluginIds);
+  runtime.storage.data(dataDirectory, pluginIds, "--data ");
+  runtime.storage.output(outputDirectory, pluginIds, "--data ");
+}
+async function load(pluginIds) {
+  if (!runtime.verifySelection) await verifySelection(pluginIds);
+  const catalog = await host.load({ pluginIds });
+  for (const { id, version } of catalog.plugins)
+    console.error(JSON.stringify({ id, version, ...catalog.sources[id] }));
+  for (const issue of catalog.errors) console.error(issue);
+}
 const display = (report) => {
   print(report);
   if (report.outcome !== "passed") process.exitCode = 1;
@@ -51,14 +105,26 @@ async function main() {
   if (f.list) return print(await api.listSuiteRuns());
   if (f.view) return display(await api.suiteDetail(f.view));
   if (f.recover) {
-    await host.load(["pink-editor", "pink-build"]);
+    // Resolve archived receipts first. Only a still-unresolved original
+    // request needs a plugin, and the host verifies its pinned source.
+    const report = await api.suiteDetail(f.recover);
+    const ids = report.steps.flatMap((state, i) =>
+      !state.taskRef && state.state === "unknown"
+        ? [report.plan.steps[i].preview.pluginId]
+        : [],
+    );
+    if (!ids.length) return display(report);
+    try {
+      await load([...new Set(ids)]);
+    } catch (error) {
+      console.error("无法核对原执行器，保留原请求待核对", error.message);
+      return display(report);
+    }
     return display(await api.suiteDetail(f.recover));
   }
-  const suite = await read(f.suite);
-  const catalog = await host.load([
-    ...new Set(suite.steps.map((s) => s.collection.pluginId)),
-  ]);
-  if (catalog.errors.length) throw Error(catalog.errors.join("；"));
+  const suite = portableSuite(await read(f.suite));
+  const ids = [...new Set(suite.steps.map((s) => s.collection.pluginId))];
+  await load(ids);
   const requestId = randomUUID();
   const plan = await api.previewSuite({
     requestId,
@@ -92,6 +158,7 @@ async function main() {
   } finally {
     terminal.close();
   }
+  await verifySelection(ids);
   let accepted = false,
     interrupt = false,
     stopping;

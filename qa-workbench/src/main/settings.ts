@@ -3,6 +3,7 @@ import { access, mkdir, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import { atomicWrite, json, readJson, Serial } from "./files.js";
+import type { StorageChecks } from "./plugin-host/runtime.js";
 import { isAbsolutePath, normalizePathKey } from "../shared/platformPaths.js";
 import {
   settingsInputSchema,
@@ -35,6 +36,7 @@ export class SettingsStore {
   constructor(
     readonly dataPath: string,
     private defaults: { pluginsDirectory: string; nodePath: string },
+    private storage?: StorageChecks,
   ) {
     this.file = join(dataPath, "settings-v2.json");
   }
@@ -102,6 +104,8 @@ export class SettingsStore {
       const stored = await this.stored(),
         previous = await this.read();
       const outputDirectory = resolve(input.outputDirectory);
+      this.storage?.userData(this.dataPath);
+      this.storage?.output(outputDirectory);
       try {
         await mkdir(outputDirectory, { recursive: true });
         await access(outputDirectory, constants.R_OK | constants.W_OK);

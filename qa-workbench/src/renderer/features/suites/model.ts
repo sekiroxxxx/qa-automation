@@ -7,8 +7,9 @@ import {
   type PluginDescriptor,
   type Suite,
 } from "@qa/automation-contracts";
-import { isAbsolutePath } from "../../../shared/platformPaths.js";
+
 import {
+  portableSuite,
   suiteInputSchema,
   suiteRequest,
 } from "../../../domain/automation/suite";
@@ -19,24 +20,10 @@ import {
   type StableCase,
 } from "../../../domain/automation/stableCases";
 export type Step = Suite["steps"][number];
-export type Kind = "editor" | "build";
-export type Scope = Kind | "suite" | "repeat";
 export type Chain = PluginDescriptor["chains"][number];
-export type Business = { kind: Kind; plugin: PluginDescriptor; chain: Chain };
-export const names = {
-  editor: "PinK 编辑器",
-  build: "PinK 构建",
-  suite: "测试集合",
-  repeat: "复验草稿",
-};
-// Static product adapters. The installed descriptors own the case catalog.
-// A workbench build (including Creator-only releases) needs only src/.
-const adapters = {
-  editor: { pluginId: "pink-editor", chainId: "editor" },
-  build: { pluginId: "pink-build", chainId: "build" },
-};
+export type Business = { plugin: PluginDescriptor; chain: Chain };
 export const uid = () => crypto.randomUUID();
-export const storageKey = (scope: Scope) => "pink-suite.v1." + scope;
+export const storageKey = (scope: string) => "pink-suite.v1." + scope;
 export const environmentSchema = z.object({
   executable: z.string(),
   projectPath: z.string(),
@@ -91,33 +78,6 @@ export function newDraft(
     repeatOf,
   };
 }
-export function catalog(plugins: PluginDescriptor[]): Business[] {
-  return (["editor", "build"] as const).flatMap((kind) => {
-    const { pluginId, chainId } = adapters[kind];
-    const plugin = plugins.find((p) => p.id === pluginId);
-    const chain = plugin?.chains.find(
-      (c) =>
-        c.id === chainId &&
-        c.selectionMode === "cases" &&
-        c.supportsSuite &&
-        c.supportsResolveStart &&
-        (kind === "editor"
-          ? c.supportsItemVerification
-          : c.supportsExecutionGroups && c.supportsPlatformVerification),
-    );
-    return plugin && chain ? [{ kind, plugin, chain }] : [];
-  });
-}
-export function businessFor(available: Business[], step: Step) {
-  return available.find(
-    (b) =>
-      b.plugin.id === step.collection.pluginId &&
-      b.chain.id === step.collection.chainId,
-  );
-}
-export const isEditor = (step: Step) =>
-  step.collection.pluginId === adapters.editor.pluginId &&
-  step.collection.chainId === adapters.editor.chainId;
 export function member(def: CaseDefinition): CollectionMember {
   return {
     instanceId: uid(),
@@ -174,40 +134,6 @@ export function updateRevision(
   }
   return next;
 }
-export function createStep({ kind, plugin, chain }: Business): Step {
-  return {
-    stepId: uid(),
-    collection: {
-      id: uid(),
-      pluginId: plugin.id,
-      chainId: chain.id,
-      title: names[kind],
-      revision: chain.revision,
-      cases:
-        kind === "editor" && chain.cases.length === 1
-          ? [member(chain.cases[0])]
-          : [],
-      ...(kind === "build" && {
-        groups: [{ groupId: uid(), title: "组合 1", members: [] }],
-      }),
-    },
-    ...(kind === "build" && {
-      options: {
-        mode: chain.targetDefaults.mode,
-        platforms: Array.isArray(chain.targetDefaults.platforms)
-          ? chain.targetDefaults.platforms
-          : [],
-      },
-    }),
-  };
-}
-export function appendStep(suite: Suite, step: Step) {
-  const previous = suite.steps.at(-1);
-  const next = { ...structuredClone(step), stepId: uid() };
-  if (previous && !isEditor(next) && isEditor(previous))
-    next.followStepId = previous.stepId;
-  return { ...suite, steps: [...suite.steps, next] };
-}
 export function relationProblem(steps: Step[]) {
   return steps.findIndex(
     (s, i) =>
@@ -232,40 +158,6 @@ export function problem(e: unknown) {
     return prefix + "请核对 " + issue.path.join(".") + " " + issue.message;
   }
   return e instanceof Error ? e.message : String(e);
-}
-export function portable(raw: unknown) {
-  const suite = suiteSchema.parse(raw);
-  // Reject dropped keys and paths, including those nested in business parameters.
-  const serialized = JSON.stringify(suite, (_, v) => {
-    if (
-      typeof v === "string" &&
-      (isAbsolutePath(v, "posix") ||
-        isAbsolutePath(v, "win32") ||
-        /^file:\/\//i.test(v))
-    )
-      throw Error("集合中含本机路径，请改用本机环境或材料引用。");
-    return v;
-  });
-  if (!equalData(JSON.parse(serialized), raw))
-    throw Error("集合含未识别的字段，未保存或载入。请核对文件版本。");
-  if (!suite.title.trim()) throw Error("请填写集合名称。");
-  for (const [i, s] of suite.steps.entries()) {
-    const opt = s.options ?? {};
-    if (
-      isEditor(s)
-        ? Object.keys(opt).length || s.collection.groups
-        : typeof opt.mode !== "string" ||
-          !["build", "configuration"].includes(opt.mode) ||
-          !Array.isArray(opt.platforms) ||
-          !opt.platforms.length ||
-          opt.platforms.some((v) => typeof v !== "string") ||
-          Object.keys(opt).some((k) => !["mode", "platforms"].includes(k))
-    )
-      throw Error("步骤 " + (i + 1) + " 的业务类型、平台或执行方式无效。");
-    if (s.collection.groups?.some((g) => !g.members.length))
-      throw Error("步骤 " + (i + 1) + " 有空组合，请选入字段。");
-  }
-  return suite;
 }
 export function equalData(a: unknown, b: unknown): boolean {
   if (a === b) return true;
@@ -311,7 +203,7 @@ export function stableSnapshot(
   if (revisionDifferences(step, b.chain).length)
     throw Error("请先核对并更新当前步骤的目录修订。");
   const definitions = selectedDefinitions(collection, b.chain.cases);
-  portable({
+  portableSuite({
     ...newDraft().suite,
     steps: [{ ...step, collection }].map(
       ({ requires, followStepId, ...s }) => s,
@@ -351,7 +243,7 @@ export function applyStable(step: Step, b: Business, entry: StableCase): Step {
         : z.array(z.string()).parse(target.materialIds),
   };
   const { requires, followStepId, ...standalone } = candidate;
-  portable({ ...newDraft().suite, steps: [standalone] });
+  portableSuite({ ...newDraft().suite, steps: [standalone] });
   return candidate;
 }
 // The host inspects the original settlement. Today's evidence cannot grant
@@ -385,7 +277,7 @@ export function repeatSelection(suite: Suite, chosen: string[]) {
 export function matchingPlan(
   plan: SuitePlan,
   input: SuitePlan["input"],
-  available?: Business[],
+  plugins?: PluginDescriptor[],
 ) {
   const c = plan.confirmation;
   return (
@@ -406,13 +298,13 @@ export function matchingPlan(
       // The host resolves .app bundles and symlinks. Reuse its request mapper
       // with the resolved paths, but never use a current catalog for history.
       if (
-        available &&
+        plugins &&
         !equalData(
           request,
           suiteRequest(
             plan.input,
             s,
-            businessFor(available, s)?.plugin,
+            plugins.find((plugin) => plugin.id === s.collection.pluginId),
             request.requestId,
           ),
         )

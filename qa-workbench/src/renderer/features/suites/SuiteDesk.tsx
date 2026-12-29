@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   collectionMembers,
   suiteSchema,
+  type PluginDescriptor,
   type Suite,
 } from "@qa/automation-contracts";
 import type { SuitePlan } from "../../../shared/suite";
@@ -12,7 +13,23 @@ import { useDraft, useViewState } from "../../components/useDraft";
 import { awaitDraftWrite } from "../../draftStore";
 import { Dialog } from "../../components/Dialog";
 import { StudioIcon } from "../automation/StudioIcon";
-import { StepEditor } from "./StepEditor";
+import {
+  portableSuite,
+  suiteStepError,
+} from "../../../domain/automation/suite";
+import {
+  appendStep,
+  canFollow,
+  createStep,
+  entriesFor,
+  scopeTitle,
+  stepEntry,
+  suiteWorkspace,
+  titleOf,
+  workspaces,
+  type Entry,
+  type Scope,
+} from "./workspaces";
 import {
   EnvironmentDialog,
   SaveDialog,
@@ -23,20 +40,14 @@ import {
 import { PlanReview } from "./PlanReview";
 import { type Runs } from "./useSuiteRuns";
 import {
-  appendStep,
   binding,
-  businessFor,
-  createStep,
   draftSchema,
   edited,
   emptyEnvironment,
   environmentSchema,
-  isEditor,
   matchingPlan,
   missingCases,
-  names,
   newDraft,
-  portable,
   problem,
   relationProblem,
   repeatBlock,
@@ -44,10 +55,8 @@ import {
   storageKey,
   uid,
   updateRevision,
-  type Business,
   type Step,
   type Draft,
-  type Scope,
 } from "./model";
 
 const shelfKey = "pink-suite.library.v1",
@@ -57,7 +66,7 @@ type DialogName =
   "copy" | "save" | "open" | "env" | "stable" | "revision" | "materials";
 type Props = {
   scope: Scope;
-  available: Business[];
+  plugins: PluginDescriptor[];
   errors: string[];
   reload: () => void;
   library: Library;
@@ -69,8 +78,8 @@ type Props = {
 };
 export function SuiteDesk({
   scope,
-  available,
-  errors,
+  plugins,
+  errors: pluginErrors,
   reload,
   library,
   runs,
@@ -79,16 +88,25 @@ export function SuiteDesk({
   switchScope,
   hasRepeat,
 }: Props) {
-  const single = scope === "editor" || scope === "build";
-  const singleBusiness = available.find((b) => b.kind === scope);
+  const workspace = workspaces.find((w) => w.id === scope);
+  const single = !!workspace;
+  const direct = workspace && entriesFor(workspace, plugins)[0];
+  const choices = entriesFor(suiteWorkspace, plugins);
+  const errors = [
+    ...pluginErrors,
+    ...choices.flatMap(({ action, problem }) =>
+      problem ? [titleOf(action) + " · " + problem] : [],
+    ),
+  ];
+  const title = scopeTitle(scope);
   const key = storageKey(scope);
   const [initial] = useState(() => {
     const draft = newDraft();
-    if (singleBusiness)
+    if (direct?.business)
       draft.suite = {
         ...draft.suite,
-        title: names[scope],
-        steps: [createStep(singleBusiness)],
+        title,
+        steps: [createStep(direct)],
       };
     return draft;
   });
@@ -96,12 +114,21 @@ export function SuiteDesk({
   const shelf = useDraft<Suite[]>(shelfKey, [], shelfSchema);
   const env = useDraft(envKey, emptyEnvironment, environmentSchema);
   const focus = useViewState(key + ".step", "", z.string());
-  const draft = store.draft;
+  // Saving the environment with a missing plugin could persist an empty
+  // single-workspace draft. Seed only that empty slot when it becomes usable.
+  const draft =
+    direct?.business && !store.draft.suite.steps.length
+      ? { ...store.draft, suite: initial.suite }
+      : store.draft;
   const { suite, repeatOf } = draft;
   const { steps } = suite;
   const step = steps.find((s) => s.stepId === focus.draft) ?? steps[0];
   const i = steps.indexOf(step);
-  const business = step && businessFor(available, step);
+  const entries = steps.map((s) => stepEntry(s, plugins));
+  const entry = entries[i];
+  const business = entry?.business;
+  const action = entry?.action;
+  const Editor = action?.Editor;
   const diff = business ? revisionDifferences(step, business.chain) : [];
   const missing = business
     ? missingCases(step, business.chain)
@@ -121,10 +148,17 @@ export function SuiteDesk({
   const scroll = useRef<HTMLDivElement>(null);
   const lock = useRef(false);
   const invalid = store.storageError || env.storageError || shelf.storageError;
-  const stale = steps.findIndex((s) => {
-    const b = businessFor(available, s);
-    return !b || !!revisionDifferences(s, b.chain).length;
+  const problems = entries.map(({ business: b, problem, action }, n) => {
+    if (problem || !b) return problem ?? "业务不可用";
+    if (workspace && (workspace.actions[0] !== action || steps.length !== 1))
+      return "原草稿与当前工作区不匹配";
+    if (revisionDifferences(steps[n], b.chain).length)
+      return "请先核对固定修订";
+    if (steps[n].followStepId && (!n || !canFollow(steps[n - 1], steps[n])))
+      return "无法确认续接来源与步骤兼容，请核对原配置";
+    return undefined;
   });
+  const stale = problems.findIndex(Boolean);
   useEffect(() => {
     live.current = true;
     return () => {
@@ -166,7 +200,7 @@ export function SuiteDesk({
     dialog(undefined);
     setReplace(undefined);
   }
-  function add(b: Business) {
+  function add(b: Entry) {
     const next = appendStep(suite, createStep(b));
     edit(next, next.steps.at(-1)?.stepId);
   }
@@ -174,6 +208,10 @@ export function SuiteDesk({
     const rows = steps.slice();
     let selected = step.stepId;
     if (action === "copy") {
+      if (step.followStepId && !canFollow(steps[copyAfter], step)) {
+        fail("无法核实副本的续接来源，请先核对步骤及执行器。");
+        return;
+      }
       const copy = {
         ...structuredClone(step),
         stepId: uid(),
@@ -214,7 +252,7 @@ export function SuiteDesk({
     try {
       const f = await chooseFile();
       if (!f) return;
-      const next = portable(
+      const next = portableSuite(
         JSON.parse((await f.text()).replace(/^\uFEFF/, "")),
       );
       if (!live.current) return;
@@ -227,7 +265,7 @@ export function SuiteDesk({
   }
   function exportSuite() {
     try {
-      const value = portable(suite);
+      const value = portableSuite(suite);
       download(value.id + "-r" + value.revision + ".json", value);
       inform("已请求导出集合，不含本机绑定。");
       fail("");
@@ -250,6 +288,11 @@ export function SuiteDesk({
       fail("请使用支持集合的工作台桌面版。");
       return;
     }
+    if (stale >= 0) {
+      focus.setDraft(steps[stale].stepId);
+      fail(suiteStepError(stale, steps[stale], problems[stale]).message);
+      return;
+    }
     if (!env.draft.executable || !env.draft.projectPath) {
       dialog("env");
       return;
@@ -263,17 +306,13 @@ export function SuiteDesk({
         steps.some((s) => !collectionMembers(s.collection).length)
       )
         throw Error("请先为每个步骤选入用例或构建字段。");
-      if (stale >= 0)
-        throw Error(
-          "步骤 " + (stale + 1) + " 缺少匹配的执行器或修订，请先核对。",
-        );
       const environment = binding(env.draft);
       const input = {
         requestId: uid(),
         draftId: draft.draftId,
         inputRev: draft.inputRev,
         environment,
-        suite: portable(suite),
+        suite: portableSuite(suite),
         ...(repeatOf && { repeatOf }),
       };
       setBusy("正在核对安装、材料和各步预期…");
@@ -291,7 +330,7 @@ export function SuiteDesk({
       }
       const plan = await window.qa.previewSuite(input);
       if (id !== ticket.current) return;
-      if (!matchingPlan(plan, input, available))
+      if (!matchingPlan(plan, input, plugins))
         throw Error("宿主返回的预览与草稿不一致，请重新预览。");
       setBase(base?.plan);
       review(plan);
@@ -339,7 +378,7 @@ export function SuiteDesk({
   return (
     <>
       <div className="ps-title">
-        <h1>{preview ? "确认执行计划" : names[scope]}</h1>
+        <h1>{preview ? "确认执行计划" : title}</h1>
         {preview ? (
           <span className="ps-help">请先核对下面所有步骤，再一次确认执行</span>
         ) : (
@@ -442,16 +481,12 @@ export function SuiteDesk({
               {single ? (
                 <>
                   <h3>独立测试</h3>
-                  <p className="ps-help">
-                    {scope === "editor"
-                      ? "选择用例后，先预览操作和检查项。"
-                      : "选择平台和执行方式，可将多个字段放入同一组合。"}
-                  </p>
+                  <p className="ps-help">{workspace.actions[0].hint}</p>
                   {step && (
                     <>
                       <div className="ps-summary">
                         <b>{collectionMembers(step.collection).length}</b> 已选
-                        {scope === "editor" ? "用例" : "字段"}
+                        {workspace.actions[0].unit}
                         {step.collection.groups &&
                           " · " + step.collection.groups.length + " 组"}
                       </div>
@@ -500,8 +535,9 @@ export function SuiteDesk({
                       <span>
                         <strong>{s.collection.title}</strong>
                         <small>
-                          {isEditor(s) ? "编辑器" : "构建"} ·{" "}
+                          {entries[n].action?.name ?? "未登记业务"} ·{" "}
                           {collectionMembers(s.collection).length} 项
+                          {entries[n].problem && " · 不可用"}
                           {s.followStepId ? " · 续接" : ""}
                           {s.requires?.length ? " · 有依赖" : ""}
                         </small>
@@ -509,19 +545,21 @@ export function SuiteDesk({
                     </button>
                   ))}
                   <small>添加步骤</small>
-                  {(["editor", "build"] as const).map((k) => {
-                    const b = available.find((v) => v.kind === k);
+                  {choices.map((b) => {
+                    const a = b.action;
+                    const label = titleOf(a);
                     return (
                       <button
                         className="ps-add"
-                        aria-label={"添加" + names[k] + "步骤"}
-                        disabled={!b}
-                        key={k}
-                        onClick={() => b && add(b)}
+                        aria-label={"添加" + label + "步骤"}
+                        disabled={!b.business}
+                        key={a.pluginId + "/" + a.chainId}
+                        title={b.problem}
+                        onClick={() => b.business && add(b)}
                       >
                         <StudioIcon name="plus" />
-                        {names[k]}
-                        {!b && " · 不可用"}
+                        {label}
+                        {!b.business && " · 不可用"}
                       </button>
                     );
                   })}
@@ -596,7 +634,10 @@ export function SuiteDesk({
                           >
                             下移
                           </button>
-                          <button onClick={() => arrange("copy")}>
+                          <button
+                            disabled={!business}
+                            onClick={() => arrange("copy")}
+                          >
                             复制步骤
                           </button>
                           <button
@@ -613,6 +654,10 @@ export function SuiteDesk({
                             <input
                               type="checkbox"
                               checked={!!step.followStepId}
+                              disabled={
+                                !step.followStepId &&
+                                !canFollow(steps[i - 1], step)
+                              }
                               onChange={(e) =>
                                 change({
                                   ...step,
@@ -668,26 +713,35 @@ export function SuiteDesk({
                               : ""}
                         </button>
                       </div>
-                      {i > 0 && (
+                      {i > 0 && action && business && (
                         <p className="ps-help">
                           {step.followStepId
                             ? "仅接入原实例。续接要求现场可安全交接，前一步断言失败仍可继续。"
-                            : isEditor(step)
-                              ? "仅接入已有实例。"
-                              : "独立构建可启动 PinK。"}
+                            : action.standalone + "。"}
                           勾选「须先通过」会额外要求对应步骤通过。
                         </p>
                       )}
                     </>
                   )}
-                  {!business ? (
+                  {!business || !Editor ? (
                     <div className="ps-note warn">
                       <strong>
-                        缺少可用的 {step?.collection.pluginId ?? names[scope]}{" "}
-                        执行器
+                        {step
+                          ? step.collection.pluginId +
+                            " / " +
+                            step.collection.chainId
+                          : title}
+                        {" · "}
+                        {entry?.problem ??
+                          direct?.problem ??
+                          "缺少可用的业务配置"}
                       </strong>
                       <p>
-                        请检查执行器目录及版本，重新加载后再试。已有运行记录仍可查看。
+                        {errors.length
+                          ? "请查看左侧「目录诊断」，核对执行器来源和版本。"
+                          : "请检查执行器目录及版本。"}
+                        修正后请等运行中的任务结束，再重开工作台加载执行器。
+                        已有运行记录仍可查看。
                       </p>
                     </div>
                   ) : (
@@ -709,7 +763,7 @@ export function SuiteDesk({
                         </div>
                       )}
                       {!diff.length && (
-                        <StepEditor
+                        <Editor
                           key={step.stepId + "." + step.collection.id}
                           step={step}
                           business={business}
@@ -786,7 +840,8 @@ export function SuiteDesk({
           save={(v) => {
             env.setDraft(v);
             clear();
-            store.setDraft({ ...draft, inputRev: draft.inputRev + 1 });
+            if (!single || steps.length)
+              store.setDraft({ ...draft, inputRev: draft.inputRev + 1 });
           }}
           close={close}
         />

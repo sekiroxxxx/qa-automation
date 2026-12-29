@@ -1,4 +1,5 @@
-import { cp, mkdir, realpath, readFile, writeFile } from "node:fs/promises";
+import { stagePinkBuild } from "./stage-runtime.mjs";
+import { cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { resolve, join, dirname, basename } from "node:path";
 import { verifyPackage } from "./verify-package.mjs";
 
@@ -23,31 +24,7 @@ await writeFile(
   join(destination, "connectors/README.md"),
   "# PinK 实例交接\n\n请先阅读[同一安装的串行使用](../README.md#同一安装的串行使用)，再使用[已有实例交接示例](scenarios/usage.mjs)。\n",
 );
-await cp(join(root, "dist"), join(destination, "dist"), {
-  recursive: true,
-  filter: (path) => !path.endsWith(".test.js") && !path.endsWith(".test.d.ts"),
-});
-await mkdir(join(destination, "builtin-cases"));
-for (const file of ["schema.json", "presentation.json"])
-  await cp(join(root, "builtin-cases", file), join(destination, "builtin-cases", file));
-for (const name of ["zod", "playwright-core", "@qa/automation-contracts"]) {
-  const source = await realpath(join(root, "node_modules", name));
-  const target = join(destination, "node_modules", name);
-  await mkdir(target, { recursive: true });
-  if (name.startsWith("@qa/")) {
-    await cp(join(source, "package.json"), join(target, "package.json"));
-    await cp(join(source, "dist"), join(target, "dist"), { recursive: true });
-  } else await cp(source, target, { recursive: true });
-}
-// Keep the runtime entry and record the bundled contract, without a checkout-relative dependency.
-const pkg = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
-const contract = JSON.parse(
-  await readFile(join(destination, "node_modules/@qa/automation-contracts/package.json"), "utf8"),
-);
-pkg.dependencies["@qa/automation-contracts"] = contract.version;
-pkg.scripts = { start: pkg.scripts.start };
-delete pkg.devDependencies;
-await writeFile(join(destination, "package.json"), JSON.stringify(pkg, null, 2) + "\n");
+await stagePinkBuild(root, destination);
 await mkdir(join(destination, "runtime"));
 await cp(
   process.execPath,

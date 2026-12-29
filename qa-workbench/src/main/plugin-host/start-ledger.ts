@@ -381,7 +381,7 @@ export class StartLedger {
       resolution,
     };
   }
-  async finish(origin: TaskOrigin, record: AutomationRecord) {
+  async finish(origin: TaskOrigin, record: AutomationRecord, compact = true) {
     return this.serial.run(async () => {
       const ref = startRefSchema.parse(origin);
       const entry = await this.read(ref);
@@ -393,6 +393,7 @@ export class StartLedger {
         return origin;
       if (!matchesRecord(record, entry) || record.task.id !== origin.taskId)
         throw new Error("归档与原启动凭据不一致");
+      if (!compact) return origin;
       if (record.preview.automaticPlan) {
         const executions = record.task.discoveries?.flatMap((d) =>
           d.platforms.flatMap((p) =>

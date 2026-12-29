@@ -1,13 +1,15 @@
-import { createHash } from "node:crypto";
+import { treeDigest } from "./runtime-digest.mjs";
 import {
   cp,
   mkdir,
-  readdir,
   readFile,
   writeFile,
   realpath,
 } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
+import { pathToFileURL } from "node:url";
+
+export { treeDigest };
 
 // Include untracked runtime files, but never copy a developer's installed
 // packages, launch scenarios, fixtures or project data into the application.
@@ -57,33 +59,16 @@ export async function stageCreatorInputs(root, destination) {
   };
 }
 
-export async function treeDigest(directory, omitDependencies = false) {
-  const entries = await readdir(directory, {
-    recursive: true,
-    withFileTypes: true,
-  });
-  const files = [];
-  for (const entry of entries) {
-    const file = relative(directory, join(entry.parentPath, entry.name));
-    if (entry.isSymbolicLink())
-      throw new Error("组包资源不能引用符号链接：" + file);
-    if (
-      entry.isFile() &&
-      !(omitDependencies && file.startsWith("node_modules" + sep))
-    )
-      files.push(file);
-  }
-  const hash = createHash("sha256");
-  const normalized = files
-    .map((file) => [file, file.split(sep).join("/")])
-    .sort(([, a], [, b]) => (a < b ? -1 : a > b ? 1 : 0));
-  for (const [file, posixPath] of normalized) {
-    const digest = createHash("sha256")
-      .update(await readFile(join(directory, file)))
-      .digest("hex");
-    hash.update(JSON.stringify([posixPath, digest]));
-  }
-  return hash.digest("hex");
+// Always take the readers and connectors from the same installed tree.
+export async function pinEditorPair(editor) {
+  const file = join(editor, "qa-plugin.json");
+  const manifest = JSON.parse(await readFile(file, "utf8"));
+  const peer = JSON.parse(await readFile(join(editor, "../pink-build/package.json"), "utf8"));
+  if (!peer.version || manifest.requires["pink-build"] !== peer.version)
+    throw Error("PinK 编辑器与构建插件版本不配套");
+  const { sharedRevision } = await import(pathToFileURL(join(editor, "shared/revision.mjs")).href);
+  manifest.sharedSha256 = await sharedRevision(editor);
+  await writeFile(file, JSON.stringify(manifest, null, 2) + "\n");
 }
 
 export async function stageTrialApplication(root, app, productName, build) {

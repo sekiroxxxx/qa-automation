@@ -11,7 +11,7 @@ import {
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { access, copyFile, mkdir, readFile, stat } from "node:fs/promises";
+import { copyFile, mkdir, readFile, stat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { recordSchema, taskRefSchema } from "@qa/automation-contracts";
@@ -29,6 +29,7 @@ import { recognizeProject } from "../shared/projectSelection.js";
 import { launchTarget } from "./desktop/launch.js";
 import { automationHandlers } from "./plugin-host/bridge.js";
 import { PluginHost } from "./plugin-host/index.js";
+import { workbenchRuntime } from "./plugin-host/runtime.js";
 import { startWebHost } from "../development/hostService.js";
 import { routeFileSchema } from "../shared/model.js";
 const directory = dirname(fileURLToPath(import.meta.url));
@@ -40,9 +41,20 @@ const hiddenTest =
   !!process.env.QA_PLUGINS_DIR &&
   process.env.QA_HIDDEN_TEST === "1";
 if (hiddenTest) app.dock?.hide();
-if (process.env.QA_DATA_DIR)
-  app.setPath("userData", resolve(process.env.QA_DATA_DIR));
+const runtime = workbenchRuntime(
+  app.getAppPath(),
+  app.isPackaged ? process.resourcesPath : undefined,
+);
 app.setName("QA Workbench");
+try {
+  const requested = process.env.QA_DATA_DIR && resolve(process.env.QA_DATA_DIR);
+  runtime.storage?.userData(requested || app.getPath("userData"));
+  if (requested) app.setPath("userData", requested);
+} catch (error) {
+  dialog.showErrorBox("请检查工作台数据目录", String(error));
+  app.quit();
+  process.exit(1);
+}
 if (!app.requestSingleInstanceLock()) {
   app.quit();
   process.exit(0);
@@ -66,27 +78,14 @@ async function boot() {
   await app.whenReady();
   if (process.platform === "win32") Menu.setApplicationMenu(null);
   const store = new StateStore(app.getPath("userData"));
-  const bundledNode = join(
-    process.resourcesPath,
-    "runtime",
-    process.platform === "win32" ? "node.exe" : "node",
+  const settings = new SettingsStore(
+    store.root,
+    {
+      pluginsDirectory: process.env.QA_PLUGINS_DIR || runtime.pluginsDirectory,
+      nodePath: process.env.QA_AUTOMATION_NODE || runtime.nodePath,
+    },
+    runtime.storage,
   );
-  const defaultNodePath =
-    process.env.QA_AUTOMATION_NODE ||
-    (app.isPackaged &&
-    (await access(bundledNode)
-      .then(() => true)
-      .catch(() => false))
-      ? bundledNode
-      : "");
-  const settings = new SettingsStore(store.root, {
-    pluginsDirectory:
-      process.env.QA_PLUGINS_DIR ||
-      (app.isPackaged
-        ? join(process.resourcesPath, "plugins")
-        : resolve(app.getAppPath(), "../plugins")),
-    nodePath: defaultNodePath,
-  });
   let preferences = settings.defaultValues(),
     settingsError = "";
   try {
@@ -94,22 +93,13 @@ async function boot() {
   } catch (e) {
     settingsError = e instanceof Error ? e.message : String(e);
   }
-  // A missing release label must not prevent reading local archives.
-  const workbenchBuild = app.isPackaged
-    ? z.object({ buildId: z.string() }).safeParse(
-        await readJson(join(app.getAppPath(), "build-info.json")).catch(() => null),
-      ).data?.buildId
-    : undefined;
-  const createHost = () =>
+  const createHost = async () =>
     new PluginHost({
       ...preferences,
-      workbenchBuild,
-      bundledDirectory: app.isPackaged
-        ? join(process.resourcesPath, "plugins")
-        : undefined,
+      ...(await runtime.hostOptions(preferences)),
       dataDirectory: join(store.root, "plugins"),
     });
-  let host = createHost();
+  let host = await createHost();
   if (!settingsError) await host.load();
   const mutations = new Serial();
   const id = z.string().min(1).max(300);
@@ -242,7 +232,7 @@ async function boot() {
       const input = settingsInputSchema.parse(value);
       preferences = await host.changeSettings(() => settings.save(input));
       settingsError = "";
-      host = createHost();
+      host = await createHost();
       await host.load();
       return preferences;
     }),
@@ -255,7 +245,8 @@ async function boot() {
         : kind === "plugins"
           ? preferences.pluginsDirectory
           : store.root;
-    await mkdir(path, { recursive: true });
+    if (kind === "output") runtime.storage?.output(path);
+    if (!runtime.storage || kind !== "plugins") await mkdir(path, { recursive: true });
     await openDirectory(path);
   });
   invoke("pickProject", async () => {
@@ -318,6 +309,7 @@ async function boot() {
       "attachments",
       attachmentId + extname(path),
     );
+    runtime.storage?.userData(store.root);
     await mkdir(dirname(destination), { recursive: true });
     await copyFile(path, destination);
     return { id: attachmentId, name: basename(path), path: destination };
@@ -408,6 +400,7 @@ async function boot() {
         cancelId: 0,
       });
       if (confirmation.response !== 1) return null;
+      runtime.storage?.userData(store.root);
       const restoredFiles: { path: string; bytes: Buffer }[] = [];
       for (const run of candidate.runs)
         for (const issue of run.issues)

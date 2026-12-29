@@ -11,16 +11,8 @@ import type {
 import { Dialog } from "../../components/Dialog";
 import { statusLabels } from "../../components/statusLabels";
 import { StudioIcon } from "../automation/StudioIcon";
-import { Overrides } from "./StepEditor";
-import { isBuildReport, PinkBuildSummary } from "./PinkBuildSummary";
-import {
-  equalData,
-  isEditor,
-  names,
-  problem,
-  valueText,
-  type Step,
-} from "./model";
+import { impact, recordedAction, titleOf } from "./workspaces";
+import { equalData, problem, valueText } from "./model";
 type Row = SuiteReport["steps"][number];
 const states = {
   waiting: "等待派发",
@@ -57,21 +49,6 @@ export function StepStatus({ row }: { row: Row }) {
       }
     />
   );
-}
-function effect(step: Step) {
-  const window = step.followStepId
-    ? "仅续接上一步实例"
-    : isEditor(step)
-      ? "仅接入已有实例"
-      : "独立执行，可启动 PinK";
-  if (isEditor(step)) return window;
-  return [
-    window,
-    (step.options?.platforms as string[]).join("、"),
-    step.options?.mode === "configuration"
-      ? "配置检查 · 恢复初态"
-      : "真实构建 · 正常结束保留末组设置",
-  ].join(" / ");
 }
 function facts(p: SuiteStepPlan) {
   return {
@@ -257,8 +234,11 @@ function Overview({ plan, report }: { plan: SuitePlan; report?: SuiteReport }) {
       {plan.steps.map(({ preview }, index) => {
         const s = plan.input.suite.steps[index];
         const row = report?.steps[index];
-        const build =
-          !!report?.finishedAt && isBuildReport(plan.steps[index], row);
+        const action = recordedAction(s);
+        const Summary =
+          report?.finishedAt && row
+            ? action?.summary?.(plan.steps[index], row)
+            : undefined;
         const failure = row?.task?.items
           .flatMap((it) => it.checks)
           .find((c) => c.status === "failed");
@@ -287,20 +267,26 @@ function Overview({ plan, report }: { plan: SuitePlan; report?: SuiteReport }) {
             <b className="ps-num">{index + 1}</b>
             <span>
               <strong>{s.collection.title}</strong>
-              {build && row && (
-                <PinkBuildSummary plan={plan.steps[index]} row={row} />
+              {!action && (
+                <small className="error-text">
+                  缺少匹配的业务适配，仅显示原记录 · {s.collection.pluginId} /{" "}
+                  {s.collection.chainId}
+                </small>
               )}
+              {Summary && row && <Summary plan={plan.steps[index]} row={row} />}
               {failure ? (
                 <small className="error-text">
                   {failure.title} · 预期 {valueText(failure.expected)}，实际{" "}
                   {valueText(failure.actual)}
                 </small>
               ) : (
-                !build && (
+                !Summary && (
                   <small>
                     {report
                       ? row?.reason || row?.task?.phase.label || "查看进度"
-                      : effect(s)}
+                      : action
+                        ? impact(action, s)
+                        : "当前业务不可用"}
                   </small>
                 )
               )}
@@ -309,7 +295,7 @@ function Overview({ plan, report }: { plan: SuitePlan; report?: SuiteReport }) {
                   未覆盖 · {gap.join("、")}
                 </small>
               )}
-              {!build && row && row.issues.length > 0 && (
+              {!Summary && row && row.issues.length > 0 && (
                 <small className="error-text">当前证据不完整</small>
               )}
             </span>
@@ -335,7 +321,7 @@ function Overview({ plan, report }: { plan: SuitePlan; report?: SuiteReport }) {
                   <small>
                     {row.handoff &&
                       (row.handoff.pending ? "操作未决 · " : "无未决操作 · ")}
-                    {build && "归档"}
+                    {Summary && "归档"}
                     {row.verified ? (
                       "证据已核对"
                     ) : row.issues.length ? (
@@ -355,7 +341,15 @@ function Overview({ plan, report }: { plan: SuitePlan; report?: SuiteReport }) {
   );
 }
 
-function Checks({ p, row }: { p: SuiteStepPlan; row?: Row }) {
+function Checks({
+  p,
+  row,
+  unit,
+}: {
+  p: SuiteStepPlan;
+  row?: Row;
+  unit?: string;
+}) {
   const { preview, request } = p;
   const results = row?.task?.items ?? [];
   const scope = preview.expectedItems ?? [];
@@ -387,7 +381,7 @@ function Checks({ p, row }: { p: SuiteStepPlan; row?: Row }) {
         const plan = preview.groups?.find((g) => g.groupId === group.groupId);
         return (
           <div key={group.groupId} className="ps-note">
-            <b>{group.title}</b>　{group.members.length} 个字段
+            <b>{group.title}</b>　{group.members.length} 个{unit ?? "执行项"}
             {plan &&
               " · 计划提交 " + (plan.plannedSubmissions ?? "待定") + " 次"}{" "}
             {plan?.reason} {result && label(result.status)} {result?.reason}
@@ -569,7 +563,13 @@ export function PlanReview({
       {plan.steps.map((p, i) => {
         const selected = suite.steps[i];
         const row = report?.steps[i];
-        const build = !!report?.finishedAt && isBuildReport(p, row);
+        const action = recordedAction(selected);
+        const Parameters = action?.Parameters;
+        const specialized = !!(
+          report?.finishedAt &&
+          row &&
+          action?.summary?.(p, row)
+        );
         const notDispatched =
           !!report?.finishedAt &&
           row?.state === "not-run" &&
@@ -578,8 +578,7 @@ export function PlanReview({
           !row.originalOutcome &&
           !row.handoff &&
           !row.issues.length;
-        const originalPlan = build || notDispatched;
-        const editor = isEditor(selected);
+        const originalPlan = specialized || notDispatched || !action;
         const { preview, request } = p;
         return (
           <section key={selected.stepId} className="ps-plan-step" tabIndex={-1}>
@@ -596,7 +595,12 @@ export function PlanReview({
             </div>
             <p>
               {originalPlan && "原计划　"}
-              {names[editor ? "editor" : "build"]} · {effect(selected)}
+              {action
+                ? titleOf(action) + " · " + impact(action, selected)
+                : selected.collection.pluginId +
+                  " / " +
+                  selected.collection.chainId +
+                  " · 当前工作台缺少匹配的业务适配，无法重新配置。"}
             </p>
             {!!selected.requires?.length && (
               <p>
@@ -616,8 +620,8 @@ export function PlanReview({
                 {selected.source.revision}
               </p>
             )}
-            {editor && (
-              <Overrides
+            {Parameters && (
+              <Parameters
                 step={selected}
                 definitions={request.definitions ?? []}
               />
@@ -649,7 +653,7 @@ export function PlanReview({
                     </b>
                   </span>
                   <span>
-                    {build ? "归档证据" : "证据"}{" "}
+                    {specialized ? "归档证据" : "证据"}{" "}
                     <b className={row.issues.length ? "error-text" : ""}>
                       {notDispatched
                         ? "不适用"
@@ -664,11 +668,11 @@ export function PlanReview({
                 {!row.verified && row.issues.length > 0 && (
                   <p role="alert">当前证据不完整，请核对原始文件。原判保留。</p>
                 )}
-                {!build && row.reason && (
+                {!specialized && row.reason && (
                   <p className="ps-note warn">{row.reason}</p>
                 )}
-                {!build && row.task && <p>{row.task.phase.label}</p>}
-                {!build &&
+                {!specialized && row.task && <p>{row.task.phase.label}</p>}
+                {!specialized &&
                   row.task?.errors.map((x, n) => (
                     <p className="error-text" key={n}>
                       {x}
@@ -676,9 +680,9 @@ export function PlanReview({
                   ))}
               </>
             )}
-            <Checks p={p} row={row} />
+            <Checks p={p} row={row} unit={action?.unit} />
             {row && !notDispatched && (
-              <Evidence row={row} showDiagnostics={build} />
+              <Evidence row={row} showDiagnostics={specialized} />
             )}
             <details className="ps-meta">
               <summary>

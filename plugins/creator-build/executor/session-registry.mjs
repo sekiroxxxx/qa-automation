@@ -1,3 +1,4 @@
+import { CreatorAccess } from '../connectors/creator-access.mjs';
 import { pathKey, separate } from './lifecycle.mjs';
 import { isAbsolutePath, sameInstallation, samePath } from '../shared/platform-paths.mjs';
 import { randomUUID } from 'node:crypto';
@@ -94,8 +95,7 @@ function releasePreparation(row) {
 export class SessionRegistry {
     #tasks = new Map();
     #requests = new Map();
-    #instances = new WeakMap();
-    #using = new WeakMap();
+    access = new CreatorAccess();
     #disposing = new Set();
     #preparations = new Map();
     #lastReady = new Map();
@@ -192,7 +192,7 @@ export class SessionRegistry {
     settle(input, session, protect = false) {
         const row = this.#taskRow(input);
         if (row.cutoff || row.status === 'released') throw new Error('该版本项已结算');
-        if (row.status === 'attached' && (!session || this.#using.get(session) !== row ||
+        if (row.status === 'attached' && (!session || this.access.current(session) !== row ||
             this.sessionId(session) !== row.sessionId)) throw new Error('不能处置其他任务的现场');
         row.cutoff = true;
         const requested = row.retainAfterBuild ?? row.defaultRetain;
@@ -234,8 +234,8 @@ export class SessionRegistry {
     }
 
     verifyInstance(session, target) {
-        if (!this.#instances.has(session)) throw new Error('原现场没有已核验的身份');
-        return this.#instance(session, target).sessionId;
+        if (!this.access.instance(session)) throw new Error('原现场没有已核验的身份');
+        return this.access.connected(session, target).sessionId;
     }
 
     // Only a current in-process pair can authorize a live inspection. A
@@ -307,46 +307,26 @@ export class SessionRegistry {
         return usage;
     }
 
-    #instance(session, target) {
-        const status = session.status();
-        if (status.state !== 'connected' || status.actualVersion !== target.version ||
-            !samePath(status.projectPath, target.projectPath) || (status.processState && status.processState !== 'running'))
-            throw new Error('现场尚未核实版本和工程');
-        return this.#recordInstance(session, target, status);
+    // CLI and legacy connection queues have no persistent task reservation.
+    attachLocal(session, target) {
+        this.#checkDisposal(target.projectPath);
+        const row = { local: true, status: 'attached', usageId: randomUUID() };
+        this.access.claim(session, target, row);
+        return row.usageId;
     }
 
-    // Used for a process whose launch was confirmed, independently of its CDP
-    // readiness. This never verifies access to the editor or its Builder.
-    #ownedInstance(session, target) {
-        const status = session.status();
-        if (!Number.isSafeInteger(status.pid) || status.pid <= 0 || !samePath(status.projectPath, target.projectPath) ||
-            ['closed', 'handed-off', 'unbound'].includes(status.state) || status.processState === 'closed' ||
-            (status.actualVersion !== undefined && status.actualVersion !== target.version))
-            throw new Error('原进程身份已失效或与目标不一致');
-        return this.#recordInstance(session, target, status);
-    }
-
-    #recordInstance(session, target, status) {
-        let instance = this.#instances.get(session);
-        if (!instance) {
-            instance = { sessionId: randomUUID(), projectPath: target.projectPath, version: target.version, pid: status.pid };
-            this.#instances.set(session, instance);
-        }
-        if (!samePath(instance.projectPath, target.projectPath) || instance.version !== target.version || instance.pid !== status.pid)
-            throw new Error('现场身份发生变化');
-        return instance;
+    releaseLocal(session, usageId) {
+        const row = this.access.current(session);
+        if (row?.local && row.usageId === usageId) row.status = 'released';
     }
 
     attachTaskTarget(input, session, configured = false) {
         const row = this.#taskRow(input);
         if (row.status !== 'dispatching') throw new Error('该目标没有待接入的使用登记');
         this.#checkDisposal(row.target.projectPath);
-        const current = this.#using.get(session);
-        if (current && current.status !== 'released') throw new Error('原任务仍持有该现场');
-        const { sessionId } = this.#instance(session, row.target);
+        const sessionId = this.access.claim(session, row.target, row);
         if (configured) row.defaultRetain = true;
         Object.assign(row, { sessionId, status: 'attached' });
-        this.#using.set(session, row);
         return snapshot(row);
     }
 
@@ -437,7 +417,7 @@ export class SessionRegistry {
             row.status = 'failed';
             return preparationSnapshot(row);
         }
-        const { sessionId } = this.#instance(session, row.target);
+        const { sessionId } = this.access.connected(session, row.target);
         Object.assign(row, { status: 'ready', sessionId, referenceId: randomUUID(), observedAt: new Date().toISOString() });
         if (this.#latest.get(owner.draftId) !== row) {
             if (!row.retain) releasePreparation(row);
@@ -465,7 +445,7 @@ export class SessionRegistry {
         const key = JSON.stringify([owner.draftId, owner.targetItemId]);
         if (!session || !row || row.managementInvalid || row !== this.#bindings.get(key) || !isDeepStrictEqual(row.owner, owner) ||
             row.status !== 'failed' || !sameTarget(row.target, targetIdentity(input.target))) return;
-        const { sessionId } = this.#ownedInstance(session, row.target);
+        const { sessionId } = this.access.owned(session, row.target);
         Object.assign(row, { status: 'instance', managementOnly: true, sessionId, referenceId: randomUUID(), observedAt: new Date().toISOString() });
         return preparationSnapshot(row);
     }
@@ -566,9 +546,11 @@ export class SessionRegistry {
 
     // Queued targets protect the original project before a session even exists.
     isInUse(session, exceptUsageId, exceptReferenceId) {
-        const instance = this.#instances.get(session);
+        const instance = this.access.instance(session);
         const project = instance?.projectPath ?? session.project ?? session.status().projectPath;
-        const current = this.#using.get(session);
+        const current = this.access.current(session);
+        if (this.access.reading(session) || (current?.local && current.status === 'attached' &&
+            current.usageId !== exceptUsageId)) return true;
         for (const { rows } of this.#tasks.values()) {
             for (const row of rows.values()) {
                 if (row.status !== 'released' && !(row === current && row.usageId === exceptUsageId) &&
@@ -579,7 +561,7 @@ export class SessionRegistry {
     }
 
     hasWindowReference(session, exceptReferenceId) {
-        const instance = this.#instances.get(session);
+        const instance = this.access.instance(session);
         const project = instance?.projectPath ?? session.project ?? session.status().projectPath;
         for (const row of this.#retained.values()) {
             if (row.status === 'retained' && row.sessionId === instance?.sessionId &&
@@ -593,26 +575,27 @@ export class SessionRegistry {
         return false;
     }
 
-    sessionId(session) { return this.#instances.get(session)?.sessionId; }
+    sessionId(session) { return this.access.instance(session)?.sessionId; }
 
     verifyProcessIdentity(session, target) {
-        if (!this.#instances.has(session)) throw new Error('原现场没有已核验的身份');
-        return this.#ownedInstance(session, target).sessionId;
+        if (!this.access.instance(session)) throw new Error('原现场没有已核验的身份');
+        return this.access.owned(session, target).sessionId;
     }
 
     usageId(session) {
-        const row = this.#using.get(session);
+        const row = this.access.current(session);
         return row?.status === 'attached' ? row.usageId : undefined;
     }
 
     attachedItem(session) {
-        const row = this.#using.get(session);
+        const row = this.access.current(session);
         return row?.status === 'attached' ? row.targetItemId : undefined;
     }
 
     finishUsingSession(session) {
-        const row = this.#using.get(session);
-        if (row) this.finishTaskTarget(row);
+        const row = this.access.current(session);
+        if (row?.local) this.releaseLocal(session, row.usageId);
+        else if (row?.status === 'attached') this.finishTaskTarget(row);
     }
 
     #checkDisposal(project) {
@@ -622,7 +605,7 @@ export class SessionRegistry {
     // Recheck after the last asynchronous probe. No new reservation may
     // slip between the final ownership check and the irreversible command.
     async dispose(session, usageId, action, reference, { localOnly = false } = {}) {
-        const instance = this.#instances.get(session);
+        const instance = this.access.instance(session);
         const project = instance?.projectPath ?? session.project ?? session.status().projectPath;
         if (!localOnly && instance && session.status().pid !== instance.pid) throw new Error('现场进程已变化，不能处置原窗口');
         this.#checkDisposal(project);

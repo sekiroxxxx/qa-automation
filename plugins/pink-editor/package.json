@@ -1,0 +1,18 @@
+{
+  "name": "@qa/pink-editor",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24.2.0" },
+  "files": [
+    "qa-plugin.json",
+    "index.mjs",
+    "shared/scene-panels.mjs",
+    "shared/scene-selection.mjs",
+    "shared/revision.mjs",
+    "cases/catalog.mjs",
+    "cases/selection.mjs",
+    "cases/selection-sync/index.mjs",
+    "cases/selection-sync/fixture.mjs"
+  ]
+}

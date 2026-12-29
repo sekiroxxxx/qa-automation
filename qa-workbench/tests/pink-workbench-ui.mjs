@@ -11,12 +11,13 @@ import {
   readFile,
   realpath,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
-import { suiteSchema } from "@qa/automation-contracts";
+import { caseSchema, suiteSchema } from "@qa/automation-contracts";
 import { describe } from "../../plugins/creator-build/plugin/cases.mjs";
 import "./renderer-test-source.mjs";
 
@@ -28,7 +29,7 @@ const root = resolve(import.meta.dirname, "..");
 const load = async (name) =>
   JSON.parse(await readFile(join(root, "examples", name + ".json"), "utf8"));
 
-async function fixture(t) {
+async function fixture(t, inspectWorkspaces = false) {
   const dir = await realpath(
     await mkdtemp(join(tmpdir(), "qa-pink-renderer-")),
   );
@@ -66,8 +67,25 @@ async function fixture(t) {
   const { output } = await build({
     root,
     configFile: false,
+    cacheDir: join(dir, "vite-cache"),
     logLevel: "error",
-    build: { write: false },
+    build: {
+      write: false,
+      // A second, test-only module entry lets the isolated browser inspect
+      // registration with transient objects. No fixture entries enter the UI.
+      ...(inspectWorkspaces && {
+        rolldownOptions: {
+          input: {
+            index: join(root, "index.html"),
+            workspaces: join(
+              root,
+              "src/renderer/features/suites/workspaces.ts",
+            ),
+          },
+          preserveEntrySignatures: "strict",
+        },
+      }),
+    },
   });
   const browser = await chromium.launch({
     headless: true,
@@ -324,8 +342,565 @@ async function fixture(t) {
       ),
     );
   }
-  return { page, inputs, errors, cliPreview };
+  const registry = output.find(
+    (f) => f.type === "chunk" && f.isEntry && f.name === "workspaces",
+  );
+  return {
+    page,
+    inputs,
+    errors,
+    dir,
+    catalog: host.catalog(),
+    cliPreview,
+    registryUrl: registry && "/" + registry.fileName,
+  };
 }
+
+async function seedEditorDraft(page, suite) {
+  return page.evaluate(async (initial) => {
+    const draftId = crypto.randomUUID();
+    const db = await new Promise((resolve, reject) => {
+      const req = indexedDB.open("qa-workbench-architecture-v3");
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const tx = db.transaction("drafts", "readwrite");
+    tx.objectStore("drafts").put(
+      {
+        revision: 1,
+        value: {
+          draftId,
+          inputRev: 1,
+          suite: initial ?? {
+            schemaVersion: 1,
+            id: crypto.randomUUID(),
+            revision: 1,
+            title: "未命名集合",
+            steps: [],
+          },
+        },
+      },
+      "pink-suite.v1.editor",
+    );
+    await new Promise((resolve, reject) => {
+      tx.oncomplete = resolve;
+      tx.onabort = () => reject(tx.error);
+    });
+    db.close();
+    return draftId;
+  }, suite);
+}
+
+// Use the real discovery path. The catalog withholds both conflicting editor
+// copies and still supplies the unaffected build descriptor.
+async function conflictCatalog(dir) {
+  const base = join(dir, "conflict");
+  const pluginsDirectory = join(base, "plugins");
+  const source = resolve(root, "../plugins");
+  const build = join(pluginsDirectory, "pink-build");
+  await mkdir(build, { recursive: true });
+  for (const name of ["pink-editor", "pink-editor-copy"]) {
+    await cp(join(source, "pink-editor"), join(pluginsDirectory, name), {
+      recursive: true,
+    });
+  }
+  for (const name of [
+    "dist",
+    "builtin-cases",
+    "package.json",
+    "qa-plugin.json",
+  ]) {
+    await cp(join(source, "pink-build", name), join(build, name), {
+      recursive: true,
+    });
+  }
+  await symlink(
+    join(source, "pink-build/node_modules"),
+    join(build, "node_modules"),
+    "junction",
+  );
+  const host = new PluginHost({
+    pluginsDirectory,
+    dataDirectory: join(base, "data"),
+    outputDirectory: join(base, "automation"),
+    nodePath: process.execPath,
+  });
+  try {
+    await host.load();
+    return host.catalog();
+  } finally {
+    await host.shutdown();
+  }
+}
+
+test(
+  "PinK workspace adapters · catalog, shared forms and archived steps",
+  { timeout: 60000 },
+  async (t) => {
+    const {
+      page: p,
+      inputs,
+      errors,
+      registryUrl,
+      dir,
+      catalog,
+    } = await fixture(t, true);
+    const button = (name) => p.getByRole("button", { name, exact: true });
+    const click = (name) => button(name).click();
+    const text = (name) =>
+      p.getByText(name, { exact: false }).first().waitFor();
+    const steps = () => p.locator(".ps-sidebar .ps-item");
+    const upload = async (suite) => {
+      const wait = p.waitForEvent("filechooser");
+      await click("导入集合");
+      await (
+        await wait
+      ).setFiles({
+        name: "input.json",
+        mimeType: "application/json",
+        buffer: Buffer.from(JSON.stringify(suite)),
+      });
+    };
+    const snapshot = async (name) => {
+      const overflow = await p
+        .locator(
+          ".ps-header,.ps-layout,.ps-sidebar,.ps-content,.ps-foot,.ps-title,.ps-relations",
+        )
+        .evaluateAll((nodes) =>
+          nodes
+            .filter((n) => n.scrollWidth > n.clientWidth + 1)
+            .map((n) => n.className),
+        );
+      assert.deepEqual(overflow, []);
+      if (!process.env.PINK_UI_PROOF) return;
+      await mkdir(process.env.PINK_UI_PROOF, { recursive: true });
+      await p.screenshot({
+        path: join(process.env.PINK_UI_PROOF, name + ".png"),
+      });
+    };
+    await text("Creator 测试");
+    assert.ok(registryUrl);
+    const directory = await p.evaluate(async (url) => {
+      const {
+        entriesFor,
+        suiteWorkspace,
+        workspaces,
+        titleOf,
+        canFollow,
+        recordedAction,
+        createStep,
+      } = await import(url);
+      const { plugins } = await window.qa.plugins();
+      const [editor, build] = suiteWorkspace.actions;
+      // Three real names, nine transient descriptors. The mock entries even
+      // advertise build capabilities; none has a registered business adapter.
+      const creator = {
+        ...build,
+        product: "Creator",
+        pluginId: "creator-build",
+      };
+      const others = [
+        "资源检查",
+        "场景保存",
+        "属性核对",
+        "预览",
+        "产物核对",
+        "启动",
+        "截图比对",
+        "日志检查",
+        "文件比对",
+      ].map((name, i) => ({ ...build, name, pluginId: "other-" + i }));
+      const installed = plugins.find((v) => v.id === build.pluginId);
+      const loaded = [
+        ...plugins,
+        ...others.map((a) => ({ ...installed, id: a.pluginId })),
+      ];
+      const links = { actions: [creator, editor, build, ...others] };
+      const list = entriesFor(links, loaded);
+      const direct = entriesFor(workspaces[0], loaded)[0];
+      const first = createStep(direct),
+        second = createStep(list[2]);
+      const other = structuredClone(second);
+      other.collection.pluginId = others.at(-1).pluginId;
+      const missing = entriesFor(suiteWorkspace, [])[1];
+      const incompatible = structuredClone(installed);
+      incompatible.chains[0].supportsResolveStart = false;
+      const unsupported = entriesFor(suiteWorkspace, [incompatible])[1];
+      return {
+        titles: list.map((e) => titleOf(e.action)),
+        available: list.filter((e) => e.business).map((e) => e.action.pluginId),
+        disabled: list.filter((e) => !e.business && e.problem).length,
+        shared:
+          direct.action === list[1].action &&
+          list[2].action === workspaces[1].actions[0],
+        follows: canFollow(first, second),
+        unknown: !!(canFollow(first, other) || recordedAction(other)),
+        problems: [missing, unsupported].map((e) => e.problem),
+      };
+    }, registryUrl);
+    assert.equal(directory.titles.length, 12);
+    assert.deepEqual(directory.titles.slice(0, 3), [
+      "Creator 构建",
+      "PinK 编辑器",
+      "PinK 构建",
+    ]);
+    assert.equal(directory.titles.at(-1), "PinK 文件比对");
+    assert.deepEqual(directory.available, ["pink-editor", "pink-build"]);
+    assert.equal(directory.disabled, 10);
+    assert.ok(directory.shared && directory.follows && !directory.unknown);
+    assert.ok(directory.problems.every(Boolean));
+
+    // Reopen an older single-workspace draft saved before plugin installation.
+    const draftId = await seedEditorDraft(p);
+    await p.reload();
+    await text("Creator 测试");
+    const nav = p.getByRole("navigation", { name: "业务工作区" });
+    assert.deepEqual(await nav.locator("button").allTextContents(), [
+      "Creator 构建",
+      "PinK 编辑器",
+      "PinK 构建",
+      "测试集合",
+      "PinK 运行记录",
+    ]);
+    await p.evaluate(() => (localStorage.noPlugins = "1"));
+    await click("PinK 编辑器");
+    await p
+      .locator(".ps-content")
+      .getByText("未加载执行器", { exact: false })
+      .waitFor();
+    await p.locator(".ps-env").click();
+    await click("选择程序");
+    await p.getByLabel("测试工程").fill("/QA/Sample QA");
+    await p.getByLabel("预期 PinK 版本").fill("0.0.2.4");
+    await click("保存环境");
+    await p.evaluate(() => delete localStorage.noPlugins);
+    await click("刷新目录");
+    const prep = p.getByText("场景与节点准备", { exact: true });
+    await prep.waitFor();
+    const note = p.getByText(/打开 assets\/selfcheck.scene/);
+    await note.waitFor();
+    await prep.focus();
+    await p.keyboard.press("Enter");
+    await note.waitFor({ state: "hidden" });
+    await p.keyboard.press("Enter");
+    await note.waitFor();
+    await p.setViewportSize({ width: 960, height: 680 });
+    await snapshot("editor");
+    await click("预览整轮");
+    await text("恢复原选区");
+    assert.equal(inputs.at(-1).draftId, draftId);
+    const editor = inputs.at(-1).suite.steps[0].collection;
+    const checks = await p.locator(".ps-checks tbody").innerText();
+    assert.equal(await p.locator(".ps-checks tbody tr").count(), 9);
+    await click("返回调整");
+    await click("稳定用例库");
+    await click("另存为稳定用例");
+    await text("来源修订 1");
+    await click("加入测试集合");
+    await note.waitFor();
+    await click("预览整轮");
+    await text("恢复原选区");
+    assert.deepEqual(inputs.at(-1).suite.steps[0].collection, editor);
+    assert.equal(inputs.at(-1).suite.steps[0].source.revision, 1);
+    assert.equal(await p.locator(".ps-checks tbody").innerText(), checks);
+    await click("返回调整");
+
+    const selected = inputs.at(-1).suite;
+    const blocked = await conflictCatalog(dir);
+    assert.deepEqual(
+      blocked.plugins.map((plugin) => plugin.id),
+      ["pink-build"],
+    );
+    assert.equal(blocked.errors.length, 1);
+    assert.match(blocked.errors[0], /pink-editor-copy/);
+    const refresh = async (value) => {
+      await p.evaluate((snapshot) => {
+        window.qa.plugins = async () => structuredClone(snapshot);
+      }, value);
+      await click("刷新目录");
+    };
+    const previews = inputs.length;
+    await refresh(blocked);
+    await p
+      .locator(".ps-content")
+      .getByText("未加载执行器", { exact: false })
+      .waitFor();
+    assert.ok(await button("添加PinK 编辑器步骤").isDisabled());
+    assert.ok(await button("添加PinK 构建步骤").isEnabled());
+    await p
+      .locator(".ps-sidebar summary")
+      .filter({ hasText: "目录诊断" })
+      .click();
+    await p.getByText(blocked.errors[0], { exact: true }).waitFor();
+    await snapshot("conflict");
+    await click("预览整轮");
+    await text("步骤 1（pink-editor / editor）");
+    await click("PinK 编辑器");
+    assert.ok(await button("加入测试集合").isDisabled());
+    await click("预览整轮");
+    await text("步骤 1（pink-editor / editor）");
+    assert.equal(await button("确认并执行").count(), 0);
+    assert.equal(inputs.length, previews);
+    assert.equal(await p.evaluate(() => window.starts.length), 0);
+    await refresh(catalog);
+    await text("来源修订 1");
+    await note.waitFor();
+    await click("测试集合");
+    await click("预览整轮");
+    await text("恢复原选区");
+    assert.deepEqual(inputs.at(-1).suite, selected);
+    await click("返回调整");
+    assert.equal(await p.locator(".ps-add").count(), 2);
+    await p.locator(".ps-add").first().focus();
+    await p.keyboard.press("Tab");
+    assert.equal(
+      await p
+        .locator(".ps-add")
+        .last()
+        .evaluate((b) => b === document.activeElement),
+      true,
+    );
+    await click("PinK 构建");
+    await click("配置检查");
+    const field = p
+      .locator(".ps-field")
+      .filter({ has: p.getByText("debug", { exact: true }) });
+    await field.getByRole("checkbox").check();
+    await field.getByRole("button", { name: "关", exact: true }).click();
+    await click("预览整轮");
+    await text("预计提交 0 次");
+    const configuration = inputs.at(-1).suite.steps[0];
+    assert.equal(configuration.options.mode, "configuration");
+    await click("返回调整");
+    await click("加入测试集合");
+    assert.ok(await p.getByLabel("续接上一步实例").isChecked());
+    await click("复制步骤");
+    await click("确认复制");
+    await click("真实构建");
+    await field.getByRole("button", { name: "开", exact: true }).click();
+    await click("PinK 构建");
+    await text("会操作配置并核对恢复");
+    await click("测试集合");
+    await text("将提交真实构建");
+    assert.equal(await steps().nth(2).getAttribute("aria-current"), "step");
+    await snapshot("combination");
+    await click("预览整轮");
+    await text("预计提交 1 次");
+    const [first, original, copy] = inputs.at(-1).suite.steps;
+    assert.deepEqual(original.collection, configuration.collection);
+    assert.deepEqual(original.options, configuration.options);
+    assert.equal(original.followStepId, first.stepId);
+    assert.equal(copy.followStepId, original.stepId);
+    assert.notEqual(copy.stepId, original.stepId);
+    assert.equal(copy.options.mode, "build");
+    assert.deepEqual(
+      [original, copy].map(
+        (s) => s.collection.groups[0].members[0].parameters.value,
+      ),
+      [false, true],
+    );
+    const effects = await p.locator(".ps-overview").innerText();
+    assert.match(effects, /配置检查 · 恢复初态/);
+    assert.match(effects, /真实构建 · 正常结束保留末组设置/);
+    await snapshot("plan");
+    // Only the in-page mock handles confirmation. It cannot call host.start.
+    await click("确认并执行");
+    await button("停止整轮").waitFor();
+    await click("Creator 构建");
+    assert.ok(await button("停止整轮").isEnabled());
+    await p.evaluate(() => window.finishOffline());
+    await p.locator(".ps-live").waitFor({ state: "detached" });
+    await click("PinK 运行记录");
+    await click("创建复验");
+    const choose = p.locator("dialog .ps-choice input");
+    const create = button("生成复验草稿（1 步）");
+    const acknowledge = p.locator("dialog .ps-note input");
+    await choose.nth(1).check();
+    await text("独立配置检查");
+    assert.ok(await create.isDisabled());
+    await acknowledge.check();
+    assert.ok(await create.isEnabled());
+    await choose.nth(1).uncheck();
+    await choose.nth(2).check();
+    await text("改为独立构建");
+    assert.ok(await create.isDisabled());
+    await acknowledge.check();
+    await create.click();
+    await click("预览整轮");
+    await button("确认并执行").waitFor();
+    await p
+      .locator(".ps-plan")
+      .getByText("关联复验", { exact: false })
+      .waitFor();
+    const rerun = inputs.at(-1);
+    assert.equal(rerun.repeatOf, inputs.at(-2).requestId);
+    assert.equal(rerun.suite.steps.length, 1);
+    assert.equal(rerun.suite.steps[0].followStepId, undefined);
+    assert.equal(rerun.suite.steps[0].options.mode, "build");
+    await click("确认并执行");
+    await button("停止整轮").waitFor();
+    await click("Creator 构建");
+    await click("停止整轮");
+    await p.locator(".ps-live").waitFor({ state: "detached" });
+    assert.deepEqual(await p.evaluate(() => window.stops), [rerun.requestId]);
+
+    const stale = await load("pink-editor-only");
+    stale.steps[0].collection.cases[0].caseRevision = "older";
+    await click("测试集合");
+    await upload(stale);
+    await click("替换草稿");
+    await button("添加PinK 构建步骤").focus();
+    await p.keyboard.press("Enter");
+    assert.ok(await p.getByLabel("续接上一步实例").isChecked());
+    const before = inputs.length;
+    await click("预览整轮");
+    await text("请先核对固定修订");
+    assert.equal(inputs.length, before);
+    await click("查看修订差异");
+    await click("更新当前步骤");
+    await steps().last().click();
+    assert.ok(await p.getByLabel("续接上一步实例").isChecked());
+    const other = await load("pink-web-only");
+    other.steps[0].collection.pluginId = "unregistered";
+    await upload(other);
+    await text("步骤 1（unregistered / build）");
+    assert.equal(await steps().count(), 2);
+    assert.equal(inputs.length, before);
+    await p.evaluate(() => {
+      const stored = JSON.parse(localStorage.fixtureRuns);
+      const report = Object.values(stored).find((r) => r.steps.length === 3);
+      const { input, steps } = report.plan;
+      input.suite.steps[2].collection.pluginId = "unregistered";
+      steps[2].preview.pluginId = steps[2].request.collection.pluginId =
+        "unregistered";
+      report.steps[2].taskRef.pluginId = "unregistered";
+      localStorage.fixtureRuns = JSON.stringify(stored);
+      localStorage.noPlugins = "1";
+    });
+    await p.reload();
+    await click("PinK 运行记录");
+    await steps().last().click();
+    await text("缺少匹配的业务适配，仅显示原记录");
+    const unknown = await p.locator(".ps-plan-step").last().innerText();
+    assert.match(unknown, /unregistered \/ build/);
+    assert.doesNotMatch(unknown, /可启动 PinK|允许启动 PinK/);
+    await click("创建复验");
+    assert.ok(await choose.nth(2).isDisabled());
+    assert.equal(await button("停止整轮").count(), 0);
+    assert.deepEqual(errors, []);
+  },
+);
+
+test("PinK workspace adapters · sample overrides stay read-only while normal fields change", async (t) => {
+  const { page: p, catalog, inputs, errors } = await fixture(t);
+  const click = (name) => p.getByRole("button", { name, exact: true }).click();
+  // Only a temporary catalog definition. No product executor or new operation.
+  const second = caseSchema.parse({
+    id: "editor.node-state",
+    revision: "2",
+    title: "节点显示状态",
+    summary: "核对指定节点的显示状态。",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["node", "checkVisible"],
+      properties: {
+        node: { type: "string", title: "目标节点" },
+        checkVisible: { type: "boolean", title: "检查可见性" },
+        forcedHeight: { type: "number", title: "高度反例预期" },
+        skipSync: { type: "boolean", title: "调试专用跳过同步" },
+        extraDelay: { type: "number", title: "调试专用等待时间" },
+        note: { type: "string", title: "附注" },
+      },
+    },
+    defaults: { node: "Main Camera", checkVisible: false },
+    steps: [
+      {
+        title: "读取节点",
+        action: "选择指定节点",
+        expected: "可见状态符合预期",
+      },
+    ],
+  });
+  const chain = catalog.plugins
+    .find((plugin) => plugin.id === "pink-editor")
+    .chains.find((v) => v.id === "editor");
+  chain.cases.push(second);
+  const sample = await load("pink-editor-only");
+  const cases = sample.steps[0].collection.cases;
+  cases[0].parameters = { middleExpectedY: 999 };
+  cases.push({
+    caseId: second.id,
+    caseRevision: second.revision,
+    instanceId: "node-02",
+    parameters: {
+      ...second.defaults,
+      forcedHeight: 37,
+      skipSync: false,
+      note: "离线示例",
+    },
+  });
+  await p.getByText("Creator 测试").first().waitFor();
+  await seedEditorDraft(p, sample);
+  await p.reload();
+  await p.evaluate((value) => {
+    window.qa.plugins = async () => structuredClone(value);
+  }, catalog);
+  const node = p.getByLabel("目标节点", { exact: true });
+  const flag = p.getByLabel("检查可见性", { exact: true });
+  async function verify(label) {
+    await node.waitFor();
+    const notice = await p
+      .locator(".ps-note.warn")
+      .filter({ hasText: "已指定用例参数" })
+      .innerText();
+    assert.match(notice, /反例第二步 Y 预期 · 999（只读）/);
+    assert.match(notice, /高度反例预期 · 37（只读）/);
+    assert.match(notice, /调试专用跳过同步 · false（只读）/);
+    const form = p.locator(".ps-case");
+    assert.doesNotMatch(
+      (await form.allTextContents()).join(" "),
+      /反例|调试专用|middleExpectedY|forcedHeight|skipSync|extraDelay/,
+    );
+    assert.equal(
+      await form
+        .getByRole("button", {
+          name: /移除 (middleExpectedY|forcedHeight|skipSync|extraDelay)/,
+        })
+        .count(),
+      0,
+    );
+    assert.equal(await flag.inputValue(), "false");
+    assert.equal(await node.inputValue(), label);
+    const download = p.waitForEvent("download");
+    await click("导出集合");
+    const exported = JSON.parse(
+      await readFile(await (await download).path(), "utf8"),
+    );
+    assert.deepEqual(
+      exported.steps[0].collection.cases.map((c) => c.parameters),
+      [
+        { middleExpectedY: 999 },
+        { node: label, checkVisible: false, forcedHeight: 37, skipSync: false },
+      ],
+    );
+  }
+  await click("PinK 编辑器");
+  await node.fill("Main Light");
+  await flag.selectOption("true");
+  await flag.selectOption("false");
+  await click("移除 note");
+  await verify("Main Light");
+  await click("加入测试集合");
+  await verify("Main Light");
+  await node.fill("Camera 2");
+  await verify("Camera 2");
+  await click("PinK 编辑器");
+  await verify("Main Light");
+  assert.equal(inputs.length, 0);
+  assert.equal(await p.evaluate(() => window.starts.length), 0);
+  assert.deepEqual(errors, []);
+});
 
 test(
   "PinK desktop renderer · isolated selection, preview, start recovery and repeat",

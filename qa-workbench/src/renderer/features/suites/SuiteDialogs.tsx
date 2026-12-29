@@ -7,11 +7,12 @@ import {
 } from "../../../domain/automation/stableCases";
 import { Dialog, PathInput } from "../../components/Dialog";
 import { StudioIcon } from "../automation/StudioIcon";
+import { portableSuite } from "../../../domain/automation/suite";
+import { recordedAction } from "./workspaces";
 import {
   applyStable,
   binding,
   nameForStep,
-  portable,
   problem,
   stableSnapshot,
   valueText,
@@ -212,13 +213,7 @@ export function StableDialog({
     <div className="ps-note">
       <b>{s.collection.title}</b>
       <p>材料要求 · {s.materialIds?.join("、") || "未额外指定"}</p>
-      <p>
-        {s.options &&
-          [
-            s.options.mode === "build" ? "真实构建" : "配置检查",
-            String(s.options.platforms),
-          ].join(" · ")}
-      </p>
+      <p>{recordedAction(s)?.options?.(s)}</p>
       {(
         s.collection.groups ?? [
           { title: "用例", groupId: "flat", members: s.collection.cases },
@@ -333,7 +328,7 @@ export function SaveDialog({
   async function confirm() {
     setBusy(true);
     try {
-      await save(portable({ ...suite, title: title.trim(), revision }));
+      await save(portableSuite({ ...suite, title: title.trim(), revision }));
     } catch (e) {
       fail(problem(e));
       setBusy(false);

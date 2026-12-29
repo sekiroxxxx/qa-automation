@@ -17,6 +17,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import {
   stageTrialApplication,
+  pinEditorPair,
   stageCreatorInputs,
   treeDigest,
 } from "./stage-trial-resources.mjs";
@@ -75,6 +76,8 @@ for (let i = 0; i < args.length; i++) {
 }
 
 const bundlePlugins = [...new Set(requestedPlugins)];
+if (bundlePlugins.includes("pink-editor") && !bundlePlugins.includes("pink-build"))
+  throw new Error("pink-editor 需要配套连接器，请同时指定 --bundle-plugins pink-build,pink-editor。");
 for (const plugin of bundlePlugins) {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(plugin))
     throw new Error(`--bundle-plugins 包含无效插件名：${plugin}`);
@@ -182,6 +185,14 @@ async function stageBundledPlugin(pluginName, scratchPlugins) {
   if (manifest.id !== pluginName) throw new Error("插件目录与标识不一致");
   const pluginPkg = await readJson(join(sourceRoot, "package.json"));
   await access(join(sourceRoot, "package-lock.json"));
+  if (pluginName === "pink-editor") {
+    const destination = join(scratchPlugins, pluginName);
+    await copyInputs(sourceRoot, destination, ["package.json", "package-lock.json", ...pluginPkg.files]);
+    const inputsSha256 = await treeDigest(destination);
+    await pinEditorPair(destination);
+    return { id: manifest.id, version: pluginPkg.version, entry: manifest.entry,
+      inputsSha256, filesSha256: await treeDigest(destination) };
+  }
   if (pluginName === "creator-build") {
     const destination = join(scratchPlugins, pluginName);
     const info = await stageCreatorInputs(sourceRoot, destination);
@@ -364,7 +375,9 @@ try {
   const plugins = join(source, "plugins");
   await mkdir(plugins, { recursive: true });
   const bundledPlugins = [];
-  for (const pluginName of bundlePlugins) {
+  // The editor pins the connectors after pink-build has been staged.
+  for (const pluginName of bundlePlugins.toSorted((a, b) =>
+    Number(a === "pink-editor") - Number(b === "pink-editor"))) {
     bundledPlugins.push(await stageBundledPlugin(pluginName, plugins));
   }
 

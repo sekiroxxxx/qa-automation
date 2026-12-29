@@ -399,8 +399,8 @@ test(
     for (const file of [
       "plugins/pink-editor",
       "plugins/pink-build/dist/connectors",
-      "examples/pink-editor/scene-panels.mjs",
-      "examples/pink-editor/scene-selection.mjs",
+      "plugins/pink-build/package.json",
+      "plugins/pink-build/qa-plugin.json",
     ])
       await cp(resolve(pluginsDirectory, "..", file), join(layout, file), {
         recursive: true,
@@ -418,7 +418,7 @@ test(
     };
     assert.equal((await reload()).plugins[0].version, descriptor.version);
     for (const file of [
-      "examples/pink-editor/scene-panels.mjs",
+      "plugins/pink-editor/shared/scene-panels.mjs",
       "plugins/pink-build/dist/connectors/session.js",
     ]) {
       const path = join(layout, file),
@@ -426,7 +426,7 @@ test(
       await writeFile(path, contents + "\n");
       assert.match(
         (await reload()).errors.join(" "),
-        /读取器或 PinK 连接器已变化/,
+        file.includes("/shared/") ? /执行器代码或用例目录已变化/ : /读取器或 PinK 连接器已变化/,
       );
       await writeFile(path, contents);
     }
