@@ -78,7 +78,7 @@ async function checkConfiguration(session, audit, closed) {
 export async function checkRecovery(session, audit, closed) {
     const { identity, stage } = audit;
     if (identity?.creatorVersion !== session.version || !samePath(identity?.projectPath, session.project)) return 'unknown';
-    if (stage === 'idle' && audit.native) {
+    if ((stage === 'idle' && audit.native) || (closed && stage === 'observation' && audit.nativeOnExit)) {
         if (!closed && !history.queueIsIdle(await readSessionQueue(session))) return 'unknown';
         return savedTasks(session, 1).idle ? 'safe' : 'unknown';
     }

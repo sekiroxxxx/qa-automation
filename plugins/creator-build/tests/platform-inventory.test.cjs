@@ -366,12 +366,66 @@ for (const at of ['category', 'form', 'never']) {
     });
 }
 
-for (const fault of ['queue-read', 'manual-takeover']) {
-    test('build secondary tab cleanup after failed card read: ' + fault, async () => {
+async function checkTabAdmission(report, reason) {
+    const { mkdir, writeFile } = require('node:fs/promises');
+    const { join } = require('node:path');
+    const { CreatorSessions } = await import('../executor/session.mjs');
+    const { executionEvidence } = await import('../executor/recovery.mjs');
+    const { projectPath: project, creatorVersion: version } = report.identity;
+    const nativeBusy = report.tasks.busy === 'native';
+    const dir = join(project, 'profiles/v2/packages');
+    await mkdir(dir, { recursive: true });
+    const native = tasks => writeFile(join(dir, 'builder.json'), JSON.stringify({ BuildTaskManager: { taskMap: tasks } }));
+    let state = 'connected', idle = false, closes = 0;
+    const session = { version, project, page: { evaluate: () => ({ free: idle || nativeBusy, queue: {} }) },
+        status: () => ({ state, actualVersion: version, projectPath: project, processState: state === 'closed' ? 'closed' : 'running', pid: 42 }),
+        connect() { state = 'connected'; }, disconnect() { state = 'disconnected'; return this.status(); },
+        close() { closes++; },
+    };
+    const sessions = new CreatorSessions({ direct: () => session });
+    await sessions.acquire({ version, launchMode: 'direct', projectPath: project, creatorPath: project }, 'tab-busy');
+    const audit = executionEvidence(report);
+    const running = { x: { id: 'x', state: 'building', options: {} } };
+    await native(nativeBusy ? running : {});
+    await sessions.release(reason, audit);
+    assert.ok(sessions.pending);
+
+    // The queue settles, but the original window is still on the wrong tab.
+    idle = true;
+    await native({});
+    await assert.rejects(sessions.checkAdmission(), /现场待确认/);
+    assert.equal(audit.stage, 'observation');
+    assert.equal(audit.restoration.scope, 'secondary-tab');
+    assert.ok(sessions.pending);
+    await assert.rejects(sessions.closeCurrent(), /待核对/);
+    assert.equal(closes, 0);
+
+    // Keep the existing closed-process proof: only native busy has a disk recheck.
+    state = 'closed';
+    if (nativeBusy) {
+        await native(running);
+        await assert.rejects(sessions.checkAdmission(), /现场待确认/);
+        await native({});
+        await sessions.checkAdmission();
+        assert.equal(sessions.pending, undefined);
+    } else await assert.rejects(sessions.checkAdmission(), /现场待确认/);
+    assert.equal(closes, 0);
+    assert.equal(executionEvidence({ ...report, restoration: { status: 'passed' } }).stage, 'idle');
+}
+
+for (const fault of ['queue-read', 'manual-takeover', 'api-busy', 'native-busy']) {
+    test('build secondary tab cleanup after failed card read: ' + fault, async t => {
         const { executionHold } = require('../executor/core/execution/dispatch-order');
         const { input, calls } = fixture({ route: 'home', category: 'native' });
         const stop = new AbortController(), clicks = [];
         let tab = 0, restoring = false;
+        const busy = fault.endsWith('-busy');
+        if (busy) {
+            const { mkdtemp, rm } = require('node:fs/promises');
+            const project = await mkdtemp(require('node:path').join(require('node:os').tmpdir(), 'tab-busy-'));
+            t.after(() => rm(project, { recursive: true, force: true }));
+            input.host.projectPath = project;
+        }
         const tabs = {
             filter() { return this; }, allTextContents: () => ['Main', 'Web'],
             nth: index => ({
@@ -396,8 +450,9 @@ for (const fault of ['queue-read', 'manual-takeover']) {
                 restoring = false;
                 throw Error('temporary queue read failure');
             }
-            return { free: true, tasks: [] };
+            return { free: !(restoring && fault === 'api-busy'), tasks: [] };
         };
+        input.readNative = () => ({ count: 0, records: {}, taskRecords: {}, idle: !(restoring && fault === 'native-busy') });
         input.guardInteraction = () => {
             if (restoring && fault === 'manual-takeover') throw Error('manual takeover');
         };
@@ -409,6 +464,13 @@ for (const fault of ['queue-read', 'manual-takeover']) {
         assert.equal(report.buildSubmitted, false);
         assert.equal(row.reason, 'card read failed');
         assert.equal(report.restoration.status, 'failed');
+        if (busy) {
+            assert.equal(report.tasks.busy, fault === 'api-busy' ? 'api' : 'native');
+            assert.equal(report.tasks.idle, false);
+            assert.deepEqual([row.outcome, report.detachOnly, !!executionHold(report)], ['unknown', undefined, true]);
+            await checkTabAdmission(report, executionHold(report));
+            return;
+        }
         assert.equal(report.tasks.idle, true);
         assert.equal(report.tasks.unchanged, true);
         if (fault === 'queue-read') {
