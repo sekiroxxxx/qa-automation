@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import type { SuiteContinuation } from "@qa/automation-contracts";
 import { readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { type Browser, type Page } from "playwright-core";
@@ -17,6 +18,7 @@ export interface ConnectionOptions {
   pink: string;
   project: string;
   port: number;
+  continuation?: SuiteContinuation;
 }
 
 export const defaultPinkDebugPort = 9222;
@@ -366,10 +368,21 @@ export async function startSession(
   }
   try {
     signal.throwIfAborted();
-    const connection = await host.connectProcess(options, signal, attachOnly);
+    const source = input.continuation;
+    if (source) {
+      await use.verifyPrevious(source);
+      const expected = source.instance;
+      if (!sameCanonicalPath(expected.executable, options.pink) ||
+          !sameCanonicalPath(expected.projectPath, options.project) || expected.port !== options.port)
+        throw Error("接续程序、工程或端口与上一步不一致");
+    }
+    const connection = await host.connectProcess(options, signal, attachOnly || !!source);
     browser = connection.browser;
     signal.throwIfAborted();
     const { pid, mode, startedAt, endpoint } = connection;
+    if (source && (mode !== "attached" || source.instance.pid !== pid ||
+        source.instance.startedAt !== startedAt))
+      throw Error("原 PinK 进程已变化，禁止接续");
     onLaunch({ pid, mode, startedAt, endpoint, useId: use.useId });
     const page = await findWindow(browser, options.project, signal, options.pink);
     const identity = await connectionStep(
@@ -379,6 +392,8 @@ export async function startSession(
       signal,
     );
     if (!Number.isInteger(identity.windowId)) throw new Error("缺少唯一 PinK 窗口标识");
+    if (source && source.instance.windowId !== identity.windowId)
+      throw Error("原 PinK 窗口已变化，禁止接续");
     const instance = { pid, startedAt, project: options.project, windowId: identity.windowId! };
     const checkProcess = async () => {
       if ((await host.processStamp(pid, options.port)) !== startedAt)

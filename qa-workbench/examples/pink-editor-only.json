@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "id": "pink-basic-editor",
+  "title": "层级选区与属性同步",
+  "revision": 1,
+  "steps": [
+    {
+      "stepId": "editor",
+      "materialIds": [
+        "assets/selfcheck.scene",
+        "assets/selfcheck.scene.meta"
+      ],
+      "collection": {
+        "id": "selection",
+        "title": "层级选区与属性同步",
+        "pluginId": "pink-editor",
+        "chainId": "editor",
+        "revision": "1",
+        "cases": [
+          {
+            "caseId": "editor.selection-sync",
+            "instanceId": "selection-01",
+            "caseRevision": "1",
+            "parameters": {}
+          }
+        ]
+      }
+    }
+  ]
+}

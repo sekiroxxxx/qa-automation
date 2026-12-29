@@ -2,10 +2,13 @@ import { stat } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { startReceipts, verifyFollow, verifyPinnedCases } from "../connectors/step.js";
 import {
   collectionMembers,
   requestSchema,
   recordSchema,
+  suiteHandoffSchema,
   type AutomationPlugin,
   type PluginContext,
   type PluginDescriptor,
@@ -59,6 +62,7 @@ export async function createPlugin(context: PluginContext): Promise<AutomationPl
   const packageInfo = (await readJson(join(root, "package.json"))) as { version: string };
   const labels = object(await readJson(join(root, "builtin-cases/presentation.json")));
   const snapshots = new Serial();
+  const receipts = startReceipts(context.dataDirectory, "pink-build", "build");
   const metadataCache = new Map<string, Metadata>();
   const engine = new PinkBuildExecutor(context.outputDirectory, () => root, {
     outputRoot: () => context.outputDirectory,
@@ -124,6 +128,8 @@ export async function createPlugin(context: PluginContext): Promise<AutomationPl
     chains: [
       {
         id: "build",
+        supportsSuite: true,
+        supportsResolveStart: true,
         supportsExecutionGroups: true,
         supportsPlatformVerification: true,
         selectionMode: "cases",
@@ -137,6 +143,7 @@ export async function createPlugin(context: PluginContext): Promise<AutomationPl
           properties: {
             executable: { type: "string", title: "PinK 程序位置", format: "file", minLength: 1 },
             projectPath: { type: "string", title: "工程目录", format: "directory", minLength: 1 },
+            port: { type: "integer", minimum: 1024, maximum: 65535, title: "调试端口" },
             version: { type: "string", title: "预期版本" },
             materialsPath: { type: "string", title: "材料清单位置", format: "file" },
             platforms: {
@@ -284,6 +291,39 @@ export async function createPlugin(context: PluginContext): Promise<AutomationPl
       errors: state.error ? [state.error] : [],
     };
     const artifacts: AutomationRecord["artifacts"] = [];
+    if (ended && meta.request.suite) {
+      try {
+        const handoff = suiteHandoffSchema.parse(rawResult.handoff);
+        const instance = handoff.instance;
+        const launch = object(rawResult.launch);
+        const window = object(rawResult.runtimeIdentity);
+        if (!state.resultSha256 || !native.record ||
+            !isDeepStrictEqual(rawResult.suite, { ...meta.request.suite, taskId: task.id }) ||
+            rawResult.project !== state.preview.projectPath ||
+            object(rawResult.pink).path !== state.preview.executable ||
+            (instance && (instance.executable !== window.executable ||
+              instance.projectPath !== window.project || instance.windowId !== window.windowId ||
+              instance.pid !== launch.pid || instance.startedAt !== launch.startedAt ||
+              instance.port !== meta.request.target.port ||
+              (meta.request.suite.followStepId && (launch.mode !== "attached" ||
+                !isDeepStrictEqual(instance, object(rawResult.continuation).instance))))))
+          throw Error("构建结果与本轮实例、任务或步骤归属不一致");
+        task.handoff = handoff;
+        // Discovery can be cancelled with an attached window but no started
+        // cases. Never infer a stop from skipped fields or a late stop alone.
+        const discoveryStop = rawResult.cancelledDuringDiscovery === true &&
+          rawResult.stopped === true && progress.summary.skipped === progress.summary.total &&
+          !progress.summary.failed && progress.cases.every(c => !c.tasks.length);
+        if ((!instance || rawResult.installationBlocked || discoveryStop) &&
+            !rawResult.buildAttempted && !rawResult.buildSubmitted)
+          task.outcome = handoff.pending || !handoff.released ? "unknown" :
+            rawResult.stopped ? "stopped" : "blocked";
+      } catch (error) {
+        task.errors.push("原始构建结果无法核实：" + String(error));
+        task.outcome = "unknown";
+        task.handoff = { restoration: "unknown", pending: true, released: false };
+      }
+    }
     artifacts.push({
       id: "log",
       title: "原始执行日志",
@@ -294,17 +334,22 @@ export async function createPlugin(context: PluginContext): Promise<AutomationPl
       ["report", "report", progress?.artifacts.report],
       ["result", "result", progress?.artifacts.result],
     ] as const) {
-      if (!path) continue;
+      const required = !!meta.request.suite && id === "result";
+      if (!path) {
+        if (required && ended) artifacts.push({ id, title: id, kind, required, error: "缺少原始结果" });
+        continue;
+      }
       try {
         await stat(path);
         artifacts.push({
           id,
           title: kind === "report" ? "原始报告" : "原始结果",
           kind,
+          ...(required && { required, sha256: state.resultSha256 }),
           path: relative(join(context.outputDirectory, state.id), path),
         });
       } catch (e) {
-        artifacts.push({ id, title: id, kind, error: String(e) });
+        artifacts.push({ id, title: id, kind, required, error: String(e) });
       }
     }
     const record: AutomationRecord = {
@@ -337,6 +382,9 @@ export async function createPlugin(context: PluginContext): Promise<AutomationPl
     },
     async preview(input) {
       const request = requestSchema.parse(input);
+      verifyPinnedCases(request, cases);
+      if (request.suite && request.target.port === undefined)
+        throw Error("整轮计划缺少调试端口");
       if (
         request.collection.pluginId !== descriptor.id ||
         request.chainId !== "build" ||
@@ -434,6 +482,8 @@ export async function createPlugin(context: PluginContext): Promise<AutomationPl
         caseIds: document.cases.map((c) => c.caseId),
         executable: request.target.executable,
         projectPath: request.target.projectPath,
+        suite: request.suite,
+        port: request.target.port,
         version: request.target.version ?? "",
         materialsPath: request.target.materialsPath || "",
         executionMode: request.target.mode,
@@ -451,6 +501,7 @@ export async function createPlugin(context: PluginContext): Promise<AutomationPl
         chainId: request.chainId,
         title: request.title,
         ...plan,
+        ...(native.materials && { materials: native.materials }),
         groups: grouped ? plan.groups : undefined,
         reason: !plan.canStart && plan.groups.some((g) => g.status !== "ready")
           ? "所选组合未全部就绪；请核对原因、调整范围后重新预览。"
@@ -471,12 +522,28 @@ export async function createPlugin(context: PluginContext): Promise<AutomationPl
       metadataCache.set(native.id, metadata);
       return preview;
     },
-    async start(id) {
+    resolveStart: receipts.resolve,
+    discardPreview(id) {
+      if (engine.discardPreview(id)) metadataCache.delete(id);
+    },
+    async start(id, continuation) {
       const prepared = metadataCache.get(id);
       if (!prepared) throw new Error("未找到完整的预览快照，请重新预览。");
+      const { requestId, suite } = prepared.request;
+      try {
+        verifyFollow(suite?.followStepId, continuation);
+      } catch (error) {
+        if (engine.discardPreview(id)) {
+          metadataCache.delete(id);
+          await receipts.decline(requestId, id, String(error));
+        }
+        throw error;
+      }
       if (prepared.request.collection.groups && !prepared.preview.canStart)
         throw new Error("所选组合尚未就绪，请调整范围后重新预览。");
-      const state = await engine.start(id);
+      const state = await engine.start(id, structuredClone(continuation),
+        () => receipts.accept(requestId, id, id),
+        (reason) => receipts.decline(requestId, id, reason));
       return (await snapshots.run(() => detail(state))).task;
     },
     async list() {

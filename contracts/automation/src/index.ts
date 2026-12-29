@@ -11,6 +11,8 @@ import {
   type StartResolution,
 } from "./coordination.js";
 export * from "./coordination.js";
+import { suiteStepRefSchema, suiteHandoffSchema, suiteMaterialsSchema, type SuiteContinuation } from "./handoff.js";
+export * from "./handoff.js";
 
 export type ParameterSchema = {
   type?: string;
@@ -189,6 +191,33 @@ export const collectionSchema = z
       ctx.addIssue({ code: "custom", message: "集合内的成员实例编号重复" });
   });
 export type Collection = z.infer<typeof collectionSchema>;
+
+// A saved suite carries business inputs and pinned revisions, never a task permit.
+export const suiteSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  id, title: text.min(1), revision: z.number().int().positive(),
+  steps: z.array(z.strictObject({
+    stepId: id,
+    collection: collectionSchema,
+    source: z.strictObject({ familyId: text.min(1), revision: z.number().int().positive() }).optional(),
+    options: values.optional(),
+    materialIds: z.array(text.min(1)).optional(),
+    followStepId: id.optional(),
+    requires: z.array(id).optional(),
+  })).min(1),
+}).superRefine(({steps}, ctx) => {
+  const seen = new Set<string>();
+  for (const [i, step] of steps.entries()) {
+    if (seen.has(step.stepId) || step.requires?.some(key => !seen.has(key)) ||
+        (step.followStepId && steps[i-1]?.stepId !== step.followStepId))
+      ctx.addIssue({ code: "custom", message: "步骤编号重复、依赖非前序步骤或续接来源非上一步", path: ["steps",i] });
+    const members = collectionMembers(step.collection);
+    if (!members.length || members.some(m => !m.caseRevision))
+      ctx.addIssue({ code: "custom", message: "需要固定用例及修订", path: ["steps",i] });
+    seen.add(step.stepId);
+  }
+});
+export type Suite = z.infer<typeof suiteSchema>;
 export const queueDescriptorSchema = z.object({
   itemsKey: id,
   itemIdKey: id,
@@ -266,6 +295,7 @@ export const pluginSchema = z.object({
         supportsDiagnostics: z.boolean().optional(),
         supportsDraftScope: z.boolean().optional(),
         supportsResolveStart: z.boolean().optional(),
+        supportsSuite: z.boolean().optional(),
         supportsReportState: z.boolean().optional(),
         supportsTargetUses: z.boolean().optional(),
         supportsSessionRefs: z.boolean().optional(),
@@ -332,6 +362,7 @@ export const requestSchema = z
     chainId: id,
     target: values,
     collection: collectionSchema,
+    suite: suiteStepRefSchema.optional(),
     definitions: z.array(caseSchema).optional(),
     targetDefinitions: z.array(targetDefinitionsSchema).optional(),
   })
@@ -535,6 +566,7 @@ export const previewSchema = z.object({
   selectedCount: z.number().int().nonnegative(),
   resolvedCount: z.number().int().nonnegative().nullable(),
   plannedSubmissions: submissionCount,
+  materials: suiteMaterialsSchema.optional(),
   itemVerification: z.literal(true).optional(),
   expectedItems: z.array(expectedItemSchema).optional(),
   groups: z
@@ -627,6 +659,7 @@ export const taskSchema = z.object({
     completed: z.number().int().nonnegative(),
   }),
   requestedTarget: values,
+  handoff: suiteHandoffSchema.optional(),
   actualTarget: values.optional(),
   targetUses: targetUsesSchema.optional(),
   diagnostics: z.array(diagnosticSchema).optional(),
@@ -687,6 +720,7 @@ export const recordSchema = z
         title: text,
         kind: z.enum(["report", "result", "log", "evidence"]),
         sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+        required: z.boolean().optional(),
         path: text.optional(),
         error: text.optional(),
       }),
@@ -846,7 +880,8 @@ export interface AutomationPlugin {
     requestId: string;
     previewId: string;
   }): Promise<StartResolution>;
-  start(previewId: string): Promise<AutomationTask>;
+  discardPreview?(previewId: string): void | Promise<void>;
+  start(previewId: string, continuation?: SuiteContinuation): Promise<AutomationTask>;
   resolveStart?(requestId: string, previewId: string): Promise<StartResolution>;
   list(): Promise<AutomationTask[]>;
   detail(taskId: string): Promise<TaskDetail>;

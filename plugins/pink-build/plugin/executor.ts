@@ -4,6 +4,7 @@ import { mkdir, readFile, readdir, stat } from "node:fs/promises";
 import { createWriteStream } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { z } from "zod";
+import type { SuiteContinuation } from "@qa/automation-contracts";
 import { atomicWrite, hash, json, readJson, Serial } from "./internal/files.js";
 import { verifyNodeRuntime } from "./internal/nodeRuntime.js";
 import { distinctDirectories } from "./internal/directories.js";
@@ -36,8 +37,15 @@ const planSchema = z.object({
   schemaVersion: z.literal(1),
   executor: executorIdentitySchema.optional(),
   integrity: z.object({ algorithm: z.literal("sha256"), sha256: z.string() }),
-  startup: z.object({ pink: z.string(), project: z.string(), version: z.string().nullish() }),
+  startup: z.object({ pink: z.string(), project: z.string(), version: z.string().nullish(),
+    productSha256: z.string(), port: z.number() }),
   steps: z.object({
+    sourceSha256: z.string(),
+    inputs: z.object({
+      projectPackageSha256: z.string().optional(),
+      materialsSha256: z.string().optional(),
+      files: z.array(z.object({ reference: z.string(), sha256: z.string().nullable() })),
+    }).optional(),
     execution: z.object({ willSubmit: z.boolean() }).optional(),
     preflight: z.array(preflightCaseSchema).optional(),
     catalog: z
@@ -67,6 +75,7 @@ const currentPlanSchema = planSchema.extend({
 });
 type Prepared = {
   preview: ExecutionPreview;
+  suite: boolean;
   args: string[];
   cli: string;
   node: string;
@@ -117,6 +126,22 @@ export class PinkBuildExecutor {
       stdio: ipc ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", "pipe", "pipe"],
     });
   }
+  private async inspectPlan(node: string, cli: string, args: string[], cwd: string) {
+    await new Promise<void>((resolve, reject) => {
+      const child = this.process(node, cli, args, cwd);
+      let output = "";
+      child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
+        output = (output + chunk).slice(-24000);
+      });
+      child.stderr!.setEncoding("utf8").on("data", (chunk: string) => {
+        output = (output + chunk).slice(-24000);
+      });
+      child.once("error", reject);
+      child.once("close", (code) =>
+        code === 0 ? resolve() : reject(new Error("计划预览或复核失败：" + output)),
+      );
+    });
+  }
   async preview(value: unknown): Promise<ExecutionPreview> {
     const request = executionRequestSchema.parse(value);
     if (request.moduleId !== "pink-build") throw new Error("该模块尚未接入真实执行器");
@@ -157,25 +182,16 @@ export class PinkBuildExecutor {
       join(directory, "results"),
     ];
     if (request.materialsPath) args.push("--materials", request.materialsPath);
-    await new Promise<void>((resolve, reject) => {
-      const child = this.process(node, cli, [...args, "--preview", "--output", planPath], cwd);
-      let output = "";
-      child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
-        output = (output + chunk).slice(-24000);
-      });
-      child.stderr!.setEncoding("utf8").on("data", (chunk: string) => {
-        output = (output + chunk).slice(-24000);
-      });
-      child.once("error", reject);
-      child.once("close", (code) =>
-        code === 0 ? resolve() : reject(new Error("计划预览失败：" + output)),
-      );
-    });
+    if (request.port !== undefined) args.push("--port", String(request.port));
+    if (request.suite) args.push("--suite-step", JSON.stringify({ ...request.suite, taskId: id }));
+    await this.inspectPlan(node, cli, [...args, "--preview", "--output", planPath], cwd);
     const bytes = await readFile(planPath),
       plan = currentPlanSchema.parse(JSON.parse(bytes.toString("utf8")));
     await contract.verifyExecutorIdentity(plan.executor);
     // Compare the sealed installation metadata. The worker rechecks this plan before connecting.
     const expectedVersion = request.version.trim();
+    if (request.port !== undefined && request.port !== plan.startup.port)
+      throw Error("预览端口与本次目标不一致");
     if (expectedVersion && plan.startup.version !== expectedVersion)
       throw new Error(
         `PinK 预期版本为 ${expectedVersion}，安装版本${plan.startup.version ? "为 " + plan.startup.version : "无法确认"}。请核对目标安装后重新预览。`,
@@ -216,6 +232,7 @@ export class PinkBuildExecutor {
             operations.some((s) => s.op === "build.submit")
           : plan.steps.execution?.willSubmit === false &&
             !operations.some((s) => s.op.startsWith("build."))));
+    const inputs = plan.steps.inputs;
     const preview: ExecutionPreview = {
       id,
       title: request.title,
@@ -225,6 +242,13 @@ export class PinkBuildExecutor {
       projectPath: plan.startup.project,
       planPath,
       planHash: plan.integrity.sha256,
+      ...(request.suite && { materials: [
+        { id: "product.json", sha256: plan.startup.productSha256 },
+        { id: "cases.json", sha256: plan.steps.sourceSha256 },
+        ...(inputs?.projectPackageSha256 ? [{ id: "package.json", sha256: inputs.projectPackageSha256 }] : []),
+        ...(inputs?.materialsSha256 ? [{ id: "materials", sha256: inputs.materialsSha256 }] : []),
+        ...(inputs?.files.flatMap(f => f.sha256 ? [{ id: "file:" + f.reference, sha256: f.sha256 }] : []) ?? []),
+      ] }),
       canStart,
       ...(reportOnly ? { reportOnly: true } : {}),
       executionMode: request.executionMode,
@@ -252,6 +276,7 @@ export class PinkBuildExecutor {
     };
     this.prepared.set(id, {
       preview,
+      suite: !!request.suite,
       args,
       cli,
       node,
@@ -261,19 +286,41 @@ export class PinkBuildExecutor {
     });
     return preview;
   }
-  async start(id: string): Promise<ExecutionState> {
-    if (this.closing) throw new Error("工作台正在退出，未启动执行");
-    if (this.starting || this.children.size)
-      throw new Error("已有真实执行正在运行或收尾，请等待完成");
+  discardPreview(id: string) {
+    if (!this.prepared.delete(id)) return false;
+    this.directories.delete(id);
+    return true;
+  }
+  async start(
+    id: string, continuation?: SuiteContinuation, accept?: () => Promise<void>,
+    decline?: (reason: string) => Promise<void>,
+  ): Promise<ExecutionState> {
     const prepared = this.prepared.get(id);
     if (!prepared?.preview.canStart) throw new Error("请先生成与本轮运行方式一致且允许执行的计划");
+    if (this.closing || this.starting || this.children.size) {
+      const reason = this.closing ? "工作台正在退出，未启动执行" : "已有真实执行正在运行或收尾，未启动新任务";
+      this.discardPreview(id);
+      await decline?.(reason);
+      throw new Error(reason);
+    }
     this.starting = true;
+    this.prepared.delete(id);
     try {
-      for (const [path, expected] of Object.entries(prepared.files))
-        if (hash(await readFile(path)) !== expected)
-          throw new Error("预览后用例、计划或执行入口已变化，请重新预览");
-      const contract = await nativeContract(prepared.cwd);
-      await contract.verifyExecutorIdentity(prepared.executor);
+      try {
+        for (const [path, expected] of Object.entries(prepared.files))
+          if (hash(await readFile(path)) !== expected)
+            throw new Error("预览后用例、计划或执行入口已变化，请重新预览");
+        const contract = await nativeContract(prepared.cwd);
+        await contract.verifyExecutorIdentity(prepared.executor);
+        // A known refusal before admission must not be confused with a lost
+        // receipt after submission. The worker also rechecks before connecting.
+        if (prepared.suite)
+          await this.inspectPlan(prepared.node, prepared.cli,
+            [...prepared.args, "--check-plan", "--expected-plan", prepared.preview.planPath], prepared.cwd);
+      } catch (error) {
+        await decline?.(String(error));
+        throw error;
+      }
       const state: ExecutionState = {
         id,
         preview: prepared.preview,
@@ -282,6 +329,15 @@ export class PinkBuildExecutor {
       };
       await this.persist(state);
       this.states.set(id, state);
+      try {
+        await accept?.();
+      } catch (error) {
+        state.status = "error";
+        state.finishedAt = new Date().toISOString();
+        state.error = "受理回执写入失败，未启动构建进程：" + String(error);
+        await this.persist(state);
+        throw error;
+      }
       if (this.closing) {
         state.status = "error";
         state.error = "工作台在启动前退出，本轮没有连接编辑器。";
@@ -293,12 +349,12 @@ export class PinkBuildExecutor {
       const child = this.process(
         prepared.node,
         prepared.cli,
-        [...prepared.args, "--run", "--expected-plan", prepared.preview.planPath],
+        [...prepared.args, "--run", "--expected-plan", prepared.preview.planPath,
+          ...(continuation ? ["--continue-instance", JSON.stringify(continuation)] : [])],
         prepared.cwd,
         true,
       );
       this.children.set(id, child);
-      this.prepared.delete(id);
       const receive = (chunk: string, end = false) => {
         try {
           for (const progress of parser.push(chunk, end)) {
@@ -354,13 +410,16 @@ export class PinkBuildExecutor {
     state.exitCode = code;
     state.finishedAt = new Date().toISOString();
     if (state.progress?.lifecycle === "finished") {
+      const bytes = await readFile(this.owned(state.id, state.progress.artifacts.result));
       const result = readAutomationResult(
-        await readJson(this.owned(state.id, state.progress.artifacts.result)),
+        JSON.parse(bytes.toString("utf8")),
         "本机独立执行器",
         state.preview.title,
       );
-      if (JSON.stringify(result.progress) !== JSON.stringify(state.progress))
+      if (result.result.planSha256 !== state.preview.planHash ||
+          JSON.stringify(result.progress) !== JSON.stringify(state.progress))
         throw new Error("最终结果与进度通知不一致，未标记报告就绪");
+      state.resultSha256 = hash(bytes);
       await stat(this.owned(state.id, state.progress.artifacts.report));
       if (code !== 0 && state.progress.outcome === "passed")
         state.error = "用例上报通过，但执行进程异常退出，请核对收尾日志";
@@ -450,8 +509,11 @@ export class PinkBuildExecutor {
     ).slice(-48000);
     let record;
     if (state.progress) {
+      const bytes = await readFile(this.owned(id, state.progress.artifacts.result));
+      if (state.resultSha256 && state.resultSha256 !== hash(bytes))
+        throw Error("构建原始结果已变化");
       record = readAutomationResult(
-        await readJson(this.owned(id, state.progress.artifacts.result)),
+        JSON.parse(bytes.toString("utf8")),
         "本机独立执行器",
         state.preview.title,
       );

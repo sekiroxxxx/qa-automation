@@ -34,6 +34,7 @@ import {
   type AutomationRecord,
   type AutomationTask,
   type TaskDetail,
+  type SuiteContinuation,
 } from "@qa/automation-contracts";
 import { readJson, atomicWrite, json } from "../files.js";
 import {
@@ -70,7 +71,10 @@ import type { PluginSource } from "../../shared/automationHost.js";
 import { SessionAccess } from "./session-access.js";
 import { normalizePathKey, samePath } from "../../shared/platformPaths.js";
 
+import { SuiteRunner } from "./suite-runner.js";
+
 export class PluginHost {
+  readonly suites: SuiteRunner;
   readonly hostId = randomUUID();
   private readonly sessions = new SessionAccess(this.hostId);
   private readonly ledger: StartLedger;
@@ -98,6 +102,7 @@ export class PluginHost {
   private readonly attempted = new Set<string>();
   private readonly unsettled = new Set<string>();
   private closing = false;
+  private exiting = false;
   private operations = 0;
   private plugins = new Map<string, AutomationPlugin>();
   private descriptors: PluginDescriptor[] = [];
@@ -133,11 +138,12 @@ export class PluginHost {
     },
   ) {
     this.ledger = new StartLedger(options.dataDirectory);
+    this.suites = new SuiteRunner(this, join(options.dataDirectory, ".suite-runs"));
   }
-  private ready() {
-    if (this.closing) throw new Error("宿主正在切换或退出，请刷新后重试");
+  ready() {
+    if (this.closing || this.exiting) throw new Error("宿主正在切换或退出，请刷新后重试");
   }
-  async load(onlyDirectory?: string) {
+  async load(onlyDirectory?: string | string[]) {
     this.descriptors = [];
     this.errors = [];
     const entries = await readdir(this.options.pluginsDirectory, {
@@ -148,7 +154,8 @@ export class PluginHost {
       return [];
     });
     for (const entry of entries
-      .filter((e) => e.isDirectory() && (onlyDirectory === undefined || e.name === onlyDirectory))
+      .filter((e) => e.isDirectory() && (onlyDirectory === undefined ||
+        (Array.isArray(onlyDirectory) ? onlyDirectory.includes(e.name) : e.name === onlyDirectory)))
       .sort((a, b) => a.name.localeCompare(b.name))) {
       try {
         const root = await realpath(
@@ -320,6 +327,9 @@ export class PluginHost {
                 throw new Error("证据为空或摘要不符");
               const report = JSON.parse(bytes.toString("utf8"));
               if (report.taskId !== task.id || report.status !== row.status ||
+                  (record?.request.suite && (report.instanceId !== row.instanceId ||
+                    (row === task.items.findLast((item) => item.status !== "skipped") &&
+                      !isDeepStrictEqual(report.handoff, task.handoff)))) ||
                   !isDeepStrictEqual(report.checks, row.checks))
                 throw new Error("证据与本轮任务、结论或逐项检查不一致");
             } catch (e) {
@@ -674,7 +684,17 @@ export class PluginHost {
     this.ready();
     await plugin.invalidateDraft?.(scope);
   }
-  async preview(pluginId: string, input: TaskRequest, rawContext?: unknown) {
+  async discardSuitePreview(pluginId: string, previewId: string) {
+    const key = pluginId + ":" + previewId;
+    const ticket = this.previews.get(key);
+    if (!ticket?.request.suite) return;
+    this.previews.delete(key);
+    if (ticket.context) this.drafts.delete(this.draftKey(pluginId, {
+      ...ticket.context, chainId: ticket.request.chainId,
+    }));
+    await this.plugin(pluginId).discardPreview?.(previewId);
+  }
+  async preview(pluginId: string, input: TaskRequest, rawContext?: unknown, owner?: SuiteRunner) {
     this.ready();
     // Even an invalid edit revokes the previous permit for this draft. A
     // confirmed start is already pinned and is not in the permit map.
@@ -685,6 +705,8 @@ export class PluginHost {
       : undefined;
     const draft = scope ? this.advance(pluginId, scope) : undefined;
     const request = requestSchema.parse(input);
+    if (request.suite && owner !== this.suites)
+      throw Error("集合步骤须由整轮入口预览");
     if (
       request.collection.pluginId !== pluginId ||
       request.collection.chainId !== request.chainId
@@ -797,12 +819,14 @@ export class PluginHost {
     });
     return context ? { ...preview, hostId: this.hostId } : preview;
   }
-  async start(pluginId: string, previewId: string, raw?: unknown) {
+  async start(pluginId: string, previewId: string, raw?: unknown, owner?: SuiteRunner, continuation?: SuiteContinuation) {
     this.ready();
     const key = pluginId + ":" + previewId;
     const expected = this.previews.get(key);
     if (!expected) throw new Error("请先取得当前执行器的计划预览");
     const { request, preview, context, scope } = expected;
+    if (request.suite && (owner !== this.suites || request.suite.followStepId !== continuation?.fromStepId))
+      throw Error("集合步骤只能由整轮确认派发");
     if (!preview.canStart)
       throw new Error(preview.reason || "执行器未允许开始此计划");
     if (context || raw != null || preview.itemVerification) {
@@ -825,7 +849,7 @@ export class PluginHost {
       : key;
     this.previews.delete(key);
     this.pendingStarts++;
-    const work = this.dispatch({ request, preview, context }, scope);
+    const work = this.dispatch({ request, preview, context }, scope, continuation);
     this.starting.set(lane, work);
     try {
       return await work;
@@ -835,7 +859,7 @@ export class PluginHost {
     }
   }
 
-  private async dispatch(snapshot: StartSnapshot, scope?: ConfirmedScope) {
+  private async dispatch(snapshot: StartSnapshot, scope?: ConfirmedScope, continuation?: SuiteContinuation) {
     const { preview, request } = snapshot;
     const ref = startRef(preview);
     const { pluginId, previewId } = ref;
@@ -899,7 +923,7 @@ export class PluginHost {
     }
     this.unsettled.add(digest(ref));
     const task = this.verify(
-      taskSchema.parse(await plugin.start(previewId)),
+      taskSchema.parse(await plugin.start(previewId, continuation)),
       pluginId,
     );
     if (
@@ -1125,6 +1149,7 @@ export class PluginHost {
         "无法确认执行器的任务状态，未修改设置：" + errors.join("；"),
       );
     if (
+      this.suites.busy ||
       this.pendingStarts ||
       this.operations ||
       this.unsettled.size ||
@@ -1537,8 +1562,19 @@ export class PluginHost {
       this.operations--;
     }
   }
-  async stop(ref: TaskRef, control?: unknown) {
+  async stop(ref: TaskRef, control?: unknown, owner?: SuiteRunner) {
     ref = taskRefSchema.parse(ref);
+    const active = this.active.get(ref.pluginId + ":" + ref.taskId);
+    if (active?.request.suite && owner !== this.suites)
+      throw Error("请通过整轮入口停止任务");
+    if (this.exiting && owner === this.suites && active?.request.suite) {
+      const permit = controlContextSchema.parse(control);
+      if (permit.hostId !== this.hostId || permit.requestId !== active.request.requestId ||
+          this.startedRequests.get(ref.pluginId + ":" + ref.taskId) !== permit.requestId)
+        throw Error("退出收尾凭据与当前任务不一致");
+      await this.plugin(ref.pluginId).stop(ref.taskId);
+      return;
+    }
     await this.controllable(ref, control);
     this.operations++;
     try {
@@ -1578,6 +1614,12 @@ export class PluginHost {
     if (!artifact?.path) throw new Error(artifact?.error || "本轮没有该文件");
     return (await this.readArtifact(this.directory(ref), artifact.path)).toString("utf8");
   }
+  async verifySuiteFile(ref: TaskRef, file: string, sha256: string) {
+    const bytes = await this.readArtifact(this.directory(ref), file);
+    if (!bytes.length || createHash("sha256").update(bytes).digest("hex") !== sha256)
+      throw Error("必要证据为空或摘要不符：" + file);
+    return bytes;
+  }
   private async readArtifact(directory: string, file: string) {
     const root = await realpath(directory),
       path = await realpath(resolve(root, file)),
@@ -1592,6 +1634,8 @@ export class PluginHost {
     return this.directory(ref);
   }
   async shutdown() {
+    this.exiting = true;
+    await this.suites.shutdown();
     this.closing = true;
     await Promise.allSettled(this.starting.values());
     await Promise.all([...this.plugins.values()].map((p) => p.shutdown()));

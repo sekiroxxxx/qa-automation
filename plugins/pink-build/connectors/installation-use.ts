@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { SuiteContinuation } from "@qa/automation-contracts";
 
 export interface PinkInstance {
   pid: number;
@@ -38,10 +39,23 @@ export async function claimInstallation(executable: string, taskId: string) {
   return {
     useId: owner.useId,
     verify,
+    // Called only after exclusive acquisition. History can veto a stale
+    // handoff but cannot grant control or replace the live window check.
+    async verifyPrevious({ fromTaskId, instance }: SuiteContinuation) {
+      const previous = await readFile(last, "utf8").then(JSON.parse).catch(() => null);
+      if (!fromTaskId || previous?.taskId !== fromTaskId ||
+          previous.instance?.pid !== instance.pid || previous.instance.startedAt !== instance.startedAt ||
+          previous.instance.windowId !== instance.windowId)
+        throw Error("原步骤的释放记录缺失或已有其他任务使用，禁止接续");
+    },
     async bind(instance: PinkInstance) {
       await verify();
-      // .last is historical evidence. A continuation checks its own original instance.
       await writeFile(file, JSON.stringify({ ...owner, instance }));
+      // A later user invalidates the old release even if their own final
+      // window check fails. A rejected lookup never reaches bind().
+      await unlink(last).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+      });
     },
     async release(outcome: "unused" | "settled" | "unresolved") {
       if (released) return;

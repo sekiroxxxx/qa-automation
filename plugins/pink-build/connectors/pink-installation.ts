@@ -1,10 +1,45 @@
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
-import { access, realpath, stat } from "node:fs/promises";
+import { access, readFile, realpath, stat } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
+
+// Only emitted while checking the disk installation, before acquiring a session.
+export class PinkInstallationError extends Error {
+  constructor(message: string, readonly actual?: Awaited<ReturnType<typeof readPinkProduct>>) {
+    super(message);
+  }
+}
+
+/** On-disk installation evidence only. Does not attest a running process's build. */
+export async function readPinkProduct(
+  installation: { executable: string; productFile: string },
+  expected?: { executable: string; sha256: string },
+) {
+  let bytes: Buffer, product;
+  try {
+    bytes = await readFile(installation.productFile);
+    product = JSON.parse(bytes.toString("utf8").replace(/^\uFEFF/, ""));
+  } catch {
+    throw new PinkInstallationError("无法读取或解析 PinK 安装的 product.json");
+  }
+  if (product?.nameShort !== "PinK" || typeof product.pinkVersion !== "string" ||
+      !product.pinkVersion.trim())
+    throw new PinkInstallationError("无法从 product.json 确认 PinK 安装身份，请核对 nameShort 和 pinkVersion");
+  const actual = {
+    ...installation,
+    basis: "installation-product.json" as const,
+    version: product.pinkVersion as string,
+    ...(typeof product.commit === "string" && { commit: product.commit as string }),
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+  };
+  if (expected && (actual.executable !== expected.executable || actual.sha256 !== expected.sha256))
+    throw new PinkInstallationError("PinK 安装与预览不符，未执行操作，请重新预览", actual);
+  return actual;
+}
 
 export async function resolvePinkTarget(app: string, project: string) {
   if (!isAbsolute(project) || !(await stat(project).catch(() => null))?.isDirectory())

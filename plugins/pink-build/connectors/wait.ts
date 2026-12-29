@@ -13,7 +13,16 @@ export async function waitFor<T>(
     signal.throwIfAborted();
     const value = await read();
     if (value !== undefined) return value;
-    await sleep(300, undefined, { signal });
+    try {
+      await sleep(300, undefined, { signal });
+    } catch (error) {
+      // Normalize only the timer's own cancellation, never a connection or
+      // cleanup exception that happens to wrap the same reason.
+      if (signal.aborted && error instanceof Error &&
+          error.name === "AbortError" && error.cause === signal.reason)
+        throw signal.reason;
+      throw error;
+    }
   }
   throw new WaitTimeoutError(`等待超时：${description}`);
 }
