@@ -816,9 +816,9 @@ export class CaseForm {
       throw new Error("取消文件选择改变了原路径");
   }
 
-  private async pathProtocol(protocol: "file" | "project"): Promise<void> {
+  private async pathProtocol(protocol: "file" | "project"): Promise<boolean> {
     const before = await this.read("buildPath");
-    if (before.protocol === protocol) return;
+    if (before.protocol === protocol) return false;
     const selector = await this.builder.caseDom((document, selector) => {
       const row = document.querySelector(selector)?.closest('[data-option-key="buildPath"]');
       const button = row?.querySelector<HTMLButtonElement>('[aria-label="Switch protocol"]');
@@ -868,6 +868,7 @@ export class CaseForm {
       15_000,
       this.signal,
     );
+    return true;
   }
 
   async clearAllScenes(): Promise<void> {
@@ -942,13 +943,14 @@ export class CaseForm {
       await this.selectOpenpaasGame(String(target));
       return true;
     }
+    let protocolSwitched = false;
     if (key === "buildPath") {
       if (
         typeof target !== "string" ||
         (/^[\w-]+:\/\//.test(target) && !target.startsWith("project://"))
       )
         throw new Error("构建路径须为 project URI 或 file 协议原始路径");
-      await this.pathProtocol(target.startsWith("project://") ? "project" : "file");
+      protocolSwitched = await this.pathProtocol(target.startsWith("project://") ? "project" : "file");
       current = await this.read(key);
     }
     const matches = (actual: CaseValue) => matchesConfigurationInput(key, actual, target);
@@ -988,7 +990,14 @@ export class CaseForm {
     // The finalized cases require an explicit selection, including that displayed default.
     if (initiallyMatched && input === undefined && key !== "engineModulesConfigKey" && !commitApi)
       return false;
-    if (current.disabled) throw new Error(`用例字段被禁用：${key}`);
+    if (current.disabled) {
+      if (!protocolSwitched) {
+        throw new ConfigurationOperationError("precondition", `用例字段被禁用：${key}`, "blocked", {
+          diagnostic: { phase: "control-disabled-before-input" },
+        });
+      }
+      throw new Error(`用例字段被禁用：${key}`);
+    }
     if (current.kind === "array" || current.kind === "map") {
       const desired =
         current.kind === "array"

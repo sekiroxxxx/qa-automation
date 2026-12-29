@@ -20,6 +20,18 @@ await copyFile(
 const app = await launchWorkbench(root);
 try {
   const page = await app.firstWindow();
+  if (process.platform === "win32") {
+    assert.deepEqual(
+      await app.evaluate(({ BrowserWindow, Menu }) => {
+        const win = BrowserWindow.getAllWindows()[0];
+        return {
+          appMenu: Menu.getApplicationMenu(),
+          visible: win?.isMenuBarVisible(),
+        };
+      }),
+      { appMenu: null, visible: false },
+    );
+  }
   page.setDefaultTimeout(8000);
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));

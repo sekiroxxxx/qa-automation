@@ -13,6 +13,7 @@ import {
   validateConfigurationSteps,
   type LoadedConfigurationSteps,
 } from "./configuration-steps-contract.js";
+import { CaseForm } from "./case-form.js";
 import { runConfigurationSteps } from "./configuration-steps.js";
 import { ExecutionContext, ConfigurationOperationError } from "./configuration-context.js";
 import { ConfigurationOperations, type ConfigurationPort } from "./configuration-operations.js";
@@ -1092,3 +1093,51 @@ for (const phase of ["configuration", "owned-task", "restore-failure"] as const)
     }
   });
 }
+
+test("disabled build path settles only before any protocol input", async () => {
+  for (const switchFirst of [false, true]) {
+    const doc = structuredClone(base);
+    const row = doc.cases[0];
+    row.steps = row.steps.filter((s) => s.op !== "record" && s.id !== "orientation");
+    row.finally = row.finally.filter((s) => s.op !== "restore");
+    const target = "project://target";
+    for (const s of row.steps) {
+      if (s.op === "set") Object.assign(s, { field: "buildPath", value: target });
+      if (s.op === "read") s.fields = ["buildPath"];
+      if (s.op === "assert" && s.check === "values") s.values = { buildPath: target };
+    }
+    const f = fixture("normal");
+    let protocol: "file" | "project" = switchFirst ? "file" : "project";
+    const clicks: string[] = [];
+    // Only DOM lookups and mouse input are simulated. CaseForm owns the
+    // protocol change, readback and disabled-control decision.
+    const builder = {
+      caseDom: async (_read: unknown, key: string) => key === "project" ? "choice" : "switch",
+      click: async (_kind: string, label: string) => {
+        clicks.push(label);
+        if (label === "choice") protocol = "project";
+        return Date.now();
+      },
+    };
+    assert.ok(row.platform);
+    const form = new CaseForm(
+      builder as unknown as ConstructorParameters<typeof CaseForm>[0],
+      row.platform,
+      new AbortController().signal,
+    );
+    form.inspect = async () => ({
+      kind: "string", selector: "input", protocol,
+      disabled: protocol === "project", value: "original",
+    });
+    f.port.set = form.set.bind(form);
+    const result = await runConfigurationSteps(loaded(doc), f.env);
+    const input = result.cases[0].steps.find((s) => s.stepId === "rename")!;
+    assert.equal(result.cases[0].restoration, "not-required");
+    assert.equal(result.buildSubmitted, false);
+    assert.equal(f.clicks(), 0);
+    assert.deepEqual(clicks, switchFirst ? ["switch", "choice"] : []);
+    assert.equal(input.writeAttempted, switchFirst ? true : undefined);
+    if (!switchFirst) assert.equal(input.outcome, "blocked");
+    assert.equal(stepsSettled(result), !switchFirst);
+  }
+});

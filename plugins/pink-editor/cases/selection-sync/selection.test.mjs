@@ -59,6 +59,10 @@ async function sample(t, scenario, parameters = {}) {
     observe: openSceneSelection,
     panels: {
       async sample(nodeId) {
+        if (scenario === "late-read" && clicks.length > readsAfterClick) {
+          readsAfterClick++;
+          t.mock.timers.tick(11000);
+        }
         if (nodeId && scenario === "covered") throw Error("目标行被遮挡");
         if (scenario === "unresponsive" && clicks.length) return new Promise(() => {});
         if (scenario === "stalled-after-marker" && clicks.length && readsAfterClick++ > 0)
@@ -179,3 +183,14 @@ for (const scenario of ["pending-click", "unresponsive"]) {
     assert.deepEqual(finishes, [false]);
   });
 }
+
+test("a matching target reading returned after the polling deadline is still confirmed", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const { result, report, clicks, finishes } = await sample(t, "late-read");
+  assert.equal(result.status, "passed");
+  assert.equal(result.checks.length, 9);
+  assert.ok(result.checks.every((c) => c.status === "passed"));
+  assert.ok(report.actions.every((a) => a.input === "confirmed"));
+  assert.deepEqual(clicks, [light.name, camera.name, light.name, camera.name]);
+  assert.deepEqual(finishes, [true]);
+});

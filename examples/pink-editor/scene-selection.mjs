@@ -40,14 +40,15 @@ export async function openSceneSelection(session, scene, panels = scenePanels(se
   if (!scene?.url?.startsWith("db://assets/") || !scene.uuid) throw Error("需要场景 URL 和 UUID");
   async function stable(initial) {
     const until = Date.now() + 5000;
-    let last, sample;
+    let last, sample, reads = 0;
     do {
       sample = await panels.sample();
+      reads++;
       const value = observation(sample, scene, initial);
       if (value && JSON.stringify(value) === last) return value;
       last = value && JSON.stringify(value);
       await delay(120);
-    } while (Date.now() < until);
+    } while (Date.now() < until || (last && reads < 2));
     throw Object.assign(Error("未取得稳定的层级单选与检查器读数"), { sample });
   }
   const initial = await stable();

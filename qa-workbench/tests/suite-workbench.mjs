@@ -221,6 +221,9 @@ test(
           executeJavaScript: async () => true,
         };
       }
+      removeMenu() {
+        current.menus.push("window");
+      }
       async loadFile() {}
       close() {
         this.emit("close", { preventDefault() {} });
@@ -233,6 +236,11 @@ test(
       namedExports: {
         app,
         BrowserWindow: Window,
+        Menu: {
+          setApplicationMenu(menu) {
+            current.menus.push(menu);
+          },
+        },
         shell: {},
         dialog: {
           showOpenDialog: async () => ({ filePaths: [selected] }),
@@ -278,6 +286,7 @@ test(
     const connection = join(temp, "web.json");
     async function boot(plugins, web = false) {
       current = {
+        menus: [],
         handlers: new Map(),
         ready: Promise.withResolvers(),
         closed: Promise.withResolvers(),
@@ -291,6 +300,10 @@ test(
       delete process.env.QA_DEV_URL;
       await import("../dist-electron/main/index.js?test=" + randomUUID());
       await current.ready.promise;
+      assert.deepEqual(
+        current.menus,
+        process.platform === "win32" ? [null, "window"] : [],
+      );
       return bridge();
     }
     const close = async () => {
@@ -456,6 +469,18 @@ test(
       /未加载执行器/,
     );
     await close();
+
+    // Exercise the other menu branch with no plugins and no native windows.
+    const platform = Object.getOwnPropertyDescriptor(process, "platform");
+    try {
+      Object.defineProperty(process, "platform", {
+        value: process.platform === "win32" ? "darwin" : "win32",
+      });
+      await boot(join(temp, "no-plugins"));
+      await close();
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
 
     // Authenticate against a real loopback-only development service.
     await boot(undefined, true);

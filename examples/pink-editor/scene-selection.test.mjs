@@ -68,3 +68,22 @@ test("only the active editor group can own the workbench scene", () => {
   view.frames[3].inEditor = true;
   assert.throws(() => matchPanels(view, list), /活动场景/);
 });
+
+test("stable completes its confirming second read even when sample one exceeds 5s", async (t) => {
+  const originalNow = Date.now;
+  let offset = 0;
+  Date.now = () => originalNow() + offset;
+  t.after(() => { Date.now = originalNow; });
+  const sample = reading("one", "one", "4");
+  let calls = 0;
+  const port = {
+    async sample() {
+      calls++;
+      if (calls === 1) offset = 6000;
+      return sample;
+    },
+  };
+  const selection = await openSceneSelection(null, scene, port);
+  assert.equal(calls, 2);
+  assert.equal(selection.initial.nodeId, "one");
+});

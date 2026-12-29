@@ -15,7 +15,7 @@ export async function dashboardRequest(input) {
     const status = witness();
     // Only a verified document can attest to a refusal before dispatch.
     if ((action === 'open' || action === 'register') && status === 'modal') return false;
-    if (status !== true) throw new Error('Dashboard 控制已变化');
+    if (status !== true) throw Object.assign(new Error('Dashboard 控制已变化'), { dashboardControlLost: true });
     return true;
   };
   async function invokeDashboard({
@@ -230,6 +230,9 @@ export async function dashboardRequest(input) {
         throw new Error('Dashboard 启动参数与本次 CDP 启动冲突');
 
     } catch (error) {
+      if (error?.dashboardControlLost) throw error;
+      // An async lookup can lose the document before a business refusal.
+      if (!authorized()) return blocked;
       return { accepted: false, reason: error.message };
     }
 

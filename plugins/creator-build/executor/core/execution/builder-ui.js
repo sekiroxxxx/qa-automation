@@ -415,6 +415,15 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
     let initial, originalCard, configuration, diagnostics, restoreConfiguration, receipt, submissionReceipt, attempted = false, owned;
     let agcMaterial, recheck;
     let linkedTasks = [];
+    const authorizeRead = action => {
+        if (action !== 'restore') return input.authorize?.();
+        return (input.withRestore ?? direct)(async () => {
+            await api('guard');
+            if (!owned || !isDeepStrictEqual(owned, await adapter.navigation()))
+                throw new Error('OBSERVATION_NAVIGATION_OWNERSHIP_UNCONFIRMED');
+            await input.authorize?.();
+        });
+    };
     try {
         input.phase?.('binding', platformId);
         if (isAndroidBuildPlatform(platformId) && input.androidToolsPending?.length) {
@@ -435,7 +444,7 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
             if (owned.route !== 'home' || owned.category !== categoryId) throw new Error('CASE_FORM_CHANGED');
             const native = identity.adapter === 'creator3' && registeredForm(input.catalog, platformId);
             const matches = native?.category === categoryId ? [native]
-                : matchPlatformCards(input.catalog.platforms, categoryId, await readPlatformCards(adapter.root, input.authorize))
+                : matchPlatformCards(input.catalog.platforms, categoryId, await readPlatformCards(adapter.root, authorizeRead))
                     .filter(entry => adapter.platformId(entry) === platformId);
             if (!matches.length) {
                 const fallback = registeredForm(input.catalog, platformId);
@@ -444,7 +453,7 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
             if (matches.length !== 1 || matches[0].reason) throw new Error(matches.length ? 'ambiguous-card' : 'CASE_PLATFORM_UNAVAILABLE');
             card = { ...matches[0], id: platformId };
             await api('guard');
-            await adapter.openForm(card);
+            await adapter.openForm(card, authorizeRead);
             owned = await adapter.navigation();
         }
         const ownsForm = async () => {
@@ -457,7 +466,7 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
         const form = await captureCaseForm(adapter, card, schema, identity, targets, ownsForm);
         let frame = await waitFor(() => visibleForm(adapter.root));
         await api('guard');
-        const observed = await readCaseFields(frame, form, schema, identity, testCase.platform, targets, undefined, { authorize: input.authorize });
+        const observed = await readCaseFields(frame, form, schema, identity, testCase.platform, targets, undefined, { authorize: authorizeRead });
         const generated = bindCaseSteps(testCase, observed);
         diagnostics = generated.diagnostics;
         const runnable = generated.caseDefinition;
@@ -480,7 +489,7 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
                 const targeted = { [packageName]: packageStep.target };
                 const changedForm = await captureCaseForm(adapter, card, schema, identity, targeted, ownsForm);
                 frame = await waitFor(() => visibleForm(adapter.root));
-                const updated = await readCaseFields(frame, changedForm, schema, identity, testCase.platform, targeted, undefined, { authorize: input.authorize });
+                const updated = await readCaseFields(frame, changedForm, schema, identity, testCase.platform, targeted, undefined, { authorize: authorizeRead });
                 const rebound = bindCaseSteps({ ...testCase, intent: { ...testCase.intent, steps: [packageStep] } }, updated);
                 diagnostics.push(...rebound.diagnostics);
                 const operation = rebound.caseDefinition?.operations[0];
@@ -497,7 +506,7 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
         configuration = await applyObservedCase({ testCase: runnable, identity, page, frame, template: observed.template, api, waitFor, ownsForm,
             gameState: () => api('game-state', [platformId]),
             beginWrite: input.beginWrite, finishWrite: input.finishWrite,
-            authorize: input.authorize, withRestore: input.withRestore,
+            authorize: authorizeRead, withRestore: input.withRestore,
             onRecovery: restore => { restoreConfiguration = restore; }, onRecheck: verify => { recheck = verify; } });
         configuration.retained = runnable.retained;
         const button = adapter.buildControl(frame).filter({ visible: true });
@@ -629,10 +638,13 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
             if (configuration && error.fieldIssue.stage !== 'binding') (configuration.fieldIssues ||= []).push(error.fieldIssue);
             else (diagnostics ||= []).push(error.fieldIssue);
         }
-        let restoration;
-        const configurationRestoration = error.configurationRestoration || (!attempted && !error.stopObservation && restoreConfiguration
+        // The category can still match while its secondary tab failed to restore.
+        const cleanup = error.details?.navigationCleanup;
+        let restoration = cleanup && { status: 'failed', reason: cleanup.message };
+        const canRestore = !attempted && !error.stopObservation && !cleanup;
+        const configurationRestoration = error.configurationRestoration || (canRestore && restoreConfiguration
             ? await restoreConfiguration() : undefined);
-        if (!attempted && owned && !error.stopObservation && configurationRestoration?.status !== 'failed') {
+        if (canRestore && owned && configurationRestoration?.status !== 'failed') {
             try {
                 await (input.withRestore ?? direct)(async () => {
                     await api('guard');
@@ -683,11 +695,15 @@ async function buildPlan(page, input, api, adapter) {
         },
         build: ({ identity, testCase }) => buildObservedCase(page, input, api, adapter, identity, testCase),
     } });
-    if (execution.reason === 'RUN_STOP_REQUESTED') return { status: 'partial', execution };
-    return { status: execution.status === 'halted' ? 'failed'
+    // Recovery reads the report-level navigation result. An idle queue does
+    // not prove a stopped case restored its original tab.
+    const failedRestore = execution.cases.find(row => row.restoration?.status === 'failed')?.restoration;
+    const status = execution.reason === 'RUN_STOP_REQUESTED' ? 'partial'
+        : execution.status === 'halted' ? 'failed'
         : execution.cases.some(row => row.outcome !== 'passed' || row.configuration?.retained?.length
             || row.linkedTasks?.some(task => task.state === 'failed'))
-            ? 'partial' : 'passed', execution };
+            ? 'partial' : 'passed';
+    return { status, execution, ...(failedRestore && { restoration: failedRestore }) };
 }
 
 module.exports = { collectObservation, buildPlan, waitFor, visibleForm, preparePlatformForm };
