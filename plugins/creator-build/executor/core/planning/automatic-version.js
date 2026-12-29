@@ -10,12 +10,16 @@ const { gameKey, gameDiagnostic } = require('../configuration/openpaas-game');
 function observationEvidence(report) {
     const { identity, buildSubmitted, tasks, restoration, navigationChanged, configurationPending, preserveWindow } = report;
     if (['builder-opening', 'idle'].includes(report.startupAudit?.stage) && buildSubmitted === false && !tasks) return report.startupAudit;
-    if (noSubmission(report) && !configurationPending && !preserveWindow && !navigationChanged && !report.pageClosed &&
+    const busyQueue = noSubmission(report) && !configurationPending && !preserveWindow && !navigationChanged && !report.pageClosed &&
         !report.catalogInterrupted && tasks?.idle === false && !tasks.scopeChanged && tasks.unchanged !== false &&
-        (tasks.busy || tasks.error === activeQueueCode))
+        (tasks.busy || tasks.error === activeQueueCode);
+    const tabRestoreFailed = restoration?.scope === 'secondary-tab' && restoration.status === 'failed';
+    if (busyQueue && !tabRestoreFailed)
         return { stage: 'idle', identity, ...(tasks.busy === 'native' && { native: true }) };
     if (report.beforeObservation && buildSubmitted === false) return { stage: 'connection', identity };
     return { stage: 'observation', identity, buildSubmitted, tasks, restoration, navigationChanged, configurationPending, preserveWindow,
+        // A live tab still needs recovery. Keep the original native check for a verified exit only.
+        ...(busyQueue && tabRestoreFailed && tasks.busy === 'native' && { nativeOnExit: true }),
         platformMap: report.platformMap, pageClosed: report.pageClosed, initialNavigation: report.initialNavigation,
         catalogInterrupted: report.catalogInterrupted };
 }

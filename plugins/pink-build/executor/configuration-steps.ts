@@ -197,6 +197,7 @@ async function runCase(
     }
     const context = operations.context;
     const revision = context.revision;
+    let beforeInputUnavailable = false;
     try {
       out.startedAt = new Date().toISOString();
       if (step.op !== "restore") checkExecutionStop(env.stopSignal);
@@ -245,6 +246,15 @@ async function runCase(
       }
       out.outcome = "passed";
     } catch (error) {
+      beforeInputUnavailable =
+        step.op === "set" &&
+        context.revision === revision + 1 &&
+        error instanceof ConfigurationOperationError &&
+        error.code === "precondition" &&
+        error.disposition === "blocked" &&
+        ["choice-unavailable-before-input", "control-disabled-before-input"].includes(
+          String(error.diagnostic?.phase),
+        );
       const secrets: string[] = [];
       for (const [field, original] of recovery?.restore ?? [])
         if (sensitiveConfigurationField(field) && typeof original.value === "string")
@@ -265,7 +275,7 @@ async function runCase(
           .captureFailure(c.caseId, out)
           .catch(() => ({ unavailable: "失败现场采集异常，保留错误链并继续既定恢复/停止处理" }));
     } finally {
-      if (context.revision !== revision) out.writeAttempted = true;
+      if (context.revision !== revision && !beforeInputUnavailable) out.writeAttempted = true;
       out.finishedAt = new Date().toISOString();
       if (step.op === "restore" && recovery)
         out.restorationTrace = structuredClone(recovery.restorationTrace);

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, shell } from "electron";
 import {
   join,
   dirname,
@@ -64,6 +64,7 @@ const openDialog = async (options: Electron.OpenDialogOptions) => {
 };
 async function boot() {
   await app.whenReady();
+  if (process.platform === "win32") Menu.setApplicationMenu(null);
   const store = new StateStore(app.getPath("userData"));
   const bundledNode = join(
     process.resourcesPath,
@@ -448,6 +449,7 @@ async function boot() {
       nodeIntegration: false,
     },
   });
+  if (process.platform === "win32") window.removeMenu();
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   window.webContents.on("will-navigate", (e) => e.preventDefault());
   window.webContents.session.setPermissionRequestHandler((_c, _p, cb) =>

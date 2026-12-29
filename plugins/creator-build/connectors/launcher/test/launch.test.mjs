@@ -23,7 +23,7 @@ const appPath = '/test-install/3.8.7/CocosCreator.app';
 const project = '/test-project';
 const editor = { file: appPath, version: '3.8.7', progress: 'finish', state: 'success' };
 
-function withDashboard(t, { editors = [editor], registered = true, open, onLookup, pathModule = nodePath } = {}) {
+function withDashboard(t, { editors = [editor], registered = true, registeredVersion = '3.8.7', open, onLookup, pathModule = nodePath } = {}) {
   const trace = [];
   let launchOptions = '--enable-logging';
   const profile = {
@@ -39,7 +39,7 @@ function withDashboard(t, { editors = [editor], registered = true, open, onLooku
         else if (channel === 'lib-editor:add') { editors.push({ ...editor, file: args[0] }); fn(null, undefined); }
         else if (channel === 'lib-project:queryAll') {
           onLookup?.();
-          fn(null, registered ? [{ path: '/test-project', version: '3.8.7' }] : []);
+          fn(null, registered ? [{ path: '/test-project', version: registeredVersion }] : []);
         }
         else if (channel === 'lib-project:add') { registered = true; fn(null, []); }
         else throw new Error('Unexpected IPC ' + channel);
@@ -182,6 +182,77 @@ test('Dashboard restores launch options when opening throws', async t => {
   await assert.rejects(dashboardRequest({ action: 'open', appPath, version: '3.8.7', project, portArgs: cdpArgs }), /open failed/);
   assert.equal(d.getLaunchOptions(), '--enable-logging');
   assert.equal(d.trace.some(x => x[0] === 'lib-project:add'), false);
+});
+
+for (const registered of [true, false]) {
+  test('Dashboard preflight must still own a business refusal: ' + (registered ? 'version mismatch' : 'missing required registration'), async t => {
+    let status = true, next = true, opens = 0;
+    const d = withDashboard(t, {
+      registered, registeredVersion: '3.8.6',
+      onLookup() { status = next; },
+      open() { opens++; return false; },
+    });
+    const runtime = { require: globalThis.require, Dashboard: globalThis.Dashboard, setTimeout, clearTimeout,
+      __qaDashboardWitnessV2: () => status };
+    const evaluate = (fn, input) => runInNewContext('(' + fn + ')', runtime)(input);
+    const receipts = [];
+    const control = { token: 'owner', verify() {}, intent() {}, complete: result => receipts.push(result) };
+    const driver = dashboardDriver({ processes: () => [] }, { evaluate },
+      { resourcesPath: '/test' }, 1, control, () => {});
+    const launch = () => driver.serial(() => driver.launch({ appPath, version: editor.version },
+      { project }, { justCreated: !registered, until: Date.now() + 5000 }));
+    await assert.rejects(launch(), registered ? /版本不匹配/ : /未登记本轮/);
+    assert.equal(receipts[0].accepted, false);
+    next = 'modal';
+    await assert.rejects(launch());
+    assert.equal(driver.pendingOperation, undefined);
+    assert.equal(receipts.length, 2);
+    const previous = runtime.__qaDashboardReceipt;
+    status = true;
+    next = false;
+    await assert.rejects(launch(), { outcome: 'unknown' });
+    assert.equal(runtime.__qaDashboardReceipt, previous);
+    assert.match(receipts[1].reason, /弹窗/);
+    assert.equal(driver.pendingOperation, 'dashboard');
+    await assert.rejects(launch(), /状态不明/);
+    assert.equal(receipts.length, 2);
+    assert.equal(opens, 0);
+    assert.equal(d.trace.filter(([channel]) => channel === 'lib-project:queryAll').length, 3);
+    assert.equal(d.trace.some(([channel]) => channel === 'lib-project:add'), false);
+    assert.equal(d.getLaunchOptions(), '--enable-logging');
+  });
+}
+
+test('unregistered open rejects control loss without issuing a refusal receipt', async t => {
+  let witness = true;
+  const d = withDashboard(t, {
+    registered: false,
+    onLookup: () => { witness = false; },
+  });
+  globalThis.__qaDashboardWitnessV2 = () => witness;
+  delete globalThis.__qaDashboardReceipt;
+  t.after(() => {
+    delete globalThis.__qaDashboardWitnessV2;
+    delete globalThis.__qaDashboardReceipt;
+  });
+  await assert.rejects(
+    dashboardRequest({
+      action: 'open', token: 'owner', operationId: 'op-lost',
+      appPath, version: '3.8.7', project, portArgs: cdpArgs,
+    }),
+    /Dashboard 控制已变化/,
+  );
+  assert.equal(d.trace.some(x => x[0] === 'lib-project:add'), false);
+  assert.equal(globalThis.__qaDashboardReceipt, undefined);
+
+  witness = 'modal';
+  const blocked = await dashboardRequest({
+    action: 'open', token: 'owner', operationId: 'op-modal',
+    appPath, version: '3.8.7', project, portArgs: cdpArgs,
+  });
+  assert.equal(blocked.accepted, false);
+  assert.match(blocked.reason, /弹窗/);
+  assert.equal(globalThis.__qaDashboardReceipt?.operationId, 'op-modal');
 });
 
 test('file target paths are inside the selected installation on macOS and Windows', () => {

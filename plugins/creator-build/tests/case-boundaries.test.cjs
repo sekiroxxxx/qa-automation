@@ -14,7 +14,8 @@ const { createBuildSession } = require('../executor/adapters/creator3/frozen-bui
 const { createBuildSession: createCreator2BuildSession } = require('../executor/adapters/creator2/frozen-build');
 const { checkBuildArtifact, checkWebEntryPoint } = require('../executor/core/evidence/build-output-path');
 const { buildPlan } = require('../executor/core/execution/builder-ui');
-const { observeBuilder } = require('../executor/core/execution/builder-observation');
+const { executionHold } = require('../executor/core/execution/dispatch-order');
+const { observeBuilder, summarizeTasks } = require('../executor/core/execution/builder-observation');
 const frozenRunner = require('../executor/core/execution/run-frozen-plan');
 
 test('an unavailable rule blocks the draft while an explicit ordinary build can remain empty', () => {
@@ -493,3 +494,111 @@ for (const mode of ['passed', 'first-refused', 'second-refused', 'second-refused
         if (['diverged-at-refusal', 'read-failed-at-refusal'].includes(mode)) assert.equal(readsAfterRefusal, 1);
     });
 }
+
+test('buildObservedCase lets read cleanup finish on stop without skipping ownership checks', async t => {
+    const { checkRecovery, executionEvidence } = await import('../executor/recovery.mjs');
+    const project = mkdtempSync(join(tmpdir(), 'tab-recovery-'));
+    t.after(() => rmSync(project, { recursive: true, force: true }));
+    const session = { project, version: '3.8.7', status: () => ({ state: 'connected' }),
+        page: { evaluate: async () => ({ free: true, queue: {} }) } };
+    const before = { api: summarizeTasks([], 0), native: summarizeTasks({}, 0) };
+    let currentHost;
+    t.mock.method(frozenRunner, 'runFrozenPlan', async (plan, options) => {
+        currentHost = options.host;
+        const row = await currentHost.build({
+            identity: { adapter: 'creator3', os: 'win32', projectPath: '/fixture' },
+            testCase: plan.cases[0],
+        });
+        return { status: 'finished', cases: [row] };
+    });
+    for (const mode of ['clean', 'drift', 'read-and-restore-fail']) {
+        const clicks = [];
+        const localStop = new AbortController();
+        let tab = 0;
+        const tabLabels = ['Main', 'Extra'];
+        let nav = { route: 'home', category: 'native' };
+        const tabs = {
+            filter() { return this; },
+            async allTextContents() { return tabLabels; },
+            nth(i) {
+                return {
+                    async getAttribute(name) { return name === 'aria-selected' ? String(i === tab) : null; },
+                    async click() {
+                        clicks.push(i);
+                        if (mode === 'read-and-restore-fail' && i === 0) throw new Error('TAB_RESTORE_FAILED');
+                        tab = i;
+                        if (i === 1) {
+                            if (mode === 'drift') nav = { route: 'home', category: 'other' };
+                            localStop.abort();
+                        }
+                    },
+                };
+            },
+        };
+        const root = {
+            childFrames: () => [],
+            evaluate: async () => undefined,
+            locator(selector) {
+                if (selector.includes('.home-tabs')) return tabs;
+                return {
+                    filter() { return this; },
+                    first() { return this; },
+                    waitFor: async () => undefined,
+                    count: async () => 0,
+                    evaluateAll: async () => {
+                        if (mode === 'read-and-restore-fail' && tab === 1) throw new Error('CARD_READ_FAILED');
+                        return [];
+                    },
+                };
+            },
+        };
+        const adapter = {
+            root,
+            platformId: e => e.id,
+            navigation: async () => nav,
+            isForm: () => false,
+            openCategory: async category => { nav = { route: 'home', category }; },
+            openForm: async () => {},
+            restore: async initial => { nav = initial; },
+        };
+        let restoring = false;
+        const result = await buildPlan(null, {
+            catalog: { categories: [{ id: 'native', title: 'Native' }], platforms: [{ id: 'web-desktop', categoryId: 'native', title: 'Web Desktop' }] },
+            registered: ['web-desktop'],
+            signal: localStop.signal,
+            authorize() { if (localStop.signal.aborted && !restoring) throw new Error('RUN_STOP_REQUESTED'); },
+            withRestore(action) {
+                restoring = true;
+                return Promise.resolve().then(action).finally(() => { restoring = false; });
+            },
+            configuration: {
+                plan: { cases: [{ id: 'c1', platform: { categoryId: 'native', platformId: 'web-desktop' }, intent: { steps: [] } }] },
+                approval: {}, runId: 'r1',
+            },
+        }, async method => method === 'task-state' ? { stopRequested: localStop.signal.aborted } : true, adapter);
+        const row = result.execution.cases[0];
+        assert.deepEqual(clicks, mode === 'drift' ? [1] : [1, 0]);
+        assert.equal(row.submission.status, 'not-submitted');
+        const report = { identity: { projectPath: project, creatorVersion: session.version },
+            restoration: { status: 'not-needed' }, ...result, buildSubmitted: false,
+            tasks: { before, after: before, idle: true, unchanged: true } };
+        const hold = executionHold(report);
+        assert.equal(await checkRecovery(session, executionEvidence(report), false), mode === 'clean' ? 'safe' : 'unknown');
+        if (mode === 'clean') {
+            assert.equal(tab, 0);
+            assert.equal(hold, undefined);
+            assert.equal(row.outcome, 'blocked');
+            assert.equal(row.reason, 'CASE_PLATFORM_UNAVAILABLE');
+        } else if (mode === 'read-and-restore-fail') {
+            assert.equal(tab, 1);
+            assert.equal(row.reason, 'CARD_READ_FAILED');
+            assert.deepEqual(row.restoration, { status: 'failed', scope: 'secondary-tab', reason: 'TAB_RESTORE_FAILED' });
+            assert.equal(row.outcome, 'unknown');
+            assert.ok(hold);
+        } else {
+            assert.equal(tab, 1);
+            assert.equal(row.outcome, 'unknown');
+            assert.match(row.reason, /OBSERVATION_NAVIGATION_OWNERSHIP_UNCONFIRMED|RUN_STOP_REQUESTED/);
+        }
+    }
+});
