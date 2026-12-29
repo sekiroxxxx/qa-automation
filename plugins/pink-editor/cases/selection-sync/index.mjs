@@ -4,8 +4,8 @@ import { bounded, click, selected, tracePanels } from "../selection.mjs";
 import { isDeepStrictEqual } from "node:util";
 import { beforeSession } from "../../../pink-build/dist/connectors/step.js";
 import { PinkInstallationError } from "../../../pink-build/dist/connectors/pink-installation.js";
-import { scenePanels } from "../../../../examples/pink-editor/scene-panels.mjs";
-import { openSceneSelection } from "../../../../examples/pink-editor/scene-selection.mjs";
+import { scenePanels } from "../../shared/scene-panels.mjs";
+import { openSceneSelection } from "../../shared/scene-selection.mjs";
 import { planSelection, readInstallation, sceneFiles } from "./fixture.mjs";
 
 export { planSelection };

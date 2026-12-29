@@ -1,23 +1,15 @@
+import { appKey, installationKey } from '../connectors/creator-access.mjs';
 import { randomUUID } from 'node:crypto';
 import { Lifecycle, separate, assertInteractive, localConfiguration, windowEffect } from './lifecycle.mjs';
 import { dashboardReceipt } from '../connectors/launcher/dashboard-ownership.mjs';
 import { startCreator, startDashboard } from '../connectors/launcher/index.mjs';
-import { processes, readApp, canonicalAppPath, normalizePath, sameInstallation, samePath } from '../connectors/launcher/host.mjs';
-import { assertBuilderIdle } from './index.mjs';
+import { processes, readApp, sameInstallation, samePath } from '../connectors/launcher/host.mjs';
+import { assertBuilderIdle, createBuildUse } from './index.mjs';
 import { checkRecovery, checkHistorical } from './recovery.mjs';
 import { SessionRegistry } from './session-registry.mjs';
 import { SessionActions } from './session-actions.mjs';
 import history from './core/evidence/history-checks.js';
 
-const appKey = path => normalizePath(canonicalAppPath(path));
-const installationKey = item => JSON.stringify([
-    item.launchMode,
-    appKey(item.creatorPath),
-    item.version,
-    normalizePath(item.projectPath),
-    item.dashboardPath ? appKey(item.dashboardPath) : undefined,
-    item.creationReceiptId,
-]);
 export const activeQueueReason = 'Builder 队列有在途任务，请在任务结束后重试';
 
 const windowReasons = new Map([
@@ -419,7 +411,7 @@ export class CreatorSessions {
         }
     }
 
-    async checkOwnedTargets(targets) {
+    async checkOwnedTargets(targets, { identityOnly = false } = {}) {
         const keys = new Set(targets.map(installationKey));
         const owned = new Set([...this.retainedVersions.values()]
             .filter(entry => keys.has(entry.installationKey)).map(entry => entry.session));
@@ -433,7 +425,7 @@ export class CreatorSessions {
             if (this.shutdownRetries.has(session)) throw new Error('上次退出未完成，请先核对原窗口');
             try {
                 await session.connect({ timeoutMs: 8000 });
-                await this.assertIdle(session);
+                if (!identityOnly) await this.assertIdle(session);
                 await this.verifyRecoveredAudit(session);
             } catch (error) {
                 if (session.status().state !== 'closed') {
@@ -652,12 +644,27 @@ export class CreatorSessions {
         const { key, buildDashboard } = this;
         const usageId = this.registry.usageId(owned);
         this.clearCurrent(true);
+        const assertCurrent = () => {
+            if (!usageId || usageId !== this.registry.usageId(owned) || ['closed', 'unbound', 'handed-off'].includes(owned.status().state))
+                throw new Error('原接入使用关系已结束');
+        };
         return {
             status: () => scoped(owned.status()),
-            connect: () => owned.connect(),
-            disconnect: async () => scoped(await owned.disconnect()),
-            handoff: async () => scoped(await this.registry.dispose(owned, usageId, () => this.lifecycle.disposition(owned, 'handoff', () => owned.handoff()))),
+            connect: async () => {
+                assertCurrent();
+                await owned.connect();
+                return scoped(owned.status());
+            },
+            disconnect: async () => {
+                assertCurrent();
+                return scoped(await owned.disconnect());
+            },
+            handoff: async () => {
+                assertCurrent();
+                return scoped(await this.registry.dispose(owned, usageId, () => this.lifecycle.disposition(owned, 'handoff', () => owned.handoff())));
+            },
             close: async () => {
+                assertCurrent();
                 try { return scoped(await this.closeOwned(owned, usageId)); }
                 catch (error) {
                     // The queue is about to drop its handle. A busy window is
@@ -669,9 +676,21 @@ export class CreatorSessions {
         };
     }
 
-    async acquire(target, taskId, {
-        targetItemId, requestId, retainWindow = Boolean(targetItemId && requestId), connectionOnly = false, onStatus, signal,
-    } = {}) {
+    acquire(target, taskId, options) {
+        return this.#open(target, taskId, options, false);
+    }
+
+    // Trusted coordinator only. Pass just the reader to non-building code.
+    openTarget(target, taskId, options) {
+        return this.#open(target, taskId, options, true);
+    }
+
+    async #open(target, taskId, {
+        targetItemId, requestId, retainWindow = Boolean(targetItemId && requestId), connectionOnly = false,
+        settlePrevious = false, onStatus, signal,
+    } = {}, split) {
+        if (this.registry.access.reading(this.session))
+            throw new Error('原现场正在读取身份');
         const preparing = this.registry.preparing(requestId, targetItemId, target);
         await this.checkAdmission('execute', [target]);
         const usage = this.registry.dispatchFor(taskId, targetItemId, target);
@@ -727,8 +746,12 @@ export class CreatorSessions {
         const sameTarget = !target.template && this.key === key
             && (!this.retainedKey || this.retainedKey === retainedKey);
         if (!sameTarget) {
+            if (split && this.session && this.registry.usageId(this.session))
+                throw new Error('前一使用者仍持有 Creator 窗口');
             if (!await this.parkCurrent()) {
-                if (targetItemId && !connectionOnly) await this.closeCurrent();
+                // An identity read of B must not probe Builder or close A.
+                if (split && !settlePrevious) await this.detachCurrent();
+                else if (targetItemId && !connectionOnly) await this.closeCurrent();
                 else {
                     await this.handoff();
                     this.clearCurrent(true);
@@ -748,7 +771,7 @@ export class CreatorSessions {
                 await this.session.connect({ timeoutMs: 120000, signal });
                 // Connection and observation alone don't authorize navigation,
                 // preference changes or a build. Close is checked separately.
-                if (!connectionOnly && this.session.inspectWindow) {
+                if (!connectionOnly && !split && this.session.inspectWindow) {
                     try { await assertInteractive(this.session, signal, this.lifecycle.current?.kind === 'prepare' ? {} : undefined); }
                     catch (error) {
                         throw Object.assign(error, { outcome: error.outcome === 'stopped' ? 'stopped' : 'blocked', preserve: true });
@@ -823,19 +846,72 @@ export class CreatorSessions {
             this.hold(error.message, connectionAudit);
             throw Object.assign(error, { session: this.session, outcome: 'unknown' });
         }
-        if (usage || (receipt && this.projectCreation)) {
-            try {
-                if (receipt && this.projectCreation)
-                    await this.projectCreation.confirmFirstOpen(target.creationReceiptId, target, this.session.status());
-                if (usage) this.registry.attachTaskTarget(usage, this.session, this.retainedVersions.get(this.retainedKey)?.configured);
-            }
+        if (receipt && this.projectCreation) {
+            try { await this.projectCreation.confirmFirstOpen(target.creationReceiptId, target, this.session.status()); }
             catch (error) {
                 this.uncertain = error.message;
                 throw Object.assign(error, { session: this.session, outcome: 'unknown' });
             }
         }
-        this.preparationRequestId = preparing ? requestId : undefined;
-        return this.session;
+        const owned = this.session;
+        const attach = () => {
+            try {
+                if (usage) this.registry.attachTaskTarget(usage, owned, this.retainedVersions.get(this.retainedKey)?.configured);
+                else if (split || connectionOnly || this.lifecycle.current?.kind === 'cli') this.registry.attachLocal(owned, target);
+                else this.registry.access.connected(owned, target);
+            } catch (error) {
+                this.uncertain = error.message;
+                throw Object.assign(error, { session: owned, outcome: 'unknown' });
+            }
+            this.preparationRequestId = preparing ? requestId : undefined;
+            return owned;
+        };
+        if (!split) return attach();
+
+        // The reader has no Builder preconditions. Only the trusted next step
+        // can consume this offer, and it cannot substitute a new launch.
+        let ended = false;
+        const isCurrent = () => !ended && this.session === owned;
+        const confirmOwner = () => {
+            if (!isCurrent() || this.protected(owned) || this.shutdownRetries.has(owned))
+                throw new Error('原现场已变化或待核对');
+            if (signal?.aborted) throw new Error('已停止后续执行');
+        };
+        const recheck = async () => {
+            confirmOwner();
+            // inspectWindow checks process, directory and unique editor page.
+            if (owned.inspectWindow) await assertInteractive(owned, signal);
+            else await owned.connect({ timeoutMs: 8000, signal });
+        };
+        const registry = this.registry;
+        let offer;
+        try { offer = registry.access.openReader(owned, target); }
+        catch (error) { throw Object.assign(error, { session: owned, outcome: 'blocked', preserve: true }); }
+        return {
+            reader: offer.reader,
+            cancel() {
+                ended = true;
+                offer.cancel();
+            },
+            async takeForBuild() {
+                try {
+                    return await offer.take(recheck, () => {
+                        confirmOwner();
+                        attach();
+                        const usageId = registry.usageId(owned);
+                        return createBuildUse(owned, () => {
+                            if (!usageId || registry.usageId(owned) !== usageId || !isCurrent())
+                                throw Object.assign(new Error('构建使用关系已结束'), { expiredUse: true });
+                        });
+                    });
+                }
+                catch (error) {
+                    if (error.expiredUse) throw error;
+                    const outcome = error.outcome === 'unknown' ? 'unknown' : signal?.aborted ? 'stopped' : 'blocked';
+                    throw Object.assign(new Error(error.message), { outcome, preserve: outcome !== 'unknown' });
+                }
+            },
+        };
     }
 
     async verifyCurrentIdle(owned) {
@@ -930,6 +1006,8 @@ export class CreatorSessions {
     }
 
     async release(uncertainReason, audit) {
+        const original = this.session;
+        const usageId = this.registry.usageId(original);
         let pending = uncertainReason && this.protected(this.session);
         const previous = pending?.session === this.session ? pending?.audit : undefined;
         const changedScope = audit?.tasks?.scopeChanged || audit?.tasks?.unchanged === false;
@@ -947,6 +1025,7 @@ export class CreatorSessions {
             return await this.session?.disconnect();
         }
         catch (error) { this.uncertain = error.message; throw error; }
+        finally { this.registry.releaseLocal(original, usageId); }
     }
 
     async shutdown() {

@@ -4,7 +4,9 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { type TaskPreview } from "@qa/automation-contracts";
 import {
+  previewInputSchema,
   suiteInputSchema,
+  suiteStepError,
   suiteRequest,
   type SuiteInput,
 } from "../../domain/automation/suite.js";
@@ -27,7 +29,6 @@ import {
   repeatBlockedReason,
   report,
 } from "./suite-record.js";
-import { confirmSource } from "./source.js";
 
 type Live = { run: SuiteRun; done?: Promise<void>; stopSent?: boolean };
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -105,7 +106,7 @@ export class SuiteRunner {
       return await this.planning.run(async () => {
         if (this.closing) throw Error("宿主已经关闭");
         if (previous?.plan) await this.discard(previous.plan.steps);
-        const input = suiteInputSchema.parse(snapshot);
+        const input = previewInputSchema.parse(snapshot);
         const { requestId } = input;
         const blocked = await this.repeatBlock(input);
         if (blocked) throw Error(blocked);
@@ -114,37 +115,37 @@ export class SuiteRunner {
         const steps: SuiteStepPlan[] = [];
         try {
           const planId = randomUUID();
-          for (const step of input.suite.steps) {
-            const plugin = catalog.plugins.find(
-              (p) => p.id === step.collection.pluginId,
-            );
-            if (!plugin)
-              throw Error("未加载执行器：" + step.collection.pluginId);
-            const request = suiteRequest(input, step, plugin, randomUUID());
-            const context = {
-              draftId: planId + "." + step.stepId,
-              inputRev,
-              ...(step.source && { origin: { stable: step.source } }),
-            };
-            const { hostId, ...preview }: TaskPreview & { hostId?: string } =
-              await this.host.preview(plugin.id, request, context, this);
-            steps.push({
-              request,
-              context,
-              preview,
-              source: catalog.sources[plugin.id],
-              pluginVersion: plugin.version,
-            });
-            if (
-              hostId !== catalog.hostId ||
-              (preview.canStart &&
-                (!preview.expectedItems?.length ||
-                  preview.plannedSubmissions == null ||
-                  step.materialIds?.some(
-                    (id) => !preview.materials?.some((m) => m.id === id),
-                  )))
-            )
-              throw Error(step.stepId + " 预览范围、提交次数或材料不完整");
+          for (const [index, step] of input.suite.steps.entries()) {
+            try {
+              const plugin = this.host.suitePlugin(step.collection.pluginId);
+              const request = suiteRequest(input, step, plugin, randomUUID());
+              const context = {
+                draftId: planId + "." + step.stepId,
+                inputRev,
+                ...(step.source && { origin: { stable: step.source } }),
+              };
+              const { hostId, ...preview }: TaskPreview & { hostId?: string } =
+                await this.host.preview(plugin.id, request, context, this);
+              steps.push({
+                request,
+                context,
+                preview,
+                source: catalog.sources[plugin.id],
+                pluginVersion: plugin.version,
+              });
+              if (
+                hostId !== catalog.hostId ||
+                (preview.canStart &&
+                  (!preview.expectedItems?.length ||
+                    preview.plannedSubmissions == null ||
+                    step.materialIds?.some(
+                      (id) => !preview.materials?.some((m) => m.id === id),
+                    )))
+              )
+                throw Error("预览范围、提交次数或材料不完整");
+            } catch (error) {
+              throw suiteStepError(index, step, error);
+            }
           }
           const confirmation = {
             requestId,
@@ -219,6 +220,11 @@ export class SuiteRunner {
         this.host.ready();
       } catch {
         return refuse(suiteRefusal.unavailable);
+      }
+      try {
+        this.host.checkStorage(plan.steps.map((step) => step.preview.pluginId));
+      } catch {
+        return refuse(suiteRefusal.unpublished);
       }
       const run: SuiteRun = {
         plan,
@@ -322,7 +328,10 @@ export class SuiteRunner {
         }
         const step = plan.steps[i];
         try {
-          await confirmSource(step.source.entry);
+          await this.host.confirmSuiteSource(
+            step.preview.pluginId,
+            step.source.entry,
+          );
         } catch (error) {
           row.state = "blocked";
           row.reason = message(error);

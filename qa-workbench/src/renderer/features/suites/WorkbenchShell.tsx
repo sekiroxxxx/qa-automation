@@ -8,26 +8,22 @@ import type { Library } from "./SuiteDialogs";
 import { SuiteHistory } from "./SuiteHistory";
 import { label } from "./PlanReview";
 import { useSuiteRuns } from "./useSuiteRuns";
+import { appendStep, scopeTitle, workspaces, type Scope } from "./workspaces";
 import {
-  appendStep,
-  catalog,
   draftSchema,
   edited,
-  names,
   newDraft,
   problem,
   storageKey,
   type Draft,
-  type Scope,
   type Step,
 } from "./model";
 
 type Page = Scope | "creator" | "history";
 const tabs = [
   ["creator", "Creator 构建", "work"],
-  ["editor", names.editor, "device"],
-  ["build", names.build, "library"],
-  ["suite", names.suite, "list"],
+  ...workspaces.map(({ id, title, icon }) => [id, title, icon] as const),
+  ["suite", scopeTitle("suite"), "list"],
   ["history", "PinK 运行记录", "history"],
 ] as const;
 export function WorkbenchShell({
@@ -54,7 +50,10 @@ export function WorkbenchShell({
   const tab = page === "repeat" ? "suite" : page;
   const editing = page !== "history" && page !== "creator";
   useEffect(() => {
-    if (!editing) return;
+    if (!editing) {
+      setPlugins(undefined);
+      return;
+    }
     let live = true;
     void window.qa.plugins().then(
       (p) => {
@@ -225,7 +224,7 @@ export function WorkbenchShell({
               key={page}
               scope={page}
               runs={runs}
-              available={catalog(plugins.plugins)}
+              plugins={plugins.plugins}
               errors={plugins.errors}
               library={library}
               hasRepeat={hasRepeat}

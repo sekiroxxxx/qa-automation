@@ -13,6 +13,12 @@ function placeResult(row, status) {
     if (status.state !== undefined) row.sessionState = status.state;
 }
 
+// A version observer does not receive the editor handle or the queue controller.
+function observeVersion(row, reader) {
+    try { placeResult(row, reader.identity()); }
+    finally { reader.release(); }
+}
+
 function markPending(rows, reason) {
     for (const row of rows) {
         if (row.status === 'pending') Object.assign(row, { status: 'skipped', reason });
@@ -43,7 +49,7 @@ export async function executeVersions(state, plan, sessions, artifacts, checkpoi
         let groups = task.groups.filter(group => group.targetItemId === targetItemId);
         let items = task.items.filter(member => member.targetItemId === targetItemId);
         const before = task.counts.completed;
-        let session, audit, detachOnly;
+        let session, offer, buildUse, audit, detachOnly;
         row.state = 'opening';
         if (automatic) row.status = 'running';
         task.phase = { id: 'connecting', label: '接入 Creator ' + item.target.version };
@@ -62,8 +68,18 @@ export async function executeVersions(state, plan, sessions, artifacts, checkpoi
             if (automatic && abort.signal.aborted)
                 throw Object.assign(new Error('已停止后续派发'), { outcome: 'stopped' });
             task.phase = { id: 'connecting', label: '接入 Creator ' + target.version };
-            session = await sessions.acquire(target, task.id, { targetItemId, retainWindow: !automatic, signal: abort.signal });
-            const status = session.status();
+            const options = { targetItemId, retainWindow: !automatic, signal: abort.signal };
+            if (sessions.openTarget) {
+                // Only the confirmed build queue asks for the usual safe cleanup of
+                // the prior temporary window. The reader cannot request a close.
+                offer = await sessions.openTarget(target, task.id, { ...options, settlePrevious: true });
+                // Preserve the coordinator's own handle for recovery and disposition.
+                // Neither the observer nor an execution group receives it.
+                session = sessions.session;
+                observeVersion(row, offer.reader);
+                buildUse = await offer.takeForBuild();
+            } else session = await sessions.acquire(target, task.id, options);
+            const status = (buildUse ?? session).status();
             if (status.state !== 'connected' || status.actualVersion !== target.version || !samePath(status.projectPath, target.projectPath)) {
                 if (automatic) {
                     row.observedProjectPath = status.projectPath;
@@ -71,7 +87,7 @@ export async function executeVersions(state, plan, sessions, artifacts, checkpoi
                 }
                 throw Object.assign(new Error('构建会话与版本项身份不一致'), { outcome: 'unknown' });
             }
-            placeResult(row, status);
+            if (!sessions.openTarget) placeResult(row, status);
             const confirmedPath = automatic && (item.project.expectedProjectPath ?? item.project.projectPath);
             if (confirmedPath) Object.assign(row, { projectPath: confirmedPath, canonicalProjectPath: status.projectPath });
             row.verified = true;
@@ -80,7 +96,7 @@ export async function executeVersions(state, plan, sessions, artifacts, checkpoi
             if (automatic) task.phase = { id: 'discovering', label: '发现 Creator ' + target.version + ' 的 Builder 平台' };
             checkpoint();
             if (automatic) {
-                const prepared = await automatic.prepareVersion(session, { targetItemId, expectedTarget: target, signal: abort.signal });
+                const prepared = await automatic.prepareVersion(buildUse ?? session, { targetItemId, expectedTarget: target, signal: abort.signal });
                 collectEvidence(state, prepared, { targetItemId });
                 if (prepared.consoleEvidence) row.consoleEvidence = prepared.consoleEvidence;
                 detachOnly = prepared.detachOnly;
@@ -105,7 +121,7 @@ export async function executeVersions(state, plan, sessions, artifacts, checkpoi
             }
             unsafe = await executeGroups({ ...state, task: scopedTask, onReadFailure() { detachOnly = true; }, onExecutionHold(report) {
                 audit = executionEvidence(report);
-            } }, execution, session, artifacts, updateRow);
+            } }, execution, buildUse ?? session, artifacts, updateRow);
             updateRow();
             row.outcome = scopedTask.outcome;
             if (automatic && row.outcome === 'passed') {
@@ -142,6 +158,10 @@ export async function executeVersions(state, plan, sessions, artifacts, checkpoi
                     Object.assign(result, { status, reason: error.message });
                 }
             }
+        } finally {
+            // Tracking has returned. Revoke the caller before cleanup, even if
+            // the task registration must remain attached for reconciliation.
+            offer?.cancel();
         }
         if (session) {
             const preserving = Boolean(unsafe);

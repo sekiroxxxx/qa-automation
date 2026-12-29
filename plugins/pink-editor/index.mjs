@@ -1,47 +1,28 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { catalog } from "./cases/catalog.mjs";
 import { beforeSession, startReceipts, verifyFollow, verifyPinnedCases } from "../pink-build/dist/connectors/step.js";
+import { sharedRevision } from "./shared/revision.mjs";
 
-// These shared inputs are outside this plugin's own host fingerprint.
-async function sharedRevision() {
-  const dir = new URL("../pink-build/dist/connectors/", import.meta.url);
-  const names = await readdir(dir).catch((error) => {
-    if (error.code !== "ENOENT") throw error;
-    return [];
-  });
-  const hash = createHash("sha256");
-  for (const file of [
-    ...["scene-selection", "scene-panels"].map(
-      (name) =>
-        new URL("../../examples/pink-editor/" + name + ".mjs", import.meta.url),
-    ),
-    ...names
-      .filter((name) => name.endsWith(".js") && !name.endsWith(".test.js"))
-      .sort()
-      .map((name) => new URL(name, dir)),
-  ])
-    hash.update(
-      JSON.stringify([
-        file.pathname.split("/").at(-1),
-        createHash("sha256")
-          .update(await readFile(file))
-          .digest("hex"),
-      ]),
-    );
-  return hash.digest("hex");
-}
-const shared = await sharedRevision();
+const json = async (name) => JSON.parse(await readFile(join(import.meta.dirname, name), "utf8"));
+const manifest = await json("qa-plugin.json");
+const shared = await sharedRevision(import.meta.dirname);
 async function verifyShared() {
-  if ((await sharedRevision()) !== shared)
-    throw Error("共享的场景读取器或 PinK 连接器已变化，请重启工作台并重新预览");
+  const peer = await json("../pink-build/qa-plugin.json");
+  const { version } = await json("../pink-build/package.json");
+  if (peer.id !== "pink-build" || peer.entry !== "dist/plugin/index.js" ||
+      !version || version !== manifest.requires["pink-build"])
+    throw Error("PinK 编辑器需要同目录配套的 pink-build " + manifest.requires["pink-build"]);
+  if ((manifest.sharedSha256 && shared !== manifest.sharedSha256) ||
+      (await sharedRevision(import.meta.dirname)) !== shared)
+    throw Error("共享的场景读取器或 PinK 连接器已变化，请核对配套目录，重启工作台并重新预览");
 }
 const plugin = {
   id: "pink-editor",
   name: "PinK 编辑器",
-  version: "0.1.0+" + shared,
+  version: (await json("package.json")).version + "+" + shared,
 };
 const revision = "1";
 const chain = {

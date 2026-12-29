@@ -2,6 +2,8 @@
 
 这是一个通过工作台正式宿主运行的编辑器用例。它不启动 PinK，不提交构建，也不需要平台或构建类别。桌面开发版操作见[PinK 集合验收](../../docs/pink-suite-acceptance.md)。安装条件和人工准备见[练习说明](../../docs/pink-editor-exercise.md)及[选区观察](../../examples/pink-editor/selection.md)。
 
+脱离源码树核对已安装插件和集合 CLI，见[内部运行目录](../../qa-workbench/scripts/RUNTIME.md)。编辑器与同目录的 PinK 构建插件共用连接器。
+
 ## 作为整轮中的一步
 
 从仓库根目录使用[整轮命令](../../qa-workbench/scripts/suite.mjs)和[编辑器单跑](../../qa-workbench/examples/pink-editor-only.json)、[Web 单跑](../../qa-workbench/examples/pink-web-only.json)或[选区后构建](../../qa-workbench/examples/pink-suite.json)。本机另传独立数据目录、PinK 主程序绝对路径、工程副本真实路径和端口。先按下文构建依赖。以下为 macOS 终端预览示例。

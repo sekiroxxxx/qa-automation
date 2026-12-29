@@ -11,15 +11,13 @@ import { BuildValue } from "../automation/BuildStudioPanels";
 import { StudioIcon } from "../automation/StudioIcon";
 import { SchemaInput } from "../structured/SchemaInput";
 import { member, uid, valueText, type Business, type Step } from "./model";
+import { editorGuidance, reviewOnlyParameter } from "./PinkSelection";
 
-type Props = { step: Step; business: Business; change: (s: Step) => void };
-export function StepEditor(props: Props) {
-  return props.business.kind === "editor" ? (
-    <EditorCases {...props} />
-  ) : (
-    <Builder {...props} />
-  );
-}
+export type EditorProps = {
+  step: Step;
+  business: Business;
+  change: (s: Step) => void;
+};
 
 export function Overrides({
   step,
@@ -32,6 +30,7 @@ export function Overrides({
     const definition = definitions.find((d) => d.id === m.caseId);
     return Object.entries(m.parameters).map(([key, value]) => ({
       name: definition?.parameters.properties?.[key]?.title ?? key,
+      locked: definition && reviewOnlyParameter(definition, key),
       value,
       id: m.instanceId + "." + key,
     }));
@@ -40,9 +39,10 @@ export function Overrides({
   return (
     <div className="ps-note warn">
       <strong>已指定用例参数</strong>
-      {rows.map(({ name, id, value }) => (
+      {rows.map(({ name, id, value, locked }) => (
         <p key={id}>
           {name} · <b>{valueText(value)}</b>
+          {locked && "（只读）"}
         </p>
       ))}
       请核对本轮预期。反例会有意改变预期，结果按改动后的值判定。
@@ -50,7 +50,35 @@ export function Overrides({
   );
 }
 
-function EditorCases({ step, business: { chain }, change }: Props) {
+// SchemaInput also renders removable controls for keys in the value. Pass
+// only the editable slice, then restore protected values from this instance.
+function editorForm(def: CaseDefinition) {
+  const editable = <T,>(values: Record<string, T>) =>
+    Object.fromEntries(
+      Object.entries(values).filter(([key]) => !reviewOnlyParameter(def, key)),
+    );
+  const schema = {
+    ...def.parameters,
+    properties: editable(def.parameters.properties ?? {}),
+    required: def.parameters.required?.filter(
+      (key) => !reviewOnlyParameter(def, key),
+    ),
+  };
+  function merge(previous: Record<string, unknown>, next: unknown) {
+    const values = editable(next as Record<string, unknown>);
+    for (const [key, value] of Object.entries(previous)) {
+      if (reviewOnlyParameter(def, key)) values[key] = value;
+    }
+    return values;
+  }
+  return { schema, editable, merge };
+}
+
+export function EditorCases({
+  step,
+  business: { chain },
+  change,
+}: EditorProps) {
   const { collection: c } = step;
   const cases = c.cases;
 
@@ -65,13 +93,6 @@ function EditorCases({ step, business: { chain }, change }: Props) {
     <>
       <div className="ps-note">
         <strong>仅接入已有实例</strong>　请先保存工程，确认没有弹窗或其他任务。
-        {step.materialIds?.includes("assets/selfcheck.scene") ||
-        (cases.length && chain.cases.length === 1) ? (
-          <p>
-            运行仓库选区示例时打开 assets/selfcheck.scene，展开层级，单选 Main
-            Camera，保持属性检查器可见。
-          </p>
-        ) : null}
       </div>
       <Overrides step={step} definitions={chain.cases} />
       <div className="ps-row">
@@ -91,14 +112,8 @@ function EditorCases({ step, business: { chain }, change }: Props) {
       {visible.map((def) => {
         const entries = cases.filter((m) => m.caseId === def.id);
         const enabled = !!entries.length;
-        // Parameters intended for a negative control are review-only. New
-        // editable options must be described by the installed definition.
-        const properties = Object.fromEntries(
-          Object.entries(def.parameters.properties ?? {}).filter(
-            ([k, s]) =>
-              k !== "middleExpectedY" && !/反例|调试专用/.test(s.title ?? ""),
-          ),
-        );
+        const Preparation = editorGuidance.get(def.id)?.Preparation;
+        const form = editorForm(def);
         return (
           <section className="ps-case" key={def.id} data-selected={enabled}>
             <label className="ps-line">
@@ -119,6 +134,7 @@ function EditorCases({ step, business: { chain }, change }: Props) {
             <p>{def.summary}</p>
             {enabled && (
               <>
+                {Preparation && <Preparation />}
                 <ol className="ps-actions">
                   {def.steps.map((s, i) => (
                     <li key={i}>
@@ -135,18 +151,18 @@ function EditorCases({ step, business: { chain }, change }: Props) {
                         实例 {i + 1} · {m.instanceId}
                       </p>
                     )}
-                    {Object.keys(properties).length > 0 && (
+                    {Object.keys(form.schema.properties).length > 0 && (
                       <SchemaInput
                         label={def.title}
-                        schema={{ ...def.parameters, properties }}
-                        value={m.parameters}
+                        schema={form.schema}
+                        value={form.editable(m.parameters)}
                         change={(p) =>
                           update(
                             cases.map((item) =>
                               item === m
                                 ? {
                                     ...m,
-                                    parameters: p as Record<string, unknown>,
+                                    parameters: form.merge(m.parameters, p),
                                   }
                                 : item,
                             ),
@@ -164,7 +180,7 @@ function EditorCases({ step, business: { chain }, change }: Props) {
     </>
   );
 }
-function Builder({ step, business: { chain }, change }: Props) {
+export function Builder({ step, business: { chain }, change }: EditorProps) {
   const { collection: c } = step;
   const groups = c.groups;
   const [activeId, setActive] = useState("");
@@ -324,10 +340,17 @@ function Builder({ step, business: { chain }, change }: Props) {
               改名
             </button>
           )}
-          <button className="text-button" onClick={() => open("copy")}>
+          <button
+            className="text-button"
+            disabled={!chain.supportsExecutionGroups}
+            onClick={() => open("copy")}
+          >
             复制组
           </button>
-          <button onClick={() => open("add")}>
+          <button
+            disabled={!chain.supportsExecutionGroups}
+            onClick={() => open("add")}
+          >
             <StudioIcon name="plus" />
             新组
           </button>

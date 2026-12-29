@@ -37,6 +37,6 @@ const observed = await selection.read();
 
 ## 证据范围
 
-面板定位依据为 macOS 正式版 PinK 0.0.2.4 的界面观察。层级与检查器使用 Webview 中的可见控件和归属标记，具体定位集中在 [scene-panels.mjs](scene-panels.mjs)。这些标记可能随版本变化。此实现仍需在 Mac 和 Windows 上分别实机复验。
+面板定位依据为 macOS 正式版 PinK 0.0.2.4 的界面观察。层级与检查器使用 Webview 中的可见控件和归属标记，实际读取器位于[编辑器插件](../../plugins/pink-editor/shared/scene-panels.mjs)，本目录保留原导入路径。这些标记可能随版本变化。此实现仍需在 Mac 和 Windows 上分别实机复验。
 
 有执行许可时，在仓库根目录运行 `node --test examples/pink-editor/scene-selection.test.mjs`。离线样本检查同名节点、属性延迟、场景重开和预览分栏的判读。它不验证真实 DOM 和点击。

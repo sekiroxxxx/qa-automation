@@ -3,7 +3,8 @@ import type { Suite } from "@qa/automation-contracts";
 import type { SuiteReport } from "../../../shared/suite";
 import { Dialog } from "../../components/Dialog";
 import { StudioIcon } from "../automation/StudioIcon";
-import { repeatSelection, uid, isEditor, type Draft, newDraft } from "./model";
+import { repeatSelection, uid, type Draft, newDraft } from "./model";
+import { recordedAction } from "./workspaces";
 import { useReport, type Runs } from "./useSuiteRuns";
 import { PlanReview, StepStatus } from "./PlanReview";
 
@@ -20,6 +21,7 @@ function RepeatDialog({
   const [allow, setAllow] = useState(false);
   const { suite } = report.plan.input;
   const { steps, detached, dependencies } = repeatSelection(suite, chosen);
+  const unavailable = steps.some((step) => !recordedAction(step));
   const uncertain = dependencies.length > 0 || detached.length > 0;
   function repeat() {
     const copy: Suite = {
@@ -40,7 +42,7 @@ function RepeatDialog({
           <button onClick={close}>取消</button>
           <button
             className="primary"
-            disabled={!chosen.length || (uncertain && !allow)}
+            disabled={!chosen.length || unavailable || (uncertain && !allow)}
             onClick={repeat}
           >
             生成复验草稿（{steps.length} 步）
@@ -53,11 +55,12 @@ function RepeatDialog({
       </p>
       {suite.steps.map((s, i) => {
         const auto = dependencies.includes(s);
+        const action = recordedAction(s);
         return (
           <label key={s.stepId} className="ps-choice">
             <input
               type="checkbox"
-              disabled={auto}
+              disabled={auto || !action}
               checked={auto || chosen.includes(s.stepId)}
               onChange={(e) => {
                 setAllow(false);
@@ -71,34 +74,39 @@ function RepeatDialog({
             <span>
               {i + 1}. {s.collection.title}
               {auto && "（必要依赖）"}
+              {!action && "（缺少匹配的业务适配，无法复验）"}
             </span>
             <StepStatus row={report.steps[i]} />
           </label>
         );
       })}
-      {uncertain && (
-        <div className="ps-note warn">
-          {dependencies.map((s) => (
-            <p key={s.stepId}>
-              必须重跑「{s.collection.title}」，因后续步骤要求它通过。
-            </p>
-          ))}
-          {detached.map((s) => (
-            <p key={s.stepId}>
-              未选续接来源。「{s.collection.title}」将
-              {isEditor(s) ? "独立接入已有实例" : "改为独立构建，允许启动 PinK"}
-              。如需续接，请同时勾选来源步骤。
-            </p>
-          ))}
-          <label className="ps-line">
-            <input
-              type="checkbox"
-              checked={allow}
-              onChange={(e) => setAllow(e.target.checked)}
-            />
-            已核对上述复验范围和现场变化
-          </label>
-        </div>
+      {unavailable ? (
+        <p role="alert">所选步骤的必要依赖不可用，请核对原执行器与链路。</p>
+      ) : (
+        uncertain && (
+          <div className="ps-note warn">
+            {dependencies.map((s) => (
+              <p key={s.stepId}>
+                必须重跑「{s.collection.title}」，因后续步骤要求它通过。
+              </p>
+            ))}
+            {detached.map((s) => (
+              <p key={s.stepId}>
+                未选续接来源。「{s.collection.title}」将
+                {recordedAction(s)?.detached(s)}
+                。如需续接，请同时勾选来源步骤。
+              </p>
+            ))}
+            <label className="ps-line">
+              <input
+                type="checkbox"
+                checked={allow}
+                onChange={(e) => setAllow(e.target.checked)}
+              />
+              已核对上述复验范围和现场变化
+            </label>
+          </div>
+        )
       )}
     </Dialog>
   );

@@ -20,6 +20,31 @@ export { createCreatorApplication } from './application/creator-application.mjs'
 const { createBuildSession } = buildAdapter;
 const { observeBuilder } = observer;
 const { basicSteps, validateSteps } = caseSteps;
+// Only this module can resolve a version-step reference to the original
+// launcher handle. Builder locks, lifecycle probes and SDK observations all
+// rely on that object's identity. Legacy CLI callers already own their session.
+const buildUses = new WeakMap();
+export function createBuildUse(session, check) {
+    const use = Object.freeze({
+        version: session.version, project: session.project,
+        status() {
+            check();
+            const { state, actualVersion, projectPath, processState, pid } = session.status();
+            return { state, actualVersion, projectPath, processState, pid };
+        },
+    });
+    buildUses.set(use, () => {
+        check();
+        return session;
+    });
+    return use;
+}
+
+function builderSession(value) {
+    const resolve = buildUses.get(value);
+    return resolve ? resolve() : value;
+}
+
 const active = new WeakSet();
 const sdkObservations = new WeakMap();
 const identifier = /^[a-z\d][a-z\d_.-]*$/i;
@@ -33,7 +58,7 @@ export async function readSessionQueue(session, platformMap, options) {
 }
 
 export async function assertBuilderIdle(session, signal) {
-    const queue = await readSessionQueue(session, undefined, { signal });
+    const queue = await readSessionQueue(builderSession(session), undefined, { signal });
     if (!history.queueIsIdle(queue)) throw history.activeQueueError();
     return queue;
 }
@@ -136,7 +161,8 @@ export async function prepareCases(session, {
     }, guard);
 }
 
-export async function prepareVersionBuild(session, { targetItemId, expectedTarget, signal } = {}) {
+export async function prepareVersionBuild(use, { targetItemId, expectedTarget, signal } = {}) {
+    const session = builderSession(use);
     if (typeof targetItemId !== 'string' || !targetItemId.trim()
         || typeof expectedTarget?.version !== 'string' || typeof expectedTarget?.projectPath !== 'string') {
         throw new Error('BUILD_VERSION_TARGET_REQUIRED');
@@ -209,7 +235,8 @@ export function createCaseExecution(input, { preparedCases, expectedTarget } = {
             ...(agcMaterial && { agcMaterial }) };
     });
 
-    return async (session, { signal, onProgress, beforeSubmit, onReceipt } = {}) => {
+    return async (use, { signal, onProgress, beforeSubmit, onReceipt } = {}) => {
+        const session = builderSession(use);
         if (target && (target.version !== session.version || !samePath(target.projectPath, session.project))) {
             throw new Error('BUILD_CASE_TARGET_CHANGED');
         }

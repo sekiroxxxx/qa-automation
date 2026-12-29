@@ -61,6 +61,10 @@ async function automation(t, options = {}) {
             active = true;
             tasks.set(versionItemId, { taskId, target });
             return { version: target.version, project: target.projectPath,
+                ...(options.readTimeout && versionItemId === 'A' && {
+                    page: { async evaluate() { throw Object.assign(new Error('read timeout'), { code: 'LAUNCH_TIMEOUT' }); } },
+                    browser: {},
+                }),
                 status: () => ({ state, actualVersion: target.version, projectPath: target.projectPath }),
                 connect() { state = 'connected'; return this; },
                 close() {
@@ -106,8 +110,6 @@ async function automation(t, options = {}) {
         const identity = { creatorVersion: session.version, projectPath: session.project };
         if (options.readTimeout && targetItemId === 'A') {
             const { prepareVersionBuild } = await import('../executor/index.mjs');
-            session.page = { async evaluate() { throw Object.assign(new Error('read timeout'), { code: 'LAUNCH_TIMEOUT' }); } };
-            session.browser = {};
             // Exercise the actual 3.x readiness gate.
             return prepareVersionBuild(session, { targetItemId, expectedTarget });
         }
