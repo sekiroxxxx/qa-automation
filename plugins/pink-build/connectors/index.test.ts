@@ -8,6 +8,8 @@ import { runInNewContext } from "node:vm";
 import type { Browser } from "playwright-core";
 import { pinkHost } from "./host.js";
 import { defaultPinkDebugPort, openPink, PinkDialogError, type PinkLaunch } from "./index.js";
+import { readPinkProduct } from "./pink-installation.js";
+import { beforeSession } from "./step.js";
 
 function deferred() {
   let resolve!: () => void;
@@ -168,6 +170,54 @@ async function fixture(t: TestContext) {
   });
   return { target, controller, executable, productFile, state, pid, hooks, calls, window };
 }
+
+test("suite attach refuses a changed product before acquiring the installation", async t => {
+  const { target, productFile, executable, state } = await fixture(t);
+  const expectedInstallation = await readPinkProduct({ productFile, executable });
+  await writeFile(productFile, JSON.stringify({ nameShort: "PinK", pinkVersion: "replacement" }));
+  await assert.rejects(openPink({ ...target, expectedInstallation }), error => {
+    assert.equal(beforeSession(error, target.signal).pending, false);
+    return /安装与预览不符/.test(String(error));
+  });
+  assert.equal(state.connections, 0);
+  assert.equal(state.launches, 0);
+});
+
+for (const failedCleanup of [false, true]) {
+  test("suite attach cancelled during real window polling, disconnect failure=" + failedCleanup,
+    { timeout: 5000 }, async t => {
+      const { target, controller, state, hooks } = await fixture(t);
+      hooks.afterEvaluate = async (action, result) => {
+        assert.equal(action, "read");
+        Object.assign(result as object, { available: false });
+        // Leave the observation first, then abort during waitFor's timer.
+        setImmediate(() => controller.abort(Error("cancel while waiting")));
+      };
+      if (failedCleanup) hooks.disconnect = async () => { throw Error("disconnect failed"); };
+      await assert.rejects(openPink({ ...target, attachOnly: true }), error => {
+        const handoff = beforeSession(error, target.signal);
+        assert.equal(handoff.pending, failedCleanup);
+        assert.equal(handoff.released, !failedCleanup);
+        assert.equal(handoff.instance, undefined);
+        return failedCleanup ? error instanceof AggregateError : error === controller.signal.reason;
+      });
+      assert.equal(state.disconnects, 1);
+      assert.equal(state.launches, 0);
+      hooks.afterEvaluate = hooks.disconnect = undefined;
+      // No business input was possible. Only a fresh, independently checked use is allowed.
+      const fresh = await openPink({ ...target, signal: new AbortController().signal, taskId: "fresh", attachOnly: true });
+      await fresh.finish(true);
+    });
+}
+
+test("suite attach cannot replace an unresolved business use even after disconnect failure", async t => {
+  const { target, hooks, state } = await fixture(t);
+  const original = await openPink({ ...target, attachOnly: true });
+  hooks.disconnect = async () => { throw Error("disconnect failed"); };
+  await assert.rejects(original.finish(false), /disconnect failed/);
+  await assert.rejects(openPink({ ...target, taskId: "other", attachOnly: true }), /正在使用|未确认/);
+  assert.equal(state.connections, 1);
+});
 
 for (const at of [1, 2, 3]) {
   test("cancel during window acquisition before reply " + at, { timeout: 5000 }, async (t) => {

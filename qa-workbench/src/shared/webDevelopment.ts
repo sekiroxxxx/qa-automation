@@ -1,5 +1,10 @@
 export const webHostMethods = [
   "plugins",
+  "previewSuite",
+  "startSuite",
+  "listSuiteRuns",
+  "suiteDetail",
+  "stopSuite",
   "pickPath",
   "inspectBuildApp",
   "pickProject",

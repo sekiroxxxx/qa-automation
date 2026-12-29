@@ -15,6 +15,7 @@ import {
 } from "../executor/configuration-operations.js";
 import { ConfigurationRunSession } from "../executor/configuration-run-session.js";
 import { startSession, verifyPageUse } from "./session.js";
+import type { SuiteContinuation } from "@qa/automation-contracts";
 
 // Only process discovery and the external renderer are simulated. Use the
 // production installation claim, identity checks, guards and worker cleanup.
@@ -42,6 +43,7 @@ async function fixture(t: TestContext) {
     project,
     dirty: false,
     launches: 0,
+    attachOnly: false,
     disconnected: 0,
   };
   const events = new Map<string, (event: object) => void>();
@@ -69,7 +71,8 @@ async function fixture(t: TestContext) {
   };
   const document = { querySelector: () => state.dirty, querySelectorAll: () => [] };
   const host = {
-    async connectProcess() {
+    async connectProcess(_options: unknown, _signal: AbortSignal, attachOnly: boolean) {
+      state.attachOnly = attachOnly;
       const page = {
         url: () => "file:///app/workbench.html",
         getByRole: () => ({ getAttribute: async () => "true" }),
@@ -105,9 +108,9 @@ async function fixture(t: TestContext) {
     },
   };
   const uses: string[] = [];
-  const acquire = (id: string, path = project) =>
+  const acquire = (id: string, path = project, continuation?: SuiteContinuation) =>
     startSession(
-      { pink, project: path, port: 9222 },
+      { pink, project: path, port: 9222, continuation },
       new AbortController().signal,
       (info) => uses.push(info.useId),
       id,
@@ -131,6 +134,33 @@ async function fixture(t: TestContext) {
     );
   return { acquire, state, other, contender, uses, events };
 }
+
+test("suite continuation verifies the released task and the live process/window", async (t) => {
+  const { acquire, state, events } = await fixture(t);
+  const first = await acquire("editor");
+  await first.finish(true);
+  const instance = { executable: first.identity.executable, projectPath: first.identity.project,
+    pid: first.pid, startedAt: first.startedAt, windowId: first.identity.windowId!, port: 9222 };
+  const source = { fromTaskId: "editor", fromStepId: "check", instance };
+  const resume = (s = source) => acquire("build", state.project, s);
+  await assert.rejects(resume({ ...source, fromTaskId: "foreign" }), /释放记录/);
+  await assert.rejects(resume({ ...source, instance: { ...instance, port: 9333 } }), /端口/);
+  assert.equal(state.launches, 1);
+  state.startedAt = "reopened";
+  await assert.rejects(resume(), /进程已变化/);
+  assert.equal(state.attachOnly, true);
+  state.startedAt = instance.startedAt;
+  state.windowId++;
+  await assert.rejects(resume(), /窗口已变化/);
+  state.windowId--;
+  const second = await resume();
+  await second.finish(true);
+  await assert.rejects(resume(), /释放记录/);
+  const other = await acquire("unrelated");
+  events.get("input")!({ isTrusted: true });
+  await assert.rejects(other.finish(true));
+  await assert.rejects(resume({ ...source, fromTaskId: "build" }), /释放记录/);
+});
 
 test("a steps worker hands the same verified instance to a separate history consumer after cleanup", async (t) => {
   const { acquire, state, other, uses, contender } = await fixture(t);

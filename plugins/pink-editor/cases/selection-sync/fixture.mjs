@@ -12,11 +12,25 @@ export async function sceneFiles(project) {
   return { scene, meta, hashes: { scene: hash(scene), meta: hash(meta) } };
 }
 
-export async function planSelection({ target, parameters = {} }) {
+export async function readInstallation(executable) {
+  const { readPinkProduct, resolvePinkInstallation } =
+    await import("../../../pink-build/dist/connectors/pink-installation.js");
+  return readPinkProduct(await resolvePinkInstallation(executable));
+}
+
+export async function planSelection({ target, parameters = {}, suite }) {
   const { executable, projectPath, port = 9222 } = target;
   if (!isAbsolute(projectPath) || !isAbsolute(executable) ||
       !Number.isInteger(port) || port < 1024 || port > 65535)
     throw Error("需要安装与工程的绝对路径及有效调试端口");
+  let installation;
+  if (suite || target.version !== undefined) {
+    if (target.version !== undefined && (typeof target.version !== "string" || !target.version.trim()))
+      throw Error("预期 PinK 版本不能为空");
+    installation = await readInstallation(executable);
+    if (target.version !== undefined && installation.version !== target.version.trim())
+      throw Error(`PinK 预期版本为 ${target.version}，安装版本为 ${installation.version}，请重新预览`);
+  }
   const files = await sceneFiles(projectPath);
   const data = parse(files.scene), meta = parse(files.meta);
   const rootIndex = data?.[0]?.scene?.__id__;
@@ -49,6 +63,7 @@ export async function planSelection({ target, parameters = {} }) {
   const check = (id, title, expected) => ({ id, title, expected, required: true });
   return {
     targetKey: hash(JSON.stringify([executable, projectPath, port])),
+    ...(installation && { installation }),
     scene: { url: "db://" + asset, uuid: meta.uuid },
     hashes: files.hashes,
     nodes,

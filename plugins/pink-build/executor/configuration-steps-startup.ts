@@ -1,4 +1,7 @@
 import { selectedStepCases } from "./step-preflight.js";
+import type { SuiteContinuation, SuiteHandoff, TaskRequest } from "@qa/automation-contracts";
+import { beforeSession, verifyFollow } from "../connectors/step.js";
+import { PinkInstallationError, readPinkProduct } from "../connectors/pink-installation.js";
 import { createStepBuildPort } from "./build-steps-runtime.js";
 import { ConfigurationOperationError } from "./configuration-context.js";
 import { readFile, realpath, stat, mkdir, writeFile } from "node:fs/promises";
@@ -83,6 +86,7 @@ export async function configurationStepsLaunchPlan(
     timeoutMs?: number;
     queueTimeoutMs?: number;
     resultsRoot: string;
+    suite?: NonNullable<TaskRequest["suite"]> & { taskId: string };
   },
 ) {
   const steps = configurationStepsPlan(loaded, hostPreflight(loaded));
@@ -148,6 +152,7 @@ export async function configurationStepsLaunchPlan(
     phase: "offline",
     runtimeVerified: false,
     buildSubmitted: false,
+    ...(input.suite && { suite: input.suite }),
     executor: await getExecutorIdentity(),
     startup: {
       pink,
@@ -186,6 +191,12 @@ export function builderBlockReason(
   return `${error.message}。工程 ${startup.project} 的 package.json ${markers}。${selection}，请核对实际加载的引擎和 Builder 首页。`;
 }
 
+class InstallationMismatch extends Error {
+  constructor(readonly approved: LaunchPlan) {
+    super("PinK 安装与已确认计划不符，未执行操作，请重新预览");
+  }
+}
+
 export async function verifyConfigurationStepsPlan(file: string, current: LaunchPlan) {
   const value = JSON.parse((await readFile(file, "utf8")).replace(/^\uFEFF/, ""));
   if (!value || typeof value !== "object" || Array.isArray(value))
@@ -200,8 +211,15 @@ export async function verifyConfigurationStepsPlan(file: string, current: Launch
     throw new Error("步骤文件、程序、工程或启动条件与预览计划不符，请重新预览");
   if (!body.executor) throw new Error("旧预览计划缺少执行器身份，请重新预览");
   await verifyExecutorIdentity(body.executor);
-  if (current.integrity.sha256 !== integrity.sha256)
-    throw new Error("步骤文件、程序、工程或启动条件与预览计划不符，请重新预览");
+  if (current.integrity.sha256 === integrity.sha256) return;
+  // The worker may see a new product after the parent accepted a suite
+  // step. Only a product-only difference can be reported under the old plan.
+  if (current.suite && body.startup) {
+    const { version, commit, productSha256 } = current.startup;
+    const updated = { ...body, startup: { ...body.startup, version, commit, productSha256 } };
+    if (valueHash(updated) === current.integrity.sha256) throw new InstallationMismatch(value);
+  }
+  throw new Error("步骤文件、程序、工程或启动条件与预览计划不符，请重新预览");
 }
 
 async function fileHash(file: string) {
@@ -240,7 +258,20 @@ export async function runConfigurationStepsFromStartup(
   loaded: LoadedConfigurationSteps,
   plan: LaunchPlan,
   stopControl?: ExecutionStop,
+  continuation?: SuiteContinuation,
+  expectedPlanFile?: string,
 ) {
+  let refused: LaunchPlan["startup"] | undefined;
+  if (expectedPlanFile) {
+    try {
+      await verifyConfigurationStepsPlan(expectedPlanFile, plan);
+    } catch (error) {
+      if (!(error instanceof InstallationMismatch)) throw error;
+      refused = plan.startup;
+      plan = error.approved;
+    }
+  }
+  verifyFollow(plan.suite?.followStepId, continuation);
   await verifyExecutorIdentity(plan.executor);
   const v2 = loaded.document.schemaVersion === 2;
   const readyIds = new Set(
@@ -289,6 +320,7 @@ export async function runConfigurationStepsFromStartup(
     kind: "pink-configuration-steps-result",
     schemaVersion: loaded.document.schemaVersion,
     runId: directory,
+    ...(plan.suite && { suite: plan.suite, continuation }),
     sourceSha256: loaded.sourceSha256,
     documentSha256: loaded.documentSha256,
     executor: plan.executor,
@@ -341,6 +373,9 @@ export async function runConfigurationStepsFromStartup(
     return false;
   }
   const checkpoint = createResultCheckpoint(join(directory, "result.json"), checkpointWarning);
+  const handoff: SuiteHandoff = { pending: true, released: false, restoration: "unknown" };
+  let attempt: AbortSignal | undefined;
+  if (plan.suite) data.handoff = handoff;
   const outputProgress = createProgressOutput();
   let sequence = 0;
   const publish = async (render = false) => {
@@ -358,6 +393,13 @@ export async function runConfigurationStepsFromStartup(
     await publish(true);
     console.log(`运行结果：${join(directory, "result.json")}`);
     checkExecutionStop(stop.signal);
+    if (refused) {
+      data.evidenceKind = "offline-preflight";
+      data.installationBlocked = true;
+      data.pink = { path: refused.pink, version: refused.version, commit: refused.commit,
+        basis: "installation-product.json", sha256: refused.productSha256 };
+      throw Error("受理后 PinK 安装清单已变化，未接入，请重新预览");
+    }
     await loaded.verifySource?.();
     await loaded.inputs?.verify();
     if (!readyCases.length) {
@@ -370,12 +412,18 @@ export async function runConfigurationStepsFromStartup(
     }
     data.phase = "connecting";
     await publish();
+    const expectedInstallation = plan.suite
+      ? { executable: options.pink, sha256: plan.startup.productSha256 } : undefined;
+    attempt = run.workSignal;
     const connection = await openPink({
       pink: options.pink,
       project: options.project,
       port: options.port,
-      signal: run.workSignal,
-      taskId: directory,
+      signal: attempt,
+      expectedInstallation,
+      taskId: plan.suite?.taskId ?? directory,
+      attachOnly: !!continuation,
+      continuation,
       onLaunch(info) {
         data.launch = info;
       },
@@ -383,14 +431,22 @@ export async function runConfigurationStepsFromStartup(
     // Entry discovery is read-only. Once case execution starts, only the
     // final native task and restoration evidence can authorize handoff.
     let settled = true;
+    let disposition: SuiteHandoff["restoration"] = "unchanged";
     run.ownBrowser({
       async close() {
         const intact = await checkProtectedFiles();
         await connection.finish(settled && intact);
+        handoff.released = true;
+        handoff.pending = false;
+        handoff.restoration = disposition;
       },
     });
     const { page, identity } = connection;
     data.runtimeIdentity = identity;
+    handoff.instance = {
+      executable: identity.executable, projectPath: identity.project, port: options.port,
+      pid: connection.pid, startedAt: connection.startedAt, windowId: identity.windowId!,
+    };
     session = new ExecutionContext(identity, connection.verify);
     run.ownContext(session);
     const platformDefinitions = new Map(
@@ -403,6 +459,10 @@ export async function runConfigurationStepsFromStartup(
     };
     data.phase = "connecting";
     await publish();
+    if (expectedInstallation) {
+      const actual = await readPinkProduct(await resolvePinkInstallation(options.pink), expectedInstallation);
+      data.pink = { path: actual.executable, ...actual };
+    }
     const observations = new Map<string, unknown>();
     const discovery = await discoverBuilderRoutes(
       page,
@@ -788,7 +848,16 @@ export async function runConfigurationStepsFromStartup(
         await legacyConfiguration.close();
     }
     settled = stepsSettled(result);
+    disposition = cases.some(c => c.restoration === "not-required" && c.steps.some(s => s.writeAttempted))
+      ? "retained" : cases.some(c => c.restoration === "passed") ? "restored" : "unchanged";
   } catch (error) {
+    if (!handoff.instance) Object.assign(handoff, beforeSession(error, attempt));
+    if (data.phase === "connecting" && run.workSignal.aborted && error === run.workSignal.reason)
+      data.cancelledDuringDiscovery = true;
+    if (error instanceof PinkInstallationError) {
+      data.pink = { path: options.pink, ...error.actual };
+      data.installationBlocked = true;
+    }
     data.fatal = error instanceof Error ? error.message : "步骤启动或收尾失败";
     data.fatalDiagnostic = configurationErrorDetail(error);
     data.outcome = "failed";
@@ -799,6 +868,8 @@ export async function runConfigurationStepsFromStartup(
     await run.finish(async (cleanup) => {
       for (const entry of cleanup)
         if (entry.outcome === "failed") {
+          handoff.pending = true;
+          handoff.reason = entry.reason || entry.resource + "释放失败";
           warnings.push(entry.code === "PINK_USAGE_UNRESOLVED"
             ? `PinK 使用状态待核对：${entry.reason}`
             : `${entry.resource}释放失败`);

@@ -1,89 +1,25 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { bounded, click, selected, tracePanels } from "../selection.mjs";
 import { isDeepStrictEqual } from "node:util";
+import { beforeSession } from "../../../pink-build/dist/connectors/step.js";
+import { PinkInstallationError } from "../../../pink-build/dist/connectors/pink-installation.js";
 import { scenePanels } from "../../../../examples/pink-editor/scene-panels.mjs";
 import { openSceneSelection } from "../../../../examples/pink-editor/scene-selection.mjs";
-import { planSelection, sceneFiles } from "./fixture.mjs";
+import { planSelection, readInstallation, sceneFiles } from "./fixture.mjs";
 
 export { planSelection };
 
 const evidencePath = "selection/result.json";
 const message = (e) => e?.message ?? "现场无法确认";
 
-function selected(view, nodeId) {
-  return view.nodeId === nodeId && view.inspector.nodeId === nodeId;
-}
-
-// Keep the last completed panel read even if the next read hangs, or validation
-// rejects a new runtime. A late reply belongs to the phase that requested it.
-function tracePanels(panels) {
-  let phase = {};
-  return {
-    reset() { phase = {}; },
-    async sample(target) {
-      const pending = phase;
-      const value = await panels.sample(target);
-      pending.sample = value;
-      return value;
-    },
-    last(error, view) {
-      const sample = error?.sample ?? phase.sample;
-      if (sample) return {
-        source: "panel", scene: sample.surface?.url ?? null, frame: sample.frame ?? null,
-        selected: sample.hierarchy?.selected ?? null, inspector: sample.properties?.key ?? null,
-      };
-      return view ? { source: "observation", view } : null;
-    },
-  };
-}
-
-// Limit one outstanding UI call, never a sequence that could dispatch later.
-// A click that loses the race remains unconfirmed until the operator reconciles it.
-async function bounded(call, operation, ms = 12000) {
-  let timer;
-  try {
-    return await Promise.race([call, new Promise((_, reject) => {
-      timer = setTimeout(() => reject(Error(operation + "超时")), ms);
-    })]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-// Only the node identity determines when to compare. Values may legitimately fail.
-async function click(session, selection, trace, action, signal) {
-  const { x, y } = await bounded(selection.pointFor(action.from, action.to), "定位层级行");
-  await bounded(session.verify(true), "核对输入窗口");
-  signal?.throwIfAborted();
-  trace.reset(); // Never attribute a pre-click reading to the attempted transition.
-  action.input = "unconfirmed";
-  await bounded(session.page.mouse.click(x, y), "层级单击");
-  // Once dispatched, finish observing this input even on cancellation.
-  const until = Date.now() + 5000;
-  do {
-    // Leave the reader time to report its own 5 s timeout with the last panel
-    // sample. The longer per-call limit handles a non-responding renderer.
-    const view = await bounded(selection.read(), "核对目标选区");
-    action.observation = view;
-    if (Date.now() > until) break;
-    if (selected(view, action.to)) {
-      action.input = "confirmed";
-      return view;
-    }
-    if (!selected(view, action.from)) throw Error("观察到非本步的选区，停止输入");
-    await delay(120);
-  } while (Date.now() < until);
-  throw Error("未确认目标选区与检查器归属");
-}
-
 /** The optional second argument belongs to offline callers, never to the request. */
 export async function runSelection(
-  { target, parameters, plan, taskId, signal, outputDirectory },
+  { target, parameters, plan, taskId, instanceId, continuation, signal, outputDirectory, suite },
   dependencies,
 ) {
   const checks = plan.checks.map(({ id, title, expected }) => ({ id, title, expected, status: "skipped" }));
-  const report = { taskId, plan, checks, actions: [], phase: "preflight", started: new Date().toISOString() };
+  const report = { taskId, instanceId, plan, checks, actions: [], phase: "preflight", started: new Date().toISOString() };
   const check = (id) => checks.find((c) => c.id === id);
   function record(id, actual) {
     const c = check(id);
@@ -95,26 +31,31 @@ export async function runSelection(
     Object.assign(check(id), { status: "unknown", reason });
   }
 
-  let session, selection, trace, last;
+  let session, selection, trace, last, attempt, noSession;
   let lostBeforeInput = false;
   try {
     await mkdir(join(outputDirectory, "selection"), { recursive: true });
     signal?.throwIfAborted();
-    if (!isDeepStrictEqual(plan, await planSelection({ target, parameters })))
-      throw Error("目标、参数或场景文件已变化，请重新预览");
+    const currentPlan = await planSelection({ target, parameters, suite });
+    if (!isDeepStrictEqual(plan, currentPlan))
+      throw Error("安装、目标、参数或场景文件已变化，请重新预览");
+    if (currentPlan.installation) report.installation = currentPlan.installation;
     const { connect, observe } = dependencies ?? {
       connect: (await import("../../../pink-build/dist/connectors/index.js")).openPink,
       observe: openSceneSelection,
     };
     report.phase = "attach";
     signal?.throwIfAborted();
+    attempt = AbortSignal.any([AbortSignal.timeout(120000), ...(signal ? [signal] : [])]);
     session = await connect({
       pink: target.executable, project: target.projectPath, port: target.port ?? 9222,
-      attachOnly: true, taskId,
-      signal: AbortSignal.any([AbortSignal.timeout(120000), ...(signal ? [signal] : [])]),
+      attachOnly: true, taskId, continuation, signal: attempt,
+      expectedInstallation: plan.installation,
     });
+    if (session.installation) report.installation = session.installation;
     const { pid, startedAt, identity, mode } = session;
-    report.instance = { pid, startedAt, mode, windowId: identity.windowId };
+    report.instance = { pid, startedAt, mode, windowId: identity.windowId,
+      executable: identity.executable, projectPath: identity.project, port: target.port ?? 9222 };
     if (mode !== "attached") throw Error("本用例仅允许接入已有窗口");
     report.phase = "initial";
     signal?.throwIfAborted();
@@ -126,6 +67,12 @@ export async function runSelection(
     report.phase = "start-selection";
     if (!selected(report.initial, plan.nodes[1].id))
       throw Error("请打开指定场景并单选 Main Camera");
+    // The renderer may have taken time to initialize after the connect check.
+    if (plan.installation) {
+      report.installation = await readInstallation(target.executable);
+      if (!isDeepStrictEqual(plan.installation, report.installation))
+        throw Error("接入期间 PinK 安装发生变化，未点击，请重新预览");
+    }
 
     for (const [index, step] of plan.steps.entries()) {
       signal?.throwIfAborted();
@@ -153,6 +100,8 @@ export async function runSelection(
     }
     report.phase = "complete";
   } catch (error) {
+    if (!session) noSession = beforeSession(error, attempt);
+    if (error instanceof PinkInstallationError) report.installation = error.actual;
     report.error = message(error);
     report.code = error?.code;
     report.lastOwnership = trace?.last(error, report.actions.at(-1)?.observation) ?? null;
@@ -214,11 +163,22 @@ export async function runSelection(
     report.error ? "blocked" : report.firstDifference ? "failed" : "passed";
   const reason = cleanup ? cleanup.title + "未确认" : signal?.aborted ? "已停止" :
     report.error ?? (report.firstDifference && report.firstDifference.title + "不符");
-  Object.assign(report, { status, reason, ended: new Date().toISOString() });
+  // settled describes the state before finish(). The release itself can still fail.
+  const released = check("release").status === "passed";
+  const { mode, ...observed } = report.instance ?? {};
+  const handoff = noSession ?? {
+    ...(mode === "attached" && observed.executable && observed.projectPath && { instance: observed }),
+    pending: !released || report.settled !== true,
+    restoration: check("restore-selection").status === "passed" ? "restored" :
+      !last && released && check("files-unchanged").status === "passed" ? "unchanged" : "unknown",
+    released,
+    ...(cleanup && { reason: cleanup.reason ?? reason }),
+  };
+  Object.assign(report, { status, reason, handoff, ended: new Date().toISOString() });
   try {
     await writeFile(join(outputDirectory, evidencePath), JSON.stringify(report, null, 2) + "\n", { flag: "wx" });
   } catch (error) {
-    return { status: "unknown", checks, evidence: [], reason: "未写出用例证据，" + message(error) };
+    return { status: "unknown", checks, handoff, evidence: [], reason: "未写出用例证据，" + message(error) };
   }
-  return { status, checks, evidence: [{ title: "选区、属性及收尾记录", path: evidencePath }], reason };
+  return { status, checks, handoff, evidence: [{ title: "选区、属性及收尾记录", path: evidencePath }], reason };
 }

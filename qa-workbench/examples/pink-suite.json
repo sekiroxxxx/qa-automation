@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 1,
+  "id": "pink-basic",
+  "title": "PinK 选区与 Web Desktop",
+  "revision": 1,
+  "steps": [
+    {
+      "stepId": "editor",
+      "materialIds": [
+        "assets/selfcheck.scene",
+        "assets/selfcheck.scene.meta"
+      ],
+      "collection": {
+        "id": "selection",
+        "title": "层级选区与属性同步",
+        "pluginId": "pink-editor",
+        "chainId": "editor",
+        "revision": "1",
+        "cases": [
+          {
+            "caseId": "editor.selection-sync",
+            "instanceId": "selection-01",
+            "caseRevision": "1",
+            "parameters": {}
+          }
+        ]
+      }
+    },
+    {
+      "stepId": "web",
+      "followStepId": "editor",
+      "options": {
+        "mode": "build",
+        "platforms": [
+          "web-desktop"
+        ]
+      },
+      "collection": {
+        "id": "web-desktop",
+        "title": "Web Desktop 一组两字段",
+        "pluginId": "pink-build",
+        "chainId": "build",
+        "revision": "field-cases-2026-11-26-v1",
+        "cases": [],
+        "groups": [
+          {
+            "groupId": "web-release",
+            "title": "关闭调试，开启 MD5",
+            "members": [
+              {
+                "instanceId": "debug",
+                "caseId": "field.debug",
+                "caseRevision": "field-cases-2026-11-26-v1",
+                "parameters": {
+                  "value": false
+                }
+              },
+              {
+                "instanceId": "md5Cache",
+                "caseId": "field.md5Cache",
+                "caseRevision": "field-cases-2026-11-26-v1",
+                "parameters": {
+                  "value": true
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

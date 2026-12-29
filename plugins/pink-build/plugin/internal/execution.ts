@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { suiteStepRefSchema } from "@qa/automation-contracts";
 import type { AutomationProgress, AutomationTarget, RecordedAutomation } from "./automation.js";
 export const executionRequestSchema = z.object({
   moduleId: z.literal("pink-build"),
@@ -10,6 +11,8 @@ export const executionRequestSchema = z.object({
   projectPath: z.string(),
   version: z.string(),
   materialsPath: z.string(),
+  port: z.number().int().min(1024).max(65535).optional(),
+  suite: suiteStepRefSchema.optional(),
   executionMode: z.enum(["configuration", "build"]),
 });
 export type ExecutionRequest = z.infer<typeof executionRequestSchema>;
@@ -22,6 +25,7 @@ export type ExecutionPreview = {
   projectPath: string;
   planPath: string;
   planHash: string;
+  materials?: { id: string; sha256: string }[];
   canStart: boolean;
   reportOnly?: boolean;
   reason: string;
@@ -46,5 +50,6 @@ export type ExecutionState = {
   progress?: AutomationProgress;
   error?: string;
   exitCode?: number | null;
+  resultSha256?: string;
 };
 export type ExecutionDetail = ExecutionState & { logs: string; record?: RecordedAutomation };

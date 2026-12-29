@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "id": "pink-basic-web",
+  "title": "Web Desktop 一组两字段",
+  "revision": 1,
+  "steps": [
+    {
+      "stepId": "web",
+      "options": {
+        "mode": "build",
+        "platforms": [
+          "web-desktop"
+        ]
+      },
+      "collection": {
+        "id": "web-desktop",
+        "title": "Web Desktop 一组两字段",
+        "pluginId": "pink-build",
+        "chainId": "build",
+        "revision": "field-cases-2026-11-26-v1",
+        "cases": [],
+        "groups": [
+          {
+            "groupId": "web-release",
+            "title": "关闭调试，开启 MD5",
+            "members": [
+              {
+                "instanceId": "debug",
+                "caseId": "field.debug",
+                "caseRevision": "field-cases-2026-11-26-v1",
+                "parameters": {
+                  "value": false
+                }
+              },
+              {
+                "instanceId": "md5Cache",
+                "caseId": "field.md5Cache",
+                "caseRevision": "field-cases-2026-11-26-v1",
+                "parameters": {
+                  "value": true
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

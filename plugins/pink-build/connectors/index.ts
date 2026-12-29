@@ -1,6 +1,7 @@
-import { readFile, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
+import type { SuiteContinuation } from "@qa/automation-contracts";
 import { basename, isAbsolute } from "node:path";
-import { macAppForExecutable, resolvePinkInstallation } from "./pink-installation.js";
+import { macAppForExecutable, readPinkProduct, resolvePinkInstallation } from "./pink-installation.js";
 import { defaultPinkDebugPort, startSession, type PinkLaunch } from "./session.js";
 
 export { resolvePinkInstallation };
@@ -22,6 +23,8 @@ export interface OpenPinkOptions {
   signal: AbortSignal;
   /** Never launch. A continuation must also compare the original process and window. */
   attachOnly?: boolean;
+  continuation?: SuiteContinuation;
+  expectedInstallation?: { executable: string; sha256: string };
   /** Process connection evidence only. The window is verified before openPink resolves. */
   onLaunch?: (launch: PinkLaunch) => void;
 }
@@ -34,6 +37,8 @@ export async function openPink({
   taskId,
   signal,
   attachOnly = false,
+  continuation,
+  expectedInstallation,
   onLaunch,
 }: OpenPinkOptions) {
   signal.throwIfAborted();
@@ -58,26 +63,16 @@ export async function openPink({
   } else {
     throw new Error("PinK 实机接入仅支持 macOS 和 Windows");
   }
-  let product: { nameShort?: unknown; pinkVersion?: unknown };
-  try {
-    product = JSON.parse((await readFile(productFile, "utf8")).replace(/^\uFEFF/, ""));
-  } catch {
-    throw new Error("无法读取或解析 PinK 安装的 product.json");
-  }
-  if (
-    product?.nameShort !== "PinK" ||
-    typeof product.pinkVersion !== "string" ||
-    !product.pinkVersion.trim()
-  )
-    throw new Error("无法从 product.json 确认 PinK 安装身份，请核对 nameShort 和 pinkVersion");
+  const installation = await readPinkProduct({ executable, productFile }, expectedInstallation);
   signal.throwIfAborted();
-  return startSession(
-    { pink: executable, project, port },
+  const session = await startSession(
+    { pink: executable, project, port, continuation },
     signal,
     onLaunch ?? (() => {}),
     taskId,
     attachOnly,
   );
+  return { ...session, installation };
 }
 
 export type PinkSession = Awaited<ReturnType<typeof openPink>>;

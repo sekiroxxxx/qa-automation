@@ -42,7 +42,8 @@ export type PluginCatalog = {
   errors: string[];
   hostId?: string;
 };
-export interface DesktopBridge {
+import type { SuiteBridge } from "./suite.js";
+export interface DesktopBridge extends Partial<SuiteBridge> {
   bootstrap(): Promise<Bootstrap>;
   saveState(state: State, expectedRevision: number): Promise<State>;
   pickPath(kind: "file" | "directory" | "editor"): Promise<string | null>;

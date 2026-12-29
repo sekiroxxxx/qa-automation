@@ -2,12 +2,18 @@ import { z } from "zod";
 import { taskRefSchema } from "@qa/automation-contracts";
 import type { PluginHost } from "./index.js";
 import type { DesktopBridge } from "../../shared/bridge.js";
+import type { SuiteBridge } from "../../shared/suite.js";
 
 // Both Electron IPC and the authenticated development service call these
 // handlers. Always resolve the current host, never capture a replaced instance.
 export function automationHandlers(getHost: () => PluginHost) {
   const id = z.string().min(1).max(300);
   return {
+    previewSuite: input => getHost().suites.preview(input),
+    startSuite: confirmation => getHost().suites.start(confirmation),
+    listSuiteRuns: () => getHost().suites.list(),
+    suiteDetail: runId => getHost().suites.detail(runId),
+    stopSuite: (runId, hostId) => getHost().suites.stop(runId, hostId),
     prepareCases: (plugin, request, context) =>
       getHost().prepareCases(id.parse(plugin), request, context),
     setupAction: (plugin, request, control) =>
@@ -26,7 +32,7 @@ export function automationHandlers(getHost: () => PluginHost) {
     taskDetail: (ref) => getHost().detail(taskRefSchema.parse(ref)),
     stopTask: (ref, control) =>
       getHost().stop(taskRefSchema.parse(ref), control),
-  } satisfies Required<
+  } satisfies SuiteBridge & Required<
     Pick<
       DesktopBridge,
       | "prepareCases"

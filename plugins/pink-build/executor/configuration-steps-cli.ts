@@ -1,4 +1,5 @@
 import { requireNodeVersion } from "../connectors/node-version.js";
+import { identifierSchema, suiteContinuationSchema, suiteStepRefSchema } from "@qa/automation-contracts";
 import { defaultPinkDebugPort } from "../connectors/index.js";
 import { writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
@@ -50,6 +51,8 @@ export async function runConfigurationStepsCli(args: string[]) {
       preview: { type: "boolean" },
       "check-plan": { type: "boolean" },
       "expected-plan": { type: "string" },
+      "suite-step": { type: "string" },
+      "continue-instance": { type: "string" },
     },
   });
   if (values.describe) {
@@ -147,7 +150,10 @@ export async function runConfigurationStepsCli(args: string[]) {
           });
     if (values.run || values.preview || values["check-plan"]) {
       if (!values.pink || !values.project) throw new Error("步骤启动计划需要指定 pink 和 project");
+      const suite = values["suite-step"] === undefined ? undefined :
+        suiteStepRefSchema.extend({ taskId: identifierSchema }).parse(JSON.parse(values["suite-step"]));
       const plan = await configurationStepsLaunchPlan(loaded, {
+        suite,
         pink: values.pink,
         project: values.project,
         port: Number(values.port),
@@ -168,8 +174,8 @@ export async function runConfigurationStepsCli(args: string[]) {
       if (values.output) throw new Error("output 仅用于预览");
       if (!values["expected-plan"])
         throw new Error("实际执行或核验必须提供 expected-plan，请先预览");
-      await verifyConfigurationStepsPlan(values["expected-plan"], plan);
       if (values["check-plan"]) {
+        await verifyConfigurationStepsPlan(values["expected-plan"], plan);
         console.log(
           JSON.stringify({
             kind: "pink-build-plan-verification",
@@ -182,7 +188,11 @@ export async function runConfigurationStepsCli(args: string[]) {
         );
         return;
       }
-      const result = await runConfigurationStepsFromStartup(loaded, plan, stop);
+      const continuation = values["continue-instance"] === undefined ? undefined :
+        suiteContinuationSchema.parse(JSON.parse(values["continue-instance"]));
+      const result = await runConfigurationStepsFromStartup(
+        loaded, plan, stop, continuation, values["expected-plan"],
+      );
       if (result.outcome !== "passed") process.exitCode = 1;
       return;
     }
