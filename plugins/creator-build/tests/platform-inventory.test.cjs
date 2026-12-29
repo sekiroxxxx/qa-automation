@@ -366,6 +366,85 @@ for (const at of ['category', 'form', 'never']) {
     });
 }
 
+for (const fault of ['queue-read', 'manual-takeover']) {
+    test('build secondary tab cleanup after failed card read: ' + fault, async () => {
+        const { executionHold } = require('../executor/core/execution/dispatch-order');
+        const { input, calls } = fixture({ route: 'home', category: 'native' });
+        const stop = new AbortController(), clicks = [];
+        let tab = 0, restoring = false;
+        const tabs = {
+            filter() { return this; }, allTextContents: () => ['Main', 'Web'],
+            nth: index => ({
+                getAttribute: () => String(tab === index),
+                click() { clicks.push(index); tab = index; },
+            }),
+        };
+        const locator = input.view.root.locator;
+        input.view.root.locator = selector => {
+            if (selector.includes('.home-tabs')) return tabs;
+            const control = locator(selector);
+            if (selector === '.platform-card' && tab === 1) control.evaluateAll = () => {
+                stop.abort();
+                restoring = true;
+                throw Error('card read failed');
+            };
+            return control;
+        };
+        input.builder.getSupportedPlatforms = () => ['web-desktop'];
+        input.readQueue = () => {
+            if (restoring && fault === 'queue-read') {
+                restoring = false;
+                throw Error('temporary queue read failure');
+            }
+            return { free: true, tasks: [] };
+        };
+        input.guardInteraction = () => {
+            if (restoring && fault === 'manual-takeover') throw Error('manual takeover');
+        };
+        const report = await observeBuilder({ ...input, run: { id: 'read-stop', signal: stop.signal }, build: {},
+            selections: [{ platform: { categoryId: 'native', platformId: 'web-desktop' }, steps: [] }] });
+        const [row] = report.execution.cases;
+        assert.deepEqual(clicks, [1]);
+        assert.deepEqual(calls, ['category']);
+        assert.equal(report.buildSubmitted, false);
+        assert.equal(row.reason, 'card read failed');
+        assert.equal(report.restoration.status, 'failed');
+        assert.equal(report.tasks.idle, true);
+        assert.equal(report.tasks.unchanged, true);
+        if (fault === 'queue-read') {
+            assert.equal(report.tasks.readInterrupted, true);
+            assert.equal(report.restoration.reason, 'temporary queue read failure');
+            assert.deepEqual([row.outcome, report.detachOnly, !!executionHold(report)], ['unknown', undefined, true]);
+        } else {
+            assert.equal(report.interactionBlocked, 'manual takeover');
+            assert.equal(report.preserveWindow, true);
+            assert.equal(report.detachOnly, true);
+            assert.equal(executionHold(report), undefined);
+        }
+    });
+}
+
+test('an already open form with only failed reads can still detach after an idle audit', async () => {
+    const { executionHold } = require('../executor/core/execution/dispatch-order');
+    const { input, calls } = fixture({ route: 'form', category: 'native', title: 'Web Desktop' });
+    let restoring = false;
+    input.builder.getSupportedPlatforms = () => ['web-desktop'];
+    input.builder.getPlatformBuildSchema = () => { restoring = true; throw Error('schema read failed'); };
+    input.readQueue = () => {
+        if (restoring) { restoring = false; throw Error('temporary queue read failure'); }
+        return { free: true, tasks: [] };
+    };
+    const report = await observeBuilder({ ...input, run: { id: 'form-read' }, build: {},
+        selections: [{ platform: { categoryId: 'native', platformId: 'web-desktop' }, steps: [] }] });
+    assert.deepEqual(calls, []);
+    assert.equal(report.execution.cases[0].reason, 'schema read failed');
+    assert.equal(report.restoration.status, 'failed');
+    assert.equal(report.tasks.readInterrupted, true);
+    assert.equal(report.tasks.unchanged, true);
+    assert.equal(report.detachOnly, true);
+    assert.equal(executionHold(report), undefined);
+});
+
 for (const at of ['first-task-check', 'catalog-and-final-read', 'catalog-then-busy']) {
     test('R5: interrupted read before first interaction, ' + at, async () => {
         const { preparationHold, executionHold } = require('../executor/core/execution/dispatch-order');

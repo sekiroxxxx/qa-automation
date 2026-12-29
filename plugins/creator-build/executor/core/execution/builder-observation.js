@@ -529,7 +529,11 @@ async function observeBuilder({ host, onStage, guardInteraction, builder, view, 
         report.error ||= report.interactionBlocked || refusal?.reason;
     }
     const readProblem = catalogReadFailed || report.tasks.readInterrupted || report.tasks.busy;
-    if ((denied || refusal || (readProblem && !report.holdReason && !report.pageClosed)) && canDetach(report)) {
+    // A transient queue read can also interrupt the return to a tab we changed.
+    // An idle final audit only resolves the read, not the unfinished tab change.
+    const tabRestoreFailed = report.restoration?.scope === 'secondary-tab' && report.restoration.status === 'failed';
+    const readOnlyFailure = readProblem && !tabRestoreFailed && !report.holdReason && !report.pageClosed;
+    if ((denied || refusal || readOnlyFailure) && canDetach(report)) {
         report.detachOnly = true;
         const rows = report.execution?.cases || [];
         // A failed initial read blocks the current item only. Subsequent

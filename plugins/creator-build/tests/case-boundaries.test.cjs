@@ -592,7 +592,7 @@ test('buildObservedCase lets read cleanup finish on stop without skipping owners
         } else if (mode === 'read-and-restore-fail') {
             assert.equal(tab, 1);
             assert.equal(row.reason, 'CARD_READ_FAILED');
-            assert.deepEqual(row.restoration, { status: 'failed', reason: 'TAB_RESTORE_FAILED' });
+            assert.deepEqual(row.restoration, { status: 'failed', scope: 'secondary-tab', reason: 'TAB_RESTORE_FAILED' });
             assert.equal(row.outcome, 'unknown');
             assert.ok(hold);
         } else {

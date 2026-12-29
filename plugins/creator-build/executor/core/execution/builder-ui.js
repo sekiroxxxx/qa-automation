@@ -640,7 +640,7 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
         }
         // The category can still match while its secondary tab failed to restore.
         const cleanup = error.details?.navigationCleanup;
-        let restoration = cleanup && { status: 'failed', reason: cleanup.message };
+        let restoration = cleanup && { status: 'failed', scope: 'secondary-tab', reason: cleanup.message };
         const canRestore = !attempted && !error.stopObservation && !cleanup;
         const configurationRestoration = error.configurationRestoration || (canRestore && restoreConfiguration
             ? await restoreConfiguration() : undefined);
