@@ -493,3 +493,89 @@ for (const mode of ['passed', 'first-refused', 'second-refused', 'second-refused
         if (['diverged-at-refusal', 'read-failed-at-refusal'].includes(mode)) assert.equal(readsAfterRefusal, 1);
     });
 }
+
+test('buildObservedCase lets read cleanup finish on stop without skipping ownership checks', async t => {
+    const events = [];
+    let currentHost;
+    t.mock.method(frozenRunner, 'runFrozenPlan', async (plan, options) => {
+        currentHost = options.host;
+        const row = await currentHost.build({
+            identity: { adapter: 'creator3', os: 'win32', projectPath: '/fixture' },
+            testCase: plan.cases[0],
+        });
+        return { status: 'finished', cases: [row] };
+    });
+    for (const drift of [false, true]) {
+        const localStop = new AbortController();
+        let tab = 0;
+        const tabLabels = ['Main', 'Extra'];
+        let nav = { route: 'home', category: 'native' };
+        const tabs = {
+            filter() { return this; },
+            async allTextContents() { return tabLabels; },
+            nth(i) {
+                return {
+                    async getAttribute(name) { return name === 'aria-selected' ? String(i === tab) : null; },
+                    async click() {
+                        events.push(`click-tab-${i}-drift-${drift}`);
+                        tab = i;
+                        if (i === 1) {
+                            if (drift) nav = { route: 'home', category: 'other' };
+                            localStop.abort();
+                        }
+                    },
+                };
+            },
+        };
+        const root = {
+            childFrames: () => [],
+            evaluate: async () => undefined,
+            locator(selector) {
+                if (selector.includes('.home-tabs')) return tabs;
+                return {
+                    filter() { return this; },
+                    first() { return this; },
+                    waitFor: async () => undefined,
+                    count: async () => 0,
+                    evaluateAll: async () => [],
+                };
+            },
+        };
+        const adapter = {
+            root,
+            platformId: e => e.id,
+            navigation: async () => nav,
+            isForm: () => false,
+            openCategory: async category => { nav = { route: 'home', category }; },
+            openForm: async () => {},
+            restore: async initial => { nav = initial; },
+        };
+        let restoring = false;
+        const result = await buildPlan(null, {
+            catalog: { categories: [{ id: 'native', title: 'Native' }], platforms: [{ id: 'web-desktop', categoryId: 'native', title: 'Web Desktop' }] },
+            registered: ['web-desktop'],
+            signal: localStop.signal,
+            authorize() { if (localStop.signal.aborted && !restoring) throw new Error('RUN_STOP_REQUESTED'); },
+            withRestore(action) {
+                restoring = true;
+                return Promise.resolve().then(action).finally(() => { restoring = false; });
+            },
+            configuration: {
+                plan: { cases: [{ id: 'c1', platform: { categoryId: 'native', platformId: 'web-desktop' }, intent: { steps: [] } }] },
+                approval: {}, runId: 'r1',
+            },
+        }, async method => method === 'task-state' ? { stopRequested: localStop.signal.aborted } : true, adapter);
+        const row = result.execution.cases[0];
+        if (!drift) {
+            assert.equal(tab, 0);
+            assert.equal(row.outcome, 'blocked');
+            assert.equal(row.reason, 'CASE_PLATFORM_UNAVAILABLE');
+        } else {
+            assert.equal(tab, 1);
+            assert.equal(row.outcome, 'unknown');
+            assert.match(row.reason, /OBSERVATION_NAVIGATION_OWNERSHIP_UNCONFIRMED|RUN_STOP_REQUESTED/);
+        }
+    }
+    assert.ok(events.includes('click-tab-0-drift-false'));
+    assert.ok(!events.includes('click-tab-0-drift-true'));
+});

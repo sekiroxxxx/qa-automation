@@ -60,18 +60,18 @@ async function click(session, selection, trace, action, signal) {
   action.input = "unconfirmed";
   await bounded(session.page.mouse.click(x, y), "层级单击");
   // Once dispatched, finish observing this input even on cancellation.
-  const until = Date.now() + 5000;
+  const until = Date.now() + 10000;
   do {
-    // Leave the reader time to report its own 5 s timeout with the last panel
+    // Leave the reader time to report its own timeout with the last panel
     // sample. The longer per-call limit handles a non-responding renderer.
     const view = await bounded(selection.read(), "核对目标选区");
     action.observation = view;
-    if (Date.now() > until) break;
     if (selected(view, action.to)) {
       action.input = "confirmed";
       return view;
     }
     if (!selected(view, action.from)) throw Error("观察到非本步的选区，停止输入");
+    if (Date.now() >= until) break;
     await delay(120);
   } while (Date.now() < until);
   throw Error("未确认目标选区与检查器归属");

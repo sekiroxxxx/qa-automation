@@ -1092,3 +1092,39 @@ for (const phase of ["configuration", "owned-task", "restore-failure"] as const)
     }
   });
 }
+
+test("non-restoring final group does not retain writeAttempted on control-disabled-before-input, but retains it after a real mutation", async () => {
+  for (const switchedProtocol of [false, true]) {
+    const doc = structuredClone(base);
+    doc.cases[0].steps = doc.cases[0].steps.filter((s) => s.op !== "record");
+    doc.cases[0].finally = doc.cases[0].finally.filter((s) => s.op !== "restore");
+    const f = fixture("normal");
+    const openConfiguration = f.env.openConfiguration;
+    f.env.openConfiguration = async (platform) => {
+      const ops = await openConfiguration(platform);
+      const port = (ops as unknown as { port: ConfigurationPort }).port;
+      const set = port.set.bind(port);
+      port.set = async (field, value, input) => {
+        if (field === "name") {
+          if (switchedProtocol) throw new Error("用例字段被禁用：name");
+          throw new ConfigurationOperationError("precondition", "用例字段被禁用：name", "blocked", {
+            diagnostic: { phase: "control-disabled-before-input" },
+          });
+        }
+        return set(field, value, input);
+      };
+      return ops;
+    };
+    const result = await runConfigurationSteps(loaded(doc), f.env);
+    const rename = result.cases[0].steps.find((s) => s.stepId === "rename")!;
+    assert.equal(result.cases[0].restoration, "not-required");
+    if (!switchedProtocol) {
+      assert.equal(rename.outcome, "blocked");
+      assert.equal(rename.writeAttempted, undefined);
+      assert.equal(stepsSettled(result), true);
+    } else {
+      assert.equal(rename.writeAttempted, true);
+      assert.equal(stepsSettled(result), false);
+    }
+  }
+});

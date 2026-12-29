@@ -1434,12 +1434,13 @@ export async function runBuildSteps(
         out.outcome = "passed";
       } catch (error) {
         choiceUnavailable =
-          (step.op === "set" ||
-            (step.op === "config.prepare" && step.field === "packages.huawei-agc.apiLevel")) &&
           revision !== undefined && context?.revision === revision + 1 &&
           error instanceof ConfigurationOperationError &&
           error.code === "precondition" && error.disposition === "blocked" &&
-          error.diagnostic?.phase === "choice-unavailable-before-input";
+          ((step.op === "set" && error.diagnostic?.phase === "control-disabled-before-input") ||
+            ((step.op === "set" ||
+              (step.op === "config.prepare" && step.field === "packages.huawei-agc.apiLevel")) &&
+              error.diagnostic?.phase === "choice-unavailable-before-input"));
         // Only an initial, read-only open may be isolated. A pending sibling must
         // still enter the existing collection barrier without any further input.
         let local = false;

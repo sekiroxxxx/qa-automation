@@ -179,3 +179,56 @@ for (const scenario of ["pending-click", "unresponsive"]) {
     assert.deepEqual(finishes, [false]);
   });
 }
+
+test("a matching target reading returned after the polling deadline is still confirmed", async (t) => {
+  const root = await mkdtemp(join(import.meta.dirname, ".late-read-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const projectPath = join(root, "project");
+  const dir = join(projectPath, "assets");
+  await mkdir(dir, { recursive: true });
+  const file = join(dir, "selfcheck.scene");
+  const data = JSON.parse(await readFile(new URL("selfcheck.scene", assets), "utf8"));
+  data.find((n) => n._id === camera.id)._lpos.z = 23.5;
+  await writeFile(file, JSON.stringify(data));
+  await copyFile(new URL("selfcheck.scene.meta", assets), file + ".meta");
+  const target = { executable: join(root, "PinK"), projectPath, port: 9222 };
+  const plan = JSON.parse(JSON.stringify(await planSelection({ target })));
+  const originalNow = Date.now;
+  let nowOffset = 0;
+  Date.now = () => originalNow() + nowOffset;
+  t.after(() => { Date.now = originalNow; });
+  let current = camera;
+  const finishes = [];
+  const makeView = (node) => ({
+    url: scene.url, sceneId: scene.uuid, frame: "canvas", runtimeId: "first", generation: 2,
+    nodeId: node.id, label: node.name,
+    inspector: { nodeId: node.id, name: node.name, position: { x: 0, y: Number(node.y), z: Number(node.z) } },
+  });
+  const result = await runSelection({
+    target, parameters: {}, plan, taskId: "late-read", outputDirectory: root,
+  }, {
+    async connect() {
+      return {
+        mode: "attached", pid: 10, startedAt: "test", identity: { windowId: 1 },
+        async verify() { return this.identity; },
+        page: { mouse: { async click(x) { current = x === 10 ? light : camera; } } },
+        async finish(settled) { finishes.push(settled); },
+      };
+    },
+    async observe() {
+      return {
+        initial: makeView(camera),
+        async pointFor(_from, to) { return { x: to === light.id ? 10 : 20, y: 10 }; },
+        async read() {
+          nowOffset += 11000;
+          return makeView(current);
+        },
+      };
+    },
+  });
+  const report = JSON.parse(await readFile(join(root, result.evidence[0].path), "utf8"));
+  assert.equal(result.status, "passed");
+  assert.ok(result.checks.every((c) => c.status === "passed"));
+  assert.equal(report.actions[0].input, "confirmed");
+  assert.deepEqual(finishes, [true]);
+});

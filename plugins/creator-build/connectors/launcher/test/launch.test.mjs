@@ -184,6 +184,38 @@ test('Dashboard restores launch options when opening throws', async t => {
   assert.equal(d.trace.some(x => x[0] === 'lib-project:add'), false);
 });
 
+test('unregistered open rejects control loss without issuing a refusal receipt', async t => {
+  let witness = true;
+  const d = withDashboard(t, {
+    registered: false,
+    onLookup: () => { witness = false; },
+  });
+  globalThis.__qaDashboardWitnessV2 = () => witness;
+  delete globalThis.__qaDashboardReceipt;
+  t.after(() => {
+    delete globalThis.__qaDashboardWitnessV2;
+    delete globalThis.__qaDashboardReceipt;
+  });
+  await assert.rejects(
+    dashboardRequest({
+      action: 'open', token: 'owner', operationId: 'op-lost',
+      appPath, version: '3.8.7', project, portArgs: cdpArgs,
+    }),
+    /Dashboard 控制已变化/,
+  );
+  assert.equal(d.trace.some(x => x[0] === 'lib-project:add'), false);
+  assert.equal(globalThis.__qaDashboardReceipt, undefined);
+
+  witness = 'modal';
+  const blocked = await dashboardRequest({
+    action: 'open', token: 'owner', operationId: 'op-modal',
+    appPath, version: '3.8.7', project, portArgs: cdpArgs,
+  });
+  assert.equal(blocked.accepted, false);
+  assert.match(blocked.reason, /弹窗/);
+  assert.equal(globalThis.__qaDashboardReceipt?.operationId, 'op-modal');
+});
+
 test('file target paths are inside the selected installation on macOS and Windows', () => {
   const mac = '/Applications/Cocos Creator.app';
   assert.equal(pagePath('file:///Applications/Cocos%20Creator.app/Contents/editor/index.html', mac, false),
