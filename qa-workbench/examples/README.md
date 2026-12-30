@@ -45,6 +45,24 @@ Ctrl+C 请求停止后请等收尾。若接入期间取消，未执行操作且�
 
 反例在集合副本中把首步选区成员的 `parameters` 改为 `{"middleExpectedY":999}`。预期第二步 Y 失败，第三步和收尾完成后仍构建，整轮保留失败。更换窗口、未决或释放未知均禁止接续。执行器判定内部操作和提交次数。未核验产物内容和启动运行。
 
+## 不同步骤绑定不同工程
+
+集合 v1 仍只传业务步骤。程序、工程、端口、版本和材料位置在本机填写。命令行原有参数提供默认环境。可另加 `--step-environments "/absolute/path/local.json"`，文件直接以集合里的 `stepId` 为键。例如在选区单跑集合的副本里复制该步骤，把新步骤命名为 `beta`（修改 `stepId`），两个步骤保持独立。原步骤沿用默认环境，新步骤读取以下完整环境。
+
+```json
+{
+  "beta": {
+    "executable": "/Applications/PinK.app",
+    "projectPath": "/absolute/path/project-b",
+    "port": 9342
+  }
+}
+```
+
+Windows 可使用 `C:/Apps/PinK/PinK.exe` 和 `D:/Projects/project-b`。每项须有程序、工程绝对路径和数字端口。可选的 `version` 与 `materialsPath` 也只取该项，不继承默认值。只有声明支持材料清单的业务才接收该路径。编辑器直接读对应工程的场景和元数据。
+
+换序后按步骤编号核对预览中的目标、材料摘要和预期。复验子集只保留对应的本机绑定，多余编号会被拒绝。跨工程不可强制续接，单纯要求前一步成功可用 `requires`。绑定不负责启动第二个编辑器或切换工程，执行前须具备两个可独立接入的现场。可用 `node --experimental-test-module-mocks --test qa-workbench/tests/suite-bindings.mjs` 离线检查宿主和命令行，检查使用模拟的选区窗口。
+
 ## 查询与复验
 
 沿用原数据目录。先列出记录，再用完整运行号设置 `RUN_ID`。以下命令分别使用。
@@ -71,6 +89,6 @@ node qa-workbench/scripts/suite.mjs --data "$QA_DATA" --recover "$RUN_ID"
 
 `automationHandlers` 的 `listSuiteHistory()` 返回 `{ rows, issues }`。只用 `rows` 识别轮次，`issues` 中的 `fileName` 和 `reason` 仅供定位。旧接口 `listSuiteRuns()` 仍返回正常记录数组。仅在宿主不支持新接口时回退，读取失败要显示错误。
 
-用 `previewSuite({requestId,draftId,inputRev,suite,environment,repeatOf?})` 预览，`startSuite(plan.confirmation)` 确认，`suiteDetail(runId)` 查详情，`stopSuite(runId,hostId)` 请求停止。新请求用新 UUID。同草稿修改后推进 `inputRev` 重新预览。环境绑定提供规范程序、工程和数字端口。UI 应校验响应仍对应当前草稿。临时集合无需入库，固定修订引用在更新时显式改副本。
+用 `previewSuite({requestId,draftId,inputRev,suite,environment,stepEnvironments?,repeatOf?})` 预览，`startSuite(plan.confirmation)` 确认，`suiteDetail(runId)` 查详情，`stopSuite(runId,hostId)` 请求停止。新请求用新 UUID。同草稿修改后推进 `inputRev` 重新预览。UI 用 `resolveStepEnvironment(input, stepId)` 核对步骤环境和当前草稿。临时集合无需入库。稳定库来源修订、用例定义修订和执行器版本分别记录，更新时显式改副本。
 
-步骤 `requires` 仅引用已在前面的步骤，要求原判通过。可选 `followStepId` 要求续接紧邻前一步已核验实例，允许安全的断言失败。集合只保存业务参数和材料要求。当前仅支持一个本机环境，按序执行。新增同类检查从[编辑器用例登记](../../plugins/pink-editor/cases/catalog.mjs)或[构建字段](../../plugins/pink-build/README.md)开始。
+步骤 `requires` 仅引用已在前面的步骤，要求原判通过。可选 `followStepId` 要求续接紧邻前一步已核验实例，允许安全的断言失败。集合只保存业务参数和材料要求，按序执行。新增同类检查从[编辑器用例登记](../../plugins/pink-editor/cases/catalog.mjs)或[构建字段](../../plugins/pink-build/README.md)开始。

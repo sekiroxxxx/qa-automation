@@ -32,10 +32,11 @@ const executableName = "QA-Workbench";
 const bundleId = "com.pinktest.qa-workbench";
 const args = process.argv.slice(2);
 
+const integrated = args.length === 1 && args[0] === "--integrated";
 let notarize = false;
 let bundleNode;
 const requestedPlugins = [];
-for (let i = 0; i < args.length; i++) {
+for (let i = 0; !integrated && i < args.length; i++) {
   const arg = args[i];
   if (arg === "--notarize") {
     notarize = true;
@@ -70,7 +71,7 @@ for (let i = 0; i < args.length; i++) {
     bundleNode = value ? resolve(value) : process.execPath;
   } else {
     throw new Error(
-      "可用参数为 --notarize、--bundle-plugins <name[,name]>、--bundle-node [path]。",
+      "可单独使用 --integrated，或使用 --notarize、--bundle-plugins <name[,name]>、--bundle-node [path]。",
     );
   }
 }
@@ -320,17 +321,41 @@ async function stageBundledNode(nodeInput, runtimeDir) {
   };
 }
 
-const releaseRoot = join(root, "release");
-await mkdir(releaseRoot, { recursive: true });
-const scratch = await mkdtemp(join(releaseRoot, ".trial-"));
-try {
+async function prepare(scratch) {
   const source = join(scratch, "source");
   const workbench = join(source, "qa-workbench");
   const contract = join(source, "contracts", "automation");
   const commit = baseCommit();
-  const isBundled = bundlePlugins.includes("creator-build");
-  const trialGuide = isBundled ? "TRIAL-BUNDLED.md" : "TRIAL.md";
+  const createdAt = new Date().toISOString();
+  const buildId =
+    createdAt.replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z") +
+    "-" +
+    randomUUID().slice(0, 8);
 
+  const desktop = {
+    executable:
+      platform === "darwin"
+        ? `${productName}.app/Contents/MacOS/${executableName}`
+        : `${executableName}.exe`,
+    signing:
+      platform === "darwin"
+        ? notarize
+          ? "developer-id-notarized"
+          : "ad-hoc"
+        : "unsigned",
+  };
+  if (integrated) {
+    const { assembleRuntime } = await import("./stage-runtime.mjs");
+    const build = await assembleRuntime(source, scratch, {
+      ...desktop, buildId, baseCommit: commit,
+    });
+    return {
+      build, workbench, plugins: join(scratch, "plugins"),
+      runtimeDir: join(scratch, "runtime"), guide: join(root, "scripts/RUNTIME.md"),
+    };
+  }
+
+  const trialGuide = bundlePlugins.includes("creator-build") ? "TRIAL-BUNDLED.md" : "TRIAL.md";
   await copyInputs(contractRoot, contract, [
     "package.json",
     "package-lock.json",
@@ -351,12 +376,6 @@ try {
 
   const pkg = await readJson(join(workbench, "package.json"));
   const contractPkg = await readJson(join(contract, "package.json"));
-  const createdAt = new Date().toISOString();
-  const buildId =
-    createdAt.replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z") +
-    "-" +
-    randomUUID().slice(0, 8);
-
   const inputsSha256 = await treeDigest(source);
   const contractDist = join(contract, "dist");
   for (const directory of [contract, workbench]) {
@@ -398,24 +417,27 @@ try {
     arch,
     source: { baseCommit: commit, inputsSha256 },
     contractDistSha256: await treeDigest(contractDist),
-    executable:
-      platform === "darwin"
-        ? `${productName}.app/Contents/MacOS/${executableName}`
-        : `${executableName}.exe`,
-    signing:
-      platform === "darwin"
-        ? notarize
-          ? "developer-id-notarized"
-          : "ad-hoc"
-        : "unsigned",
+    ...desktop,
     ...(bundledPlugins.length > 0 && { bundledPlugins }),
     ...(bundledNode && { bundledNode }),
   };
 
   const app = join(scratch, "app");
   await stageTrialApplication(workbench, app, productName, build);
-  const appVersion = pkg.version.split(/[-+]/)[0];
+  return { build, workbench, plugins, runtimeDir, guide: join(workbench, trialGuide) };
+}
+
+const releaseRoot = join(root, "release");
+await mkdir(releaseRoot, { recursive: true });
+const scratch = await mkdtemp(join(releaseRoot, ".trial-"));
+try {
+  const { build, workbench, plugins, runtimeDir, guide } = await prepare(scratch);
+  const { buildId, bundledPlugins = [], bundledNode, version } = build;
+  const app = join(scratch, "app");
+  const appVersion = version.split(/[-+]/)[0];
   const electronZipDir = await findCachedElectronZipDir(build.electronVersion);
+  if (integrated && !electronZipDir)
+    throw Error("集成候选需要锁定版本的 Electron 缓存，请检查 QA_ELECTRON_ZIP_DIR。");
   if (electronZipDir) {
     const filename = `electron-v${build.electronVersion}-${platform}-${arch}.zip`;
     const checksums = await readJson(
@@ -426,6 +448,8 @@ try {
     )
       throw new Error("本地 Electron ZIP 与锁定版本的校验值不一致。");
   }
+  if (integrated && platform === "darwin")
+    execFileSync("/usr/bin/codesign", ["--verify", "--strict", join(runtimeDir, "node")]);
   const [assembled] = await packager({
     dir: app,
     out: join(scratch, "bundles"),
@@ -453,6 +477,8 @@ try {
           }
         : {
             identity: "-",
+            // The bundled Node is already signed and pinned by its byte digest.
+            ...(integrated && { ignore: (file) => file.endsWith("/Contents/Resources/runtime/node") }),
             identityValidation: false,
             preAutoEntitlements: false,
             continueOnError: false,
@@ -473,10 +499,10 @@ try {
         : [];
   const name = [
     executableName,
-    pkg.version,
+    version,
     platform,
     arch,
-    ...bundleSuffix,
+    ...(integrated ? ["integrated"] : bundleSuffix),
     buildId,
   ].join("-");
   const delivery = join(scratch, name);
@@ -499,7 +525,16 @@ try {
       },
     );
   }
-  await cp(join(workbench, trialGuide), join(delivery, "使用说明.md"));
+  if (integrated) {
+    const resources = platform === "darwin"
+      ? join(delivery, productName + ".app", "Contents", "Resources")
+      : join(delivery, "resources");
+    const { verifyRuntimeFiles } = await import("./verify-runtime.mjs");
+    const checked = await verifyRuntimeFiles(resources);
+    if (checked.buildId !== buildId) throw Error("封装后构建号变化");
+    await cp(join(root, "TRIAL-BUNDLED.md"), join(delivery, "Creator使用说明.md"));
+  }
+  await cp(guide, join(delivery, "使用说明.md"));
   await writeFile(
     join(delivery, "build-info.json"),
     JSON.stringify(build, null, 2) + "\n",

@@ -253,6 +253,7 @@ export function createPlugin(context, { sessions, prepare = observeCases, prepar
                     : settlement?.retained || settlement?.status === 'closed' ? session.status()
                     : canClose ? await sessions.closeCurrent() : await sessions.release(unsafe, audit);
                 if (session && status) task.actualTarget = { ...task.actualTarget, ...actualTarget(status) };
+                if (canClose && status?.closeReport) task.actualTarget.closeReport = status.closeReport;
                 if (settlement) Object.assign(task.actualTarget, { retention: settlement,
                     cleanupState: settlement.retained ? 'retained' : status?.state,
                     ...(settlement.sessionRef && { sessionRef: settlement.sessionRef }) });
@@ -262,6 +263,7 @@ export function createPlugin(context, { sessions, prepare = observeCases, prepar
             task.lifecycle = 'unknown';
             task.outcome = 'unknown';
             task.phase = { id: 'cleanup-unknown', label: '会话收尾待确认' };
+            if (error.closeReport) (task.actualTarget ??= {}).closeReport = error.closeReport;
             task.errors.push(error.message);
         }
         const issues = sessions.lifecycle?.snapshot().filter(row => row.reason && row.taskId === task.id);

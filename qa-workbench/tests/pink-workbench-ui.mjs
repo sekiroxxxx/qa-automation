@@ -1,6 +1,7 @@
 // Opt-in, isolated renderer check. Load the real HTML and both installed PinK
 // catalogs. Only preview reaches the actual host, never start or product UI.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { build } from "vite";
 import { chromium } from "playwright-core";
@@ -29,7 +30,7 @@ const root = resolve(import.meta.dirname, "..");
 const load = async (name) =>
   JSON.parse(await readFile(join(root, "examples", name + ".json"), "utf8"));
 
-async function fixture(t, inspectWorkspaces = false) {
+async function fixture(t, inspectWorkspaces = false, useFixturePaths = false) {
   const dir = await realpath(
     await mkdtemp(join(tmpdir(), "qa-pink-renderer-")),
   );
@@ -117,6 +118,7 @@ async function fixture(t, inspectWorkspaces = false) {
   });
   let state = emptyState();
   const inputs = [];
+  const plans = [];
   await page.exposeFunction(
     "saveOffline",
     (value) => (state = checkedState(value)),
@@ -124,6 +126,14 @@ async function fixture(t, inspectWorkspaces = false) {
   await page.exposeFunction("stateOffline", () => state);
   await page.exposeFunction("previewOffline", async (input) => {
     inputs.push(input);
+    if (useFixturePaths) {
+      // Only history and acceptance are mocked. Read each actual temporary
+      // project through the installed plugins without rewriting its targets.
+      const plan = await host.suites.preview({ ...input, repeatOf: undefined });
+      plan.input.repeatOf = input.repeatOf;
+      plans.push(plan);
+      return plan;
+    }
     const plan = await host.suites.preview({
       ...input,
       environment: { ...input.environment, executable, projectPath: project },
@@ -358,6 +368,7 @@ async function fixture(t, inspectWorkspaces = false) {
     page,
     host,
     inputs,
+    plans,
     errors,
     dir,
     catalog: host.catalog(),
@@ -585,6 +596,7 @@ test(
     await click("保存环境");
     await p.evaluate(() => delete localStorage.noPlugins);
     await click("刷新目录");
+    await p.getByRole("checkbox", { name: /层级选区与属性同步/ }).check();
     const prep = p.getByText("场景与节点准备", { exact: true });
     await prep.waitFor();
     const note = p.getByText(/打开 assets\/selfcheck.scene/);
@@ -972,6 +984,7 @@ test(
       await dashboard.fill("/QA/Test Dashboard.app");
       await button("PinK 编辑器").focus();
       await p.keyboard.press("Enter");
+      await p.getByRole("checkbox", { name: /层级选区与属性同步/ }).check();
       await visible("Main Camera");
       await p.locator(".ps-env").click();
       await click("选择程序");
@@ -1244,10 +1257,8 @@ test(
       await shot("readonly");
       await p.evaluate(() => (window.extraCase = true));
       await click("PinK 编辑器");
-      const boxes = p.locator(".ps-case input[type=checkbox]");
-      await boxes.nth(1).waitFor();
-      await boxes.first().uncheck();
-      await boxes.nth(1).check();
+      await p.getByRole("checkbox", { name: /层级选区与属性同步/ }).uncheck();
+      await p.getByRole("checkbox", { name: /另一个场景用例/ }).check();
       const extra = (await download()).steps[0];
       assert.equal(extra.collection.cases[0].caseId, "editor.other");
       assert.equal(extra.materialIds, undefined);
@@ -1299,9 +1310,535 @@ async function historyView(page, name) {
   });
 }
 
+// These checks use the shipped renderer, catalog and preview. Fake files in a
+// temporary folder stand in for the installation. No host start is exposed.
+async function bindingFixture(t) {
+  const ctx = await fixture(t, false, true);
+  const { page: p, dir, plans, errors } = ctx;
+  const button = (name) => p.getByRole("button", { name, exact: true });
+  const click = (name) => button(name).click();
+  const visible = (text) =>
+    p.getByText(text, { exact: false }).first().waitFor();
+  const upload = async (name, value) => {
+    const waiting = p.waitForEvent("filechooser");
+    await click(name);
+    await (
+      await waiting
+    ).setFiles({
+      name: "exchange.json",
+      mimeType: "application/json",
+      buffer: Buffer.from(JSON.stringify(value)),
+    });
+  };
+  const download = async (control) => {
+    const waiting = p.waitForEvent("download", { timeout: 7000 });
+    await control.click();
+    return JSON.parse(await readFile(await (await waiting).path(), "utf8"));
+  };
+  const preview = async () => {
+    await click("预览整轮");
+    await button("确认并执行").waitFor();
+    assert.ok(await button("确认并执行").isEnabled());
+    return plans.at(-1);
+  };
+  const configure = async (project, port, single, materials = "") => {
+    if (single) await click("步骤环境");
+    else await p.locator(".ps-env").click();
+    await p.getByLabel("PinK 程序").fill(join(dir, "PinK.exe"));
+    await p.getByLabel("测试工程").fill(project);
+    await p.getByLabel("调试端口").fill(String(port));
+    await p.getByLabel("构建材料清单").fill(materials);
+    await click("保存环境");
+  };
+  await visible("Creator 测试");
+  t.after(() => assert.deepEqual(errors, []));
+  return {
+    ...ctx,
+    p,
+    visible,
+    configure,
+    click,
+    button,
+    preview,
+    upload,
+    download,
+  };
+}
+
+test(
+  "PinK step bindings · independent projects, frozen preview and local replay",
+  { timeout: 60000 },
+  async (t) => {
+    const {
+      p,
+      dir,
+      visible,
+      configure,
+      click,
+      button,
+      preview,
+      upload,
+      download,
+      inputs,
+    } = await bindingFixture(t);
+    const hashes = new Map();
+    const alpha = join(dir, "工程甲"),
+      beta = join(dir, "工程乙");
+    for (const [project, y] of [
+      [alpha, 10],
+      [beta, 27],
+    ]) {
+      await cp(join(dir, "Sample QA"), project, { recursive: true });
+      const file = join(project, "assets/selfcheck.scene");
+      const scene = JSON.parse(await readFile(file, "utf8"));
+      Object.assign(scene.find((n) => n._name === "Main Camera")._lpos, {
+        y,
+        z: 83,
+      });
+      await writeFile(file, JSON.stringify(scene));
+      hashes.set(
+        project,
+        createHash("sha256")
+          .update(await readFile(file))
+          .digest("hex"),
+      );
+    }
+    for (const file of [
+      "duplicate-name-selection.scene",
+      "duplicate-name-selection.scene.meta",
+    ])
+      await cp(
+        join(
+          root,
+          "../plugins/pink-editor/cases/duplicate-name-selection/fixtures",
+          file,
+        ),
+        join(alpha, "assets", file),
+      );
+    if (process.env.PINK_UI_PROOF) {
+      for (const [name, project] of [
+        ["alpha", alpha],
+        ["beta", beta],
+      ])
+        await cp(project, join(process.env.PINK_UI_PROOF, name), {
+          recursive: true,
+        });
+    }
+    await click("PinK 编辑器");
+    const selection = p.getByRole("checkbox", { name: /层级选区与属性同步/ });
+    const pair = p.getByRole("checkbox", { name: /同名节点切换与位置归属/ });
+    assert.ok(!(await selection.isChecked()) && !(await pair.isChecked()));
+    await configure(alpha, 9341, true);
+    await pair.check();
+    await historyView(p, "new-case");
+    const pairPlan = await preview();
+    assert.equal(
+      pairPlan.steps[0].request.collection.cases[0].caseId,
+      "editor.duplicate-name-selection",
+    );
+    assert.equal(
+      pairPlan.steps[0].preview.expectedItems[0].verification.checks.length,
+      9,
+    );
+    await historyView(p, "new-case-plan");
+    await click("返回调整");
+    await pair.uncheck();
+    await selection.check();
+    await click("加入测试集合");
+    assert.equal(await p.locator(".ps-add").count(), 2);
+    assert.ok((await selection.isChecked()) && !(await pair.isChecked()));
+    await click("复制步骤");
+    const original = await preview();
+    const [a, b] = original.input.suite.steps.map((s) => s.stepId);
+    assert.notEqual(a, b);
+    for (const id of [a, b])
+      assert.equal(original.input.stepEnvironments[id].projectPath, alpha);
+    await click("返回调整");
+    await configure(beta, 9342, true);
+    const check = async (ids) => {
+      const plan = await preview();
+      assert.deepEqual(
+        plan.input.suite.steps.map((s) => s.stepId),
+        ids,
+      );
+      for (const [index, id] of ids.entries()) {
+        const { request, preview } = plan.steps[index];
+        const project = id === a ? alpha : beta;
+        assert.equal(request.target.projectPath, project);
+        assert.equal(request.target.port, id === a ? 9341 : 9342);
+        assert.equal(
+          preview.expectedItems[0].verification.checks.find(
+            (c) => c.id === "step-2.position-y",
+          ).expected,
+          id === a ? 10 : 27,
+        );
+        const hash = preview.materials.find(
+          (m) => m.id === "assets/selfcheck.scene",
+        ).sha256;
+        assert.equal(hash, hashes.get(project));
+        const step = p.locator(".ps-plan-step").nth(index);
+        assert.ok(
+          (await step.locator(".ps-target").innerText()).includes(project),
+        );
+        assert.ok((await step.textContent()).includes(hash));
+      }
+      if (process.env.PINK_UI_PROOF)
+        await writeFile(
+          join(
+            process.env.PINK_UI_PROOF,
+            "order-" + (ids[0] === a ? "ab" : "ba") + ".json",
+          ),
+          JSON.stringify(plan, null, 2),
+        );
+    };
+    await check([a, b]);
+    await click("返回调整");
+    const follow = p.getByLabel("续接上一步实例");
+    await follow.check();
+    await click("预览整轮");
+    await visible("无法续接");
+    const failure = p.locator(".ps-feedback");
+    assert.match(await failure.innerText(), /第 2 步.*无法续接第 1 步/);
+    const reason = await failure.getAttribute("title");
+    assert.ok(reason.includes(b) && reason.includes(a));
+    assert.equal(await button("确认并执行").count(), 0);
+    await historyView(p, "cross-project-rejected");
+    await follow.uncheck();
+    await click("上移");
+    await check([b, a]);
+    await historyView(p, "reordered");
+    await click("返回调整");
+    await click("保存集合");
+    await click("保存修订 1");
+    await visible("已保存「");
+    await p.reload();
+    await click("测试集合");
+    await check([b, a]);
+    await click("返回调整");
+    const portable = suiteSchema.parse(await download(button("导出集合")));
+    assert.ok(!JSON.stringify(portable).includes(dir));
+    await click("新建集合");
+    await click("打开集合");
+    await p.locator("dialog .ps-open").click();
+    await check([b, a]);
+    // Only the isolated page handles this click. The report is synthetic.
+    await click("确认并执行");
+    await button("停止整轮").waitFor();
+    await p.evaluate(() => window.finishOffline());
+    await button("创建复验").waitFor();
+    assert.ok(
+      (
+        await p.locator(".ps-plan-step .ps-target").first().innerText()
+      ).includes(beta),
+    );
+    const repeat = async () => {
+      await click("创建复验");
+      await p.locator("dialog .ps-choice input").first().check();
+      await click("生成复验草稿（1 步）");
+    };
+    await repeat();
+    await visible("复验草稿");
+    assert.equal((await preview()).steps[0].request.target.projectPath, beta);
+    assert.deepEqual(Object.keys(inputs.at(-1).stepEnvironments), [b]);
+    assert.ok(inputs.at(-1).repeatOf);
+    await click("返回调整");
+    await configure(alpha, 9341, true);
+    await preview();
+    await visible("本机绑定变化");
+    await click("返回调整");
+    await click("返回主草稿");
+    await click("移除步骤");
+    const remaining = await preview();
+    assert.deepEqual(Object.keys(remaining.input.stepEnvironments), [a]);
+    await click("返回调整");
+    await upload("导入集合", portable);
+    await click("替换草稿");
+    await visible("使用默认环境");
+    await click("预览整轮");
+    await p.getByLabel("测试工程").waitFor();
+    assert.equal(await p.getByLabel("测试工程").inputValue(), "");
+    await click("取消");
+    await configure(alpha, 9341, false, join(alpha, "build.json"));
+    assert.equal((await preview()).input.stepEnvironments, undefined);
+    await click("返回调整");
+    await configure(beta, 9342, true);
+    const mixed = await preview();
+    assert.equal(mixed.input.stepEnvironments[b].materialsPath, undefined);
+    assert.equal(
+      mixed.input.environment.materialsPath,
+      join(alpha, "build.json"),
+    );
+    assert.deepEqual(
+      mixed.steps.map((s) => s.request.target.projectPath),
+      [beta, alpha],
+    );
+    await p.evaluate(() => {
+      const run = window.qa.previewSuite;
+      window.qa.previewSuite = async (input) => {
+        const result = await run(input);
+        window.qa.previewSuite = run;
+        delete result.input.stepEnvironments;
+        return result;
+      };
+    });
+    await click("返回调整");
+    await click("预览整轮");
+    await visible("预览与草稿不一致");
+    assert.equal(await button("确认并执行").count(), 0);
+    await click("PinK 运行记录");
+    await repeat();
+    await click("替换复验草稿");
+    await visible("需重新绑定");
+    await click("预览整轮");
+    assert.equal(await p.getByLabel("测试工程").inputValue(), "");
+    await click("改用默认环境");
+    assert.equal((await preview()).input.stepEnvironments, undefined);
+    assert.equal(await p.evaluate(() => window.starts.length), 1);
+  },
+);
+
+test(
+  "PinK step bindings · v1, stable branching, single-case exchange and isolated differences",
+  { timeout: 60000 },
+  async (t) => {
+    const {
+      p,
+      dir,
+      click,
+      button,
+      visible,
+      upload,
+      download,
+      preview,
+      configure,
+    } = await bindingFixture(t);
+    const project = join(dir, "Sample QA");
+    const saved = () =>
+      p.evaluate(
+        async () => (await window.stateOffline()).automationCollections,
+      );
+    const library = () =>
+      p.getByRole("button", { name: /^稳定用例库/ }).click();
+    const file = (title, n) =>
+      download(button("导出单条用例 " + title + " 修订 " + n));
+    const old = await load("pink-editor-only");
+    const sample = await load("pink-suite");
+    await seedEditorDraft(p, old);
+    await p.reload();
+    await click("PinK 编辑器");
+    await visible("场景与节点准备");
+    assert.deepEqual(await download(button("导出集合")), old);
+    await configure(project, 9350, false);
+    await click("测试集合");
+    await click("添加PinK 编辑器步骤");
+    await visible("同名节点切换与位置归属");
+    assert.equal(await p.locator(".ps-case input:checked").count(), 0);
+    await click("移除步骤");
+    await upload("导入集合", sample);
+    await visible("场景与节点准备");
+    const initial = await preview();
+    assert.deepEqual(initial.input.suite, sample);
+    assert.equal(initial.input.stepEnvironments, undefined);
+    assert.equal(initial.steps[1].preview.plannedSubmissions, 1);
+    assert.equal(initial.steps[1].request.suite.followStepId, "editor");
+    await click("确认并执行");
+    await button("停止整轮").waitFor();
+    await p.evaluate(() => window.finishOffline());
+    await button("创建复验").waitFor();
+    // A step originally on the default now has its own local target.
+    await click("测试集合");
+    await configure(project, 9351, true);
+    await click("PinK 运行记录");
+    await click("创建复验");
+    await p.locator("dialog .ps-choice input").first().check();
+    await click("生成复验草稿（1 步）");
+    assert.equal((await preview()).steps[0].request.target.port, 9351);
+    await visible("本机绑定变化");
+    await click("返回调整");
+    await click("步骤环境");
+    await click("改用默认环境");
+    await library();
+    await click("另存为稳定用例");
+    await click("变更材料要求");
+    await click("解除额外要求");
+    const repeated = await preview();
+    const before = initial.input.suite.steps[0],
+      after = repeated.input.suite.steps[0];
+    assert.deepEqual(after.collection, before.collection);
+    assert.equal(after.source.revision, 1);
+    assert.equal(after.materialIds, undefined);
+    assert.deepEqual(
+      initial.steps[0].preview.materials,
+      repeated.steps[0].preview.materials,
+    );
+    const diff = await p.locator(".ps-plan > .ps-note.warn").innerText();
+    assert.match(diff, /稳定用例来源 无 → .+r1/);
+    assert.match(diff, /额外材料要求 assets\/selfcheck.scene.* → 无/);
+    assert.match(diff, /未选入.*Web Desktop/);
+    await historyView(p, "repeat-changes");
+    await click("返回调整");
+    await library();
+    await p.getByLabel("用例名称").fill("独立修改");
+    await click("保存为修订 2");
+    const [one, two] = await saved();
+    assert.equal(two.stable.parentRevision, 1);
+    await library();
+    await p
+      .locator(".ps-library-item .ps-open")
+      .filter({ hasText: one.collection.title })
+      .click();
+    await click("应用到当前步骤");
+    await library();
+    await click("保存为修订 3");
+    const [r1, r2, r3] = await saved();
+    assert.deepEqual([r1, r2], [one, two]);
+    assert.equal(r3.stable.familyId, one.stable.familyId);
+    assert.equal(r3.stable.revision, 3);
+    assert.equal(r3.stable.parentRevision, 1);
+    assert.deepEqual(r3.target, r1.target);
+    assert.notDeepEqual(r3.target, r2.target);
+    await library();
+    await p.setViewportSize({ width: 960, height: 680 });
+    await historyView(p, "stable-branch");
+    assert.ok(
+      await p
+        .locator("dialog .dialog-body")
+        .evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+    );
+    const portable = await file(one.collection.title, 1);
+    assert.deepEqual(portable.collection.cases[0].parameters, {});
+    assert.deepEqual(portable.materialIds, before.materialIds);
+    assert.deepEqual(Object.keys(portable).sort(), [
+      "collection",
+      "kind",
+      "materialIds",
+      "schemaVersion",
+    ]);
+    const loadCase = (value) => upload("导入单条用例", value);
+    await loadCase(portable);
+    await visible("当前步骤未改变");
+    const imported = (await saved()).at(-1);
+    assert.equal(imported.stable.revision, 1);
+    assert.notEqual(imported.stable.familyId, one.stable.familyId);
+    assert.notEqual(imported.collection.id, one.collection.id);
+    assert.notEqual(
+      imported.collection.cases[0].instanceId,
+      one.collection.cases[0].instanceId,
+    );
+    assert.deepEqual(imported.target.materialIds, before.materialIds);
+    assert.deepEqual(imported.collection.cases[0].parameters, {});
+    const reject = async (raw, reason) => {
+      const original = await saved();
+      await loadCase(raw);
+      await p
+        .locator("dialog [role=alert]")
+        .filter({ hasText: reason })
+        .waitFor();
+      assert.deepEqual(await saved(), original);
+    };
+    await reject(
+      {
+        ...portable,
+        followStepId: "editor",
+        requires: ["editor"],
+        confirmation: {},
+      },
+      "单条用例文件",
+    );
+    for (const [key, value, issue] of [
+      ["caseId", "missing", "缺少用例"],
+      ["caseRevision", "999", "修订不对应"],
+      ["parameters", { middleExpectedY: "999" }, "参数与当前用例定义不符"],
+      ["parameters", { path: "C:\\QA\\case.json" }, "本机路径"],
+    ]) {
+      const invalid = structuredClone(portable);
+      invalid.collection.cases[0][key] = value;
+      await reject(invalid, issue);
+    }
+    await reject(
+      { ...portable, collection: { ...portable.collection, revision: "999" } },
+      "链路修订不一致",
+    );
+    for (const path of [
+      "/tmp/local.json",
+      "\\QA\\sample",
+      "file:/Users/qa/sample",
+      "file:C:/QA/sample",
+    ])
+      await reject({ ...portable, materialIds: [path] }, "本机路径");
+    await click("关闭弹窗");
+    assert.equal(
+      (await download(button("导出集合"))).steps[0].source.revision,
+      3,
+    );
+    await click("返回主草稿");
+    await click("步骤环境");
+    await click("改用默认环境");
+    assert.deepEqual(await download(button("导出集合")), sample);
+    await p.locator(".ps-sidebar .ps-item").nth(1).click();
+    await library();
+    assert.equal(await p.locator("dialog .ps-library-item").count(), 0);
+    await reject(portable, "对应业务");
+    await click("另存为稳定用例");
+    await library();
+    const web = await file(sample.steps[1].collection.title, 1);
+    assert.deepEqual(web.options, sample.steps[1].options);
+    assert.equal(web.collection.groups[0].members[0].parameters.value, false);
+    assert.ok(
+      !(
+        "stepId" in web ||
+        "followStepId" in web ||
+        "requires" in web ||
+        "source" in web
+      ),
+    );
+    assert.ok(!JSON.stringify(web).includes(dir));
+    const other = structuredClone(web);
+    other.collection.id = one.collection.id;
+    other.options.mode = "configuration";
+    await loadCase(other);
+    await visible("当前步骤未改变");
+    const build = (await saved()).at(-1);
+    assert.equal(build.target.options.mode, "configuration");
+    assert.deepEqual(build.target.options.platforms, ["web-desktop"]);
+    assert.notEqual(build.collection.id, one.collection.id);
+    assert.notEqual(
+      build.collection.groups[0].groupId,
+      web.collection.groups[0].groupId,
+    );
+    assert.equal(build.collection.groups[0].members[0].parameters.value, false);
+    assert.deepEqual((await saved()).slice(0, 3), [one, two, r3]);
+    const refs = structuredClone(web);
+    refs.collection.title = "材料和场景";
+    const members = refs.collection.groups[0].members;
+    members[0].caseId = "field.buildPath";
+    members[0].parameters.value = { $material: "buildOutput" };
+    members[1].caseId = "field.startScene";
+    members[1].parameters.value = { $scene: "primary" };
+    await loadCase(refs);
+    await visible("已导入「材料和场景」");
+    const exchanged = await file(refs.collection.title, 1);
+    assert.deepEqual(
+      exchanged.collection.groups[0].members.map((m) => m.parameters),
+      members.map((m) => m.parameters),
+    );
+    await reject(
+      { ...web, options: { ...web.options, platforms: ["missing"] } },
+      "支持的平台",
+    );
+    await p.locator("dialog .ps-open").filter({ hasText: "导入 1" }).click();
+    await click("应用到当前步骤");
+    const applied = await preview();
+    assert.equal(applied.steps[1].preview.plannedSubmissions, 0);
+    assert.equal(applied.steps[1].request.suite.followStepId, "editor");
+    assert.equal(await p.evaluate(() => window.starts.length), 1);
+  },
+);
+
 async function previewHistoryEditor(p) {
   const click = (name) => p.getByRole("button", { name, exact: true }).click();
   await click("PinK 编辑器");
+  await p.getByRole("checkbox", { name: /层级选区与属性同步/ }).check();
   await p.locator(".ps-env").click();
   await click("选择程序");
   await p.getByLabel("测试工程").fill("/QA/Sample QA");
@@ -1800,6 +2337,7 @@ test("PinK suite · stop during observation errors and settle a refused start", 
     return inputs.at(-1).requestId;
   };
   await click("PinK 编辑器");
+  await p.getByRole("checkbox", { name: /层级选区与属性同步/ }).check();
   await p.locator(".ps-env").click();
   await click("选择程序");
   await p.getByLabel("测试工程").fill("/QA/Sample QA");

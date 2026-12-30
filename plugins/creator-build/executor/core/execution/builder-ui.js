@@ -614,7 +614,7 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
                 });
             }
         }
-        const artifactCheck = checkBuildArtifact(identity.projectPath, receipt, prepared.artifacts, verification);
+        const artifactCheck = checkBuildArtifact(identity.projectPath, receipt, prepared.artifacts, verification, submissionReceipt);
         const checks = evaluateChecks(verification, receipt, artifactCheck, evidence);
         const failure = requiredFailure(verification, checks);
         let reason;

@@ -12,6 +12,7 @@ import { readJsonFile, writeJson } from '../shared/json.mjs';
 import { submissionJournal } from '../executor/storage/submissions.mjs';
 import digest from '../executor/core/content-digest.js';
 import dispatch from '../executor/core/execution/dispatch-order.js';
+import verificationRules from '../executor/core/evidence/artifact-verification.js';
 import { caseTasks } from '../executor/core/execution/build-receipts.js';
 import { createCaseExecution, prepareCases } from '../executor/index.mjs';
 import { verifyLive } from '../executor/application/task-uses.mjs';
@@ -59,7 +60,8 @@ const safeExecution = report => !report.detachOnly && !report.preserveWindow && 
 
 // The executor resolves generated steps and evaluates the platform rules.
 // A CLI success must include one passing result for every required check.
-function completeCase(row) {
+function completeCase(raw) {
+    const row = reconcileMd5Result(raw);
     const plan = row.verification?.checks;
     if (row.outcome !== 'passed' || row.configuration?.fieldIssues?.length ||
         !plan?.some(check => check.required && check.id === 'native-build') ||
@@ -80,6 +82,24 @@ function completeCase(row) {
             new Set(tasks.map(task => task.id)).size === tasks.length;
     });
 }
+
+function reconcileMd5Result(row) {
+    const id = verificationRules.webDesktopMd5Id;
+    if (!row.verification?.checks?.some(check => check.id === id)) return row;
+    const verified = verificationRules.evaluateReportedChecks(row.verification, row);
+    const result = verified.find(check => check.id === id);
+    const view = { ...row, checks: [...(row.checks ?? []).filter(check => check.id !== id), result] };
+    // Match the workbench's group verdict without changing native or session evidence.
+    if (row.outcome === 'passed' && result.status !== 'passed') {
+        const failure = verificationRules.requiredFailure(row.verification, verified);
+        if (failure) {
+            view.outcome = failure.status === 'failed' ? 'failed' : 'unknown';
+            view.reason = failure.reason || failure.title + '与预期不符';
+        }
+    }
+    return view;
+}
+
 const readCases = file => readJsonFile(file);
 
 async function assertNewCaseFile(file) {
@@ -199,6 +219,8 @@ async function main() {
         if (preparation) report.preparation = preparation;
         if (evidenceDirectory) report.evidenceDirectory = evidenceDirectory;
         if (session) {
+            // Keep the result before cleanup even when the overall command fails.
+            if (cleanup === 'close') report.operationStatus = report.status;
             try {
                 if (cleanup === 'close') report.session = await sessions.closeCurrent();
                 else if (cleanup === 'handoff') report.session = await sessions.handoff() ?? session.status();
@@ -210,6 +232,11 @@ async function main() {
                 }
             } catch (error) {
                 report.session = session.status();
+                if (cleanup === 'close') {
+                    // A late detach callback may replace the live session's reason.
+                    report.session = { ...report.session, reason: error.message,
+                        ...(error.closeReport && { closeReport: error.closeReport }) };
+                }
                 report.sessionError = error.message;
                 report.status = 'failed';
             }
@@ -231,6 +258,9 @@ async function main() {
     if (issues.length) report.lifecycle = issues;
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
+    if (report.execution?.cases) {
+        report.execution = { ...report.execution, cases: report.execution.cases.map(reconcileMd5Result) };
+    }
     console.log(JSON.stringify(report, null, 2));
     process.exitCode = report.status === 'passed' ? 0 : ['partial', 'stopped'].includes(report.status) ? 2 : 1;
 }

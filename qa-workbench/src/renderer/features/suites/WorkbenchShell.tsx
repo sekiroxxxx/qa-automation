@@ -15,7 +15,9 @@ import {
   newDraft,
   problem,
   storageKey,
+  withOverride,
   type Draft,
+  type Environment,
   type Step,
 } from "./model";
 
@@ -85,23 +87,24 @@ export function WorkbenchShell({
     if (error) fail(error);
     else navigate("repeat");
   }
-  function join(step: Step) {
+  function join(step: Step, environment?: Environment) {
     try {
       const key = storageKey("suite");
       const value = readStoredDraft(key);
       const draft = value ? draftSchema.parse(value) : newDraft();
       const next = appendStep(draft.suite, step);
+      const addedId = next.steps.at(-1)!.stepId;
       const saved = readStoredDraft("pink-suite.library.v1");
       const failure = writeStoredDraft(
         key,
-        edited(draft, next, Array.isArray(saved) ? saved : []),
+        edited(
+          withOverride(draft, addedId, environment),
+          next,
+          Array.isArray(saved) ? saved : [],
+        ),
       );
       if (failure) throw Error(failure);
-      writeStoredDraft(
-        "view:" + key + ".step",
-        next.steps.at(-1)!.stepId,
-        false,
-      );
+      writeStoredDraft("view:" + key + ".step", addedId, false);
       navigate("suite");
     } catch (e) {
       fail(problem(e));

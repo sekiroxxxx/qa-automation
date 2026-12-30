@@ -16,6 +16,24 @@ const creator2Entries = new Map([
     ['wechatgame-subcontext', subcontextEntry], ['bytedance-subcontext', subcontextEntry],
 ]);
 const agcEntry = { file: 'proj/settings.gradle', title: 'AGC Gradle 工程配置' };
+const webDesktopMd5Id = 'artifact.web-desktop-md5';
+const webDesktopMd5Title = 'Web Desktop 入口 MD5 核验或不适用依据';
+const webDesktopEntryScript = /^index(?:\.([0-9a-f]{5}))?\.js$/;
+
+function supportsWebDesktopMd5(version, platformId) {
+    return platformId === 'web-desktop' && (version === '3.8.7' || version === '3.8.8');
+}
+
+function webDesktopMd5Scope({ templateBefore, templateAfter, debugAdmission, debugTerminal }) {
+    const debugConfirmed = typeof debugTerminal === 'boolean' && debugAdmission === debugTerminal;
+    if (debugConfirmed && debugTerminal) return { applicable: false, reason: '本任务的原生入队与终态均为调试构建' };
+    if (templateBefore === templateAfter && ['index.ejs', 'index.html'].includes(templateAfter))
+        return { applicable: false, reason: '提交前和终态均存在项目替换入口 build-templates/web-desktop/' + templateAfter };
+    if (templateBefore !== 'default' || templateAfter !== 'default')
+        return { reason: '无法确认提交前后均使用默认 Web Desktop 模板' };
+    if (!debugConfirmed) return { reason: '缺少一致的本任务调试模式证据' };
+    return { applicable: true };
+}
 
 function artifactEntry(version, platform) {
     if (['web-desktop', 'web-mobile'].includes(platform)) return { file: 'index.html', title: 'Web 入口 index.html' };
@@ -66,7 +84,14 @@ function verificationFor(version, { platform: { platformId }, steps }) {
             values.delete(field);
         } else uncovered.push(title + '（未指定独立预期）');
     }
-    if (version === '3.8.4' && platformId === 'web-desktop') {
+    if (supportsWebDesktopMd5(version, platformId)) {
+        const target = values.get('md5');
+        if (typeof target === 'boolean') {
+            checks.push({ id: webDesktopMd5Id, title: webDesktopMd5Title, required: true, expected: target });
+            uncovered.push('非默认模板、调试构建，以及入口脚本和引用以外的 Web 内容与缓存行为');
+            values.delete('md5');
+        } else uncovered.push(webDesktopMd5Title + '（未指定独立预期）');
+    } else if (version === '3.8.4' && platformId === 'web-desktop') {
         compare('name', 'artifact.title', 'index.html 唯一标题', name => 'Cocos Creator | ' + name);
     } else if (entry?.file === 'proj/gradle.properties') {
         compare('packages.android.packageName', 'artifact.package', 'Gradle APPLICATION_ID');
@@ -97,8 +122,26 @@ function gradleValue(text, key) {
     return match[1];
 }
 
+function webDesktopImport(html) {
+    // The two installed templates place one active bootstrap at the end
+    // of the body. Reject text and inert containers outside that layout.
+    const source = html.replace(/<!--[\s\S]*?-->|<title>[^<]*<\/title\s*>/gi, '');
+    const inactive = /<(?:template|textarea|title|style|noscript|xmp|iframe|noembed|noframes|plaintext)\b/i;
+    const document = !inactive.test(source) &&
+        source.match(/^\s*<!doctype html>\s*<html>\s*<head>([\s\S]*?)<\/head>\s*<body>([\s\S]*?)<\/body>\s*<\/html>\s*$/i);
+    const body = document && !/<script\b/i.test(document[1]) && document[2].trimEnd();
+    const scripts = [...(body || '').matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)]
+        .filter(([, , body]) => body.trim());
+    const [bootstrap] = scripts;
+    const match = scripts.length === 1 && bootstrap.index + bootstrap[0].length === body.length && !bootstrap[1].trim() &&
+        bootstrap[2].trim().match(/^System\.import\((['"])\.\/([^'"]+)\1\)\.catch\(function\(err\) \{ console\.error\(err\); \}\);?$/);
+    if (!match || !webDesktopEntryScript.test(match[2])) throw new Error('未找到唯一的默认 Web Desktop 入口脚本引用');
+    return match[2];
+}
+
 function readContent(verification, text) {
     const readers = {
+        [webDesktopMd5Id]: () => webDesktopImport(text),
         'artifact.title': () => htmlTitle(text),
         'artifact.package': () => gradleValue(text, 'APPLICATION_ID'),
         'artifact.sdk': () => gradleValue(text, 'PROP_TARGET_SDK_VERSION'),
@@ -172,6 +215,31 @@ function fileResult(result, task, file) {
     return { ...result, status: 'passed', actual };
 }
 
+function webDesktopMd5Result(result, task, admission, primary, entry) {
+    if (primary?.status !== 'passed') return { ...result, status: 'unknown', reason: '未确认本任务的 index.html' };
+    const evidence = entry.webDesktopMd5;
+    const scope = evidence?.scope;
+    if (!scope || admission?.id !== task.id || admission.outputPath !== task.outputPath ||
+        scope.debugAdmission !== admission.artifactDebug || scope.debugTerminal !== task.artifactDebug)
+        return { ...result, status: 'failed', reason: '缺少本任务的入口 MD5 适用范围或原生回执' };
+    const { applicable, reason: scopeReason } = webDesktopMd5Scope(scope);
+    // This required result establishes either a content verdict or a proven
+    // exclusion. A missing read must not be mistaken for an exclusion.
+    if (applicable === false) return { ...result, status: 'passed', actual: '不适用（未核对入口脚本 MD5）', reason: scopeReason };
+    if (applicable !== true || !evidence.script)
+        return { ...result, status: 'failed', reason: scopeReason || evidence.reason || '缺少本任务的入口脚本核验证据' };
+    const references = entry.readings?.filter(({ id }) => id === webDesktopMd5Id) ?? [];
+    const name = references.length === 1 && references[0].actual;
+    const match = typeof name === 'string' && name.match(webDesktopEntryScript);
+    if (!match) return { ...result, status: 'failed', reason: '缺少唯一的入口脚本读数' };
+    const script = fileResult({ ...result, id: 'artifact.entry', expected: name }, task, evidence.script);
+    if (script.status !== 'passed') return { ...result, status: 'failed', reason: script.reason || '未确认本任务的入口脚本' };
+    const actual = match[1] !== undefined;
+    const reason = actual !== result.expected ? '入口脚本的指纹文件名与 MD5 缓存预期不符' :
+        actual && match[1] !== evidence.script.md5Prefix ? '入口脚本指纹与该文件内容不符' : undefined;
+    return { ...result, actual, status: reason ? 'failed' : 'passed', ...(reason && { reason }) };
+}
+
 function evaluateChecks(verification, task, entry, { configuration, submission } = {}) {
     let primary;
     return verification.checks.map(({ id, title, expected }) => {
@@ -189,6 +257,7 @@ function evaluateChecks(verification, task, entry, { configuration, submission }
             if (primary && entry?.status === 'passed') return { ...primary, ...result };
             return fileResult(result, task, primary ? entry?.output : entry);
         }
+        if (id === webDesktopMd5Id) return webDesktopMd5Result(result, task, submission?.receipt, primary, entry);
         const matches = entry?.readings?.filter(check => check.id === id) ?? [];
         if (matches.length !== 1 || primary?.status !== 'passed')
             return { ...result, status: 'unknown', reason: '缺少唯一且归属明确的产物读数' };
@@ -198,10 +267,24 @@ function evaluateChecks(verification, task, entry, { configuration, submission }
     });
 }
 
+function evaluateReportedChecks(verification, row) {
+    return evaluateChecks(verification, row.task, row.artifactCheck, row).map(check => {
+        if (check.id !== webDesktopMd5Id) return check;
+        const reports = row.checks?.filter(({ id }) => id === check.id) ?? [];
+        if (reports.length !== 1)
+            return { ...check, status: 'failed', reason: reports.length ? '入口 MD5 核验结果重复' : '未回报必需的入口 MD5 核验结果' };
+        if (check.status !== 'passed') return check;
+        const { status, expected, actual, reason } = reports[0];
+        if (status !== check.status || expected !== check.expected || actual !== check.actual || reason !== check.reason)
+            return { ...check, status: 'failed', reason: '入口 MD5 回报与本任务的核验证据不一致' };
+        return check;
+    });
+}
+
 function requiredFailure(verification, results) {
     const problems = results.filter((check, index) => verification.checks[index].required && check.status !== 'passed');
     return problems.find(check => check.status === 'failed') || problems[0];
 }
 
-module.exports = { creator2Entries, agcEntry, artifactEntry, verificationFor, readContent, evaluateChecks,
-    selectedFields, fieldReading, requiredFailure };
+module.exports = { creator2Entries, agcEntry, artifactEntry, verificationFor, readContent, evaluateChecks, evaluateReportedChecks,
+    selectedFields, fieldReading, requiredFailure, supportsWebDesktopMd5, webDesktopMd5Id, webDesktopEntryScript, webDesktopMd5Scope };

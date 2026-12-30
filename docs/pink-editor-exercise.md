@@ -1,6 +1,6 @@
-# 接手任务 · 层级选区与属性面板同步
+# 参考用例 · 层级选区与属性面板同步
 
-请从干净检出的仓库出发，独立新增一条 PinK 编辑器自动化用例。可以请 AI 协助。交付后，另一位 QA 应能只凭仓库和你的运行说明复现、定位失败并维护用例。
+仓库已登记 [`editor.selection-sync@1`](../plugins/pink-editor/cases/selection-sync/index.mjs)。下文保留业务目标和复验步骤。要开发另一条正式用例，请从[登记与装载](../plugins/pink-editor/README.md)开始。
 
 **要验证的行为**　在层级管理器中切换节点时，属性面板应跟随当前选区更新。即使最后切回第一步的节点，也要能发现中途面板仍显示上一节点的问题。
 
@@ -8,7 +8,7 @@
 
 ## 开始前
 
-按[环境指南](pink-editor-onboarding.md)准备独立工程副本，先完成[原示例](../examples/pink-editor/README.md)。保留原示例，给新用例单独的运行入口。可复用[场景与单选观察](../examples/pink-editor/selection.md)。仅做代码审查时可直接从仓库文件编写用例，单独列出尚未执行的检查。
+按[环境指南](pink-editor-onboarding.md)准备独立工程副本。正式预览和执行见[集合验收](pink-suite-acceptance.md)。可另读[场景与单选观察](../examples/pink-editor/selection.md)。仅做代码审查时单独列出尚未执行的检查。
 
 1. 使用[样本工程](../plugins/pink-build/fixtures/failure-continuation/project/)的独立副本。操作前从副本的 `assets/selfcheck.scene` 和同名 `.meta` 核实场景身份，独立记录两个节点的名称和本地位置 Y。保留预期来源，不能用当轮界面读数反推预期。
 2. 获准实机后，人工双击副本中的 `selfcheck.scene`，展开层级，单选主相机并显示属性检查器。让场景处于活动编辑组，退出预览，确认无未保存修改、无人同时操作。通过公开入口 `plugins/pink-build/dist/connectors/index.js` 的 `openPink` 仅接入已有实例，显式指定 `attachOnly: true`。核对目标并记录初始场景与选区。重要观察和输入前按[接入器约定](../plugins/pink-build/connectors/README.md#使用和收尾)重新核验身份。
@@ -22,4 +22,4 @@
 
 ## 交给下一位 QA
 
-提供新用例、从仓库根目录可执行的离线检查与正反例命令、需替换的本机参数、证据位置及判读说明。每轮单独记录任务与实例身份、场景依据、各步预期和实际、首个差异、恢复和使用权释放结果。区分断言失败、执行受阻与收尾未确认。只报告实际验证过的平台和范围。
+提供本例的复验记录、可复现的正反例命令、需替换的本机参数、证据位置及判读说明。每轮单独记录任务与实例身份、场景依据、各步预期和实际、首个差异、恢复和使用权释放结果。区分断言失败、执行受阻与收尾未确认。只报告实际验证过的平台和范围。

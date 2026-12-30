@@ -1,6 +1,6 @@
 # 验收与换人维护 · 层级选区与属性面板同步
 
-验收者从干净检出开始，只使用[环境指南](pink-editor-onboarding.md)、[接手任务](pink-editor-exercise.md)和交付物。先自行读取[场景](../plugins/pink-build/fixtures/failure-continuation/project/assets/selfcheck.scene)与[元数据](../plugins/pink-build/fixtures/failure-continuation/project/assets/selfcheck.scene.meta)，记下场景身份、两个节点的名称和本地位置 Y，再查看作者的报告。
+本表复核已登记的 [主相机与灯光用例](pink-editor-exercise.md)。验收者从干净检出开始，按[环境指南](pink-editor-onboarding.md)自行读取[场景](../plugins/pink-build/fixtures/failure-continuation/project/assets/selfcheck.scene)与[元数据](../plugins/pink-build/fixtures/failure-continuation/project/assets/selfcheck.scene.meta)，记下场景身份、两个节点的名称和本地位置 Y，再查看作者的报告。
 
 **仅供验收者对照**　基线 `b9254b7` 的场景 UUID 为 `67342b60-b0c8-43b6-a1d1-0a801a972819`。按主灯光、主相机、主灯光的顺序，本地位置 Y 应为 `0 → 10 → 0`，维护练习的 X 应为 `0 → -10 → 0`。验收时先从实际副本独立读取，初态不符先核查材料，不把这些常量当成程序的实际观察值。
 

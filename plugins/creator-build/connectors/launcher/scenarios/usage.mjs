@@ -157,7 +157,7 @@ async function fixture(t) {
       const current = sessions.get(this.base);
       const attempts = (probes.get(this.base) || 0) + 1;
       probes.set(this.base, attempts);
-      const value = vm.runInNewContext(command.params.expression, snapshot(current, attempts > 1));
+      const value = vm.runInNewContext(command.params.expression, snapshot(current, attempts > 1 && !state.reloading));
       events.push(['readiness', current.p.version, Boolean(value)]);
       queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', {
         data: JSON.stringify({ id: command.id, result: { result: { value } } }),
@@ -879,6 +879,89 @@ test('native quit does not confirm a reused PID', async t => {
   assert.equal(session.status().processState, 'unknown');
   assert.equal(session.status().state, 'disconnected');
   assert.equal(f.events.some(e => e[0] === 'stop-owned'), false);
+});
+
+test('close receipt distinguishes observation, last-turn refusal, delivery and actual exit', async t => {
+  const f = await fixture(t);
+  const session = await startCreator({ creatorPath: f.three.appPath, projectPath: f.project3 });
+  f.state.sceneDirty = true;
+  await assert.rejects(session.close({ requireSafe: true }), { closeIssued: false, outcome: 'blocked' });
+  assert.deepEqual(session.status().closeReport, {
+    phase: 'window', windowControl: 'executor', request: 'not-sent', exit: 'unconfirmed', reasons: ['modified'],
+  });
+  assert.match(session.status().reason, /未保存.*未发出/);
+  f.state.sceneDirty = false;
+  f.state.beforeNativeQuit = () => { f.state.modalVisible = true; };
+  await assert.rejects(session.close({ requireSafe: true }), { closeIssued: false });
+  assert.equal(session.status().closeReport.phase, 'dispatch');
+  assert.deepEqual(session.status().closeReport.reasons, ['modal-visible']);
+  assert.equal(f.events.some(e => e[0] === 'native-quit'), false);
+  f.state.modalVisible = false;
+  f.state.beforeNativeQuit = undefined;
+  f.state.nativeQuitPending = true;
+  await assert.rejects(session.close({ requireSafe: true, timeoutMs: 500 }), { closeIssued: true, outcome: 'unknown' });
+  assert.equal(session.status().closeReport.request, 'sent');
+  assert.equal(session.status().closeReport.exit, 'unconfirmed');
+  await assert.rejects(session.close({ requireSafe: true }), { closeIssued: true });
+  assert.equal(session.status().closeReport.phase, 'pending');
+  assert.equal(f.events.filter(e => e[0] === 'native-quit').length, 1);
+});
+
+test('close receipt reflects spontaneous exit during identity verification without claiming a retained window', async t => {
+  const f = await fixture(t);
+  const session = await startCreator({ creatorPath: f.three.appPath, projectPath: f.project3 });
+  const owned = machine.ownedProcess;
+  machine.ownedProcess = owner => {
+    const current = owned(owner);
+    f.processTable.splice(f.processTable.indexOf(current), 1);
+    machine.ownedProcess = owned;
+    return current;
+  };
+  await assert.rejects(session.close({ requireSafe: true }), { closeIssued: false, outcome: 'blocked' });
+  assert.equal(session.status().closeReport.exit, 'closed');
+  assert.match(session.status().reason, /未发出关闭请求.*已退出/);
+  assert.doesNotMatch(session.status().reason, /保留窗口/);
+  assert.equal(f.events.some(e => e[0] === 'native-quit'), false);
+});
+
+test('close receipt recognizes login while reconnecting and leaves the original process alone', async t => {
+  const f = await fixture(t);
+  const session = await startCreator({ creatorPath: f.three.appPath, projectPath: f.project3 });
+  await session.disconnect();
+  f.state.reloading = true;
+  f.state.loginRequired = true;
+  await assert.rejects(session.close({ requireSafe: true, timeoutMs: 1500 }), { closeIssued: false });
+  assert.deepEqual(session.status().closeReport.reasons, ['login']);
+  assert.equal(session.status().closeReport.request, 'not-sent');
+  assert.equal(await session.checkProcess(), 'running');
+  assert.equal(f.events.some(e => e[0] === 'native-quit'), false);
+});
+
+test('close receipt separates missing API, lost reply and confirmed process exit', async t => {
+  const f = await fixture(t);
+  f.state.missingQuit = true;
+  const session = await startCreator({ creatorPath: f.two.appPath, projectPath: f.project2 });
+  await assert.rejects(session.close({ requireSafe: true }), { closeIssued: false });
+  assert.deepEqual(session.status().closeReport.reasons, ['api-unavailable']);
+  await session.disconnect();
+  f.state.missingQuit = false;
+  f.state.loseQuitReply = true;
+  const result = await session.close({ requireSafe: true });
+  assert.deepEqual(result.closeReport, { phase: 'exit', request: 'unknown', exit: 'closed', reasons: [] });
+  assert.equal(result.state, 'closed');
+  assert.equal(f.events.filter(e => e[0] === 'native-quit').length, 1);
+});
+
+test('close receipt does not expose page errors or resend an uncertain request', async t => {
+  const f = await fixture(t);
+  const session = await startCreator({ creatorPath: f.three.appPath, projectPath: f.project3 });
+  f.state.onNativeQuit = () => { throw new Error('private page contents'); };
+  await assert.rejects(session.close({ requireSafe: true, timeoutMs: 500 }), { closeIssued: true, outcome: 'unknown' });
+  assert.equal(session.status().closeReport.request, 'unknown');
+  assert.match(session.status().reason, /是否发出未确认/);
+  assert.doesNotMatch(JSON.stringify(session.status()), /private page contents/);
+  await assert.rejects(session.close({ requireSafe: true }), { closeIssued: true });
+  assert.equal(f.events.filter(e => e[0] === 'native-quit').length, 1);
 });
 
 test('safe close preserves dirty scene, login and a last-moment refusal', async t => {

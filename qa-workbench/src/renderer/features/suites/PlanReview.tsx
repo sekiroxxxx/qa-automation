@@ -9,10 +9,11 @@ import type {
   SuiteReport,
 } from "../../../shared/suite";
 import { Dialog } from "../../components/Dialog";
+import { resolveStepEnvironment } from "../../../domain/automation/suite";
 import { statusLabels } from "../../components/statusLabels";
 import { StudioIcon } from "../automation/StudioIcon";
 import { impact, recordedAction, titleOf } from "./workspaces";
-import { equalData, problem, valueText } from "./model";
+import { equalData, problem, valueText, type Step } from "./model";
 type Row = SuiteReport["steps"][number];
 const states = {
   waiting: "等待派发",
@@ -63,6 +64,24 @@ function facts(p: SuiteStepPlan) {
     })),
   };
 }
+function origin(step: Step) {
+  return step.source
+    ? step.source.familyId + " · r" + step.source.revision
+    : "无";
+}
+
+function targetText(env: SuitePlan["input"]["environment"]) {
+  return [
+    env.executable,
+    env.projectPath,
+    "端口 " + env.port,
+    env.version ? "预期 PinK " + env.version : "不限版本",
+    env.materialsPath && "构建材料清单 " + env.materialsPath,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
 function Comparison({ plan, base }: { plan: SuitePlan; base: SuitePlan }) {
   const changes: string[] = [];
   const previous = base.input.suite.steps;
@@ -72,9 +91,6 @@ function Comparison({ plan, base }: { plan: SuitePlan; base: SuitePlan }) {
     .filter((n) => n > 0);
   if (positions.some((n, i) => i > 0 && n < positions[i - 1]))
     changes.push("执行顺序已调整，原步骤的新顺序为 " + positions.join(" → "));
-  const before = base.input.environment;
-  const now = plan.input.environment;
-  if (!equalData(before, now)) changes.push("本机绑定变化，请核对实际目标。");
   for (const [i, s] of steps.entries()) {
     const j = previous.findIndex((v) => v.stepId === s.stepId);
     if (j === -1) {
@@ -84,7 +100,23 @@ function Comparison({ plan, base }: { plan: SuitePlan; base: SuitePlan }) {
     const old = previous[j],
       a = facts(base.steps[j]),
       b = facts(plan.steps[i]);
+    const before = resolveStepEnvironment(base.input, s.stepId);
+    const now = resolveStepEnvironment(plan.input, s.stepId);
+    const required = (step: Step) => [...new Set(step.materialIds)].sort();
     const differences = [
+      !equalData(before, now) &&
+        "本机绑定变化（原绑定 " +
+          targetText(before) +
+          " → " +
+          targetText(now) +
+          "）",
+      !equalData(old.source, s.source) &&
+        "稳定用例来源 " + origin(old) + " → " + origin(s),
+      !equalData(required(old), required(s)) &&
+        "额外材料要求 " +
+          (old.materialIds?.join("、") || "无") +
+          " → " +
+          (s.materialIds?.join("、") || "无"),
       old.followStepId !== s.followStepId &&
         (s.followStepId ? "改为续接前一步" : "不再续接原实例"),
       !equalData(old.requires, s.requires) && "通过条件",
@@ -98,11 +130,18 @@ function Comparison({ plan, base }: { plan: SuitePlan; base: SuitePlan }) {
         "提交 " + a.submissions + " → " + b.submissions + " 次",
     ].filter(Boolean);
     if (differences.length)
-      changes.push(s.collection.title + " · " + differences.join("、"));
+      changes.push(
+        "第 " +
+          (i + 1) +
+          " 步 " +
+          s.collection.title +
+          " · " +
+          differences.join("、"),
+      );
   }
-  for (const old of previous)
+  for (const [i, old] of previous.entries())
     if (!steps.some((s) => s.stepId === old.stepId))
-      changes.push("未选入 · " + old.collection.title);
+      changes.push("未选入 · 原第 " + (i + 1) + " 步 " + old.collection.title);
   return (
     <div className="ps-note warn">
       <strong>关联复验 · {base.input.requestId.slice(0, 8)}</strong>
@@ -110,12 +149,6 @@ function Comparison({ plan, base }: { plan: SuitePlan; base: SuitePlan }) {
       {changes.map((s, i) => (
         <p key={i}>{s}</p>
       ))}
-      {!equalData(before, now) && (
-        <p>
-          原绑定　{before.executable} · {before.projectPath} · {before.port} ·{" "}
-          {before.version ?? "不限版本"} · {before.materialsPath}
-        </p>
-      )}
     </div>
   );
 }
@@ -233,6 +266,7 @@ function Overview({ plan, report }: { plan: SuitePlan; report?: SuiteReport }) {
     <div className="ps-overview" aria-label="逐步摘要">
       {plan.steps.map(({ preview }, index) => {
         const s = plan.input.suite.steps[index];
+        const target = resolveStepEnvironment(plan.input, s.stepId);
         const row = report?.steps[index];
         const action = recordedAction(s);
         const Summary =
@@ -267,6 +301,11 @@ function Overview({ plan, report }: { plan: SuitePlan; report?: SuiteReport }) {
             <b className="ps-num">{index + 1}</b>
             <span>
               <strong>{s.collection.title}</strong>
+              {plan.input.stepEnvironments && (
+                <small>
+                  计划工程　{target.projectPath} · 端口 {target.port}
+                </small>
+              )}
               {!action && (
                 <small className="error-text">
                   缺少匹配的业务适配，仅显示原记录 · {s.collection.pluginId} /{" "}
@@ -505,7 +544,7 @@ export function PlanReview({
   report?: SuiteReport;
   base?: SuitePlan;
 }) {
-  const { suite, environment: env, repeatOf } = plan.input;
+  const { suite, repeatOf } = plan.input;
   const counts = plan.steps.map((s) => s.preview.plannedSubmissions);
   const submissions = counts.some((n) => n == null)
     ? "待核对"
@@ -550,18 +589,10 @@ export function PlanReview({
       )}
       {repeatOf && <p>复验来源　{repeatOf}</p>}
       <Overview plan={plan} report={report} />
-      <div className="ps-target">
-        <strong>实际绑定</strong>
-        {"　"}
-        {env.version ? "预期 PinK " + env.version : "不限版本"} · 端口{" "}
-        {env.port}
-        <p>程序　{env.executable}</p>
-        <p>工程　{env.projectPath}</p>
-        {env.materialsPath && <p>材料清单　{env.materialsPath}</p>}
-      </div>
       {base && <Comparison base={base} plan={plan} />}
       {plan.steps.map((p, i) => {
         const selected = suite.steps[i];
+        const env = resolveStepEnvironment(plan.input, selected.stepId);
         const row = report?.steps[i];
         const action = recordedAction(selected);
         const Parameters = action?.Parameters;
@@ -592,6 +623,25 @@ export function PlanReview({
               ) : (
                 <b>提交 {preview.plannedSubmissions ?? "待定"} 次</b>
               )}
+            </div>
+            <div className="ps-target">
+              <strong>{report ? "计划绑定" : "实际绑定"}</strong>
+              {"　"}端口 {env.port} ·{" "}
+              {env.version ? "预期 PinK " + env.version : "不限版本"}
+              {!!selected.materialIds?.length && (
+                <p>额外材料要求　{selected.materialIds.join("、")}</p>
+              )}
+              <p>
+                程序　{env.executable}
+                <br />
+                工程　{env.projectPath}
+                {env.materialsPath && (
+                  <>
+                    <br />
+                    构建材料清单　{env.materialsPath}
+                  </>
+                )}
+              </p>
             </div>
             <p>
               {originalPlan && "原计划　"}

@@ -3,11 +3,19 @@ import { isStableCase } from "../../../domain/automation/stableCases";
 import { readDraft } from "../../components/useDraft";
 import { collectionDraftKey } from "../automation/collectionDrafts";
 import { creatorRetryPrefix } from "../../../domain/automation/buildReplay";
-import { useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { TaskRef } from "@qa/automation-contracts";
 import type { SavedCollection } from "../../../domain/automation/collections";
 import { CreatorBuildWorkspace } from "./CreatorBuildWorkspace";
 import { RememberVersion } from "../automation/useTasks";
+import {
+  ReportNavigation,
+  type ReportLocation,
+  type ReportOwner,
+} from "../automation/CreatorWorkspace";
+import { taskObserver } from "../automation/taskRuntime";
+import { reportFacts } from "../automation/taskStatus";
+import { retainedReport } from "../automation/TaskView";
 import { StartRecovery } from "../automation/StartRecovery";
 import {
   lastPositions,
@@ -101,10 +109,63 @@ export default function CreatorApp({
     restoreCreatorRoute(positions.automatic, saved),
   );
   const current = useRef(route);
+  const initial = useRef(route);
+  const [recent, setRecent] = useState<ReportLocation>();
+  const [following, setFollowing] = useState<ReportOwner>();
+  const follow = useCallback((owner: ReportOwner) => {
+    setFollowing((last) =>
+      last &&
+      last.hostId === owner.hostId &&
+      last.taskId === owner.taskId &&
+      last.requestId === owner.requestId
+        ? last
+        : owner,
+    );
+  }, []);
+  const returning = useRef<ReportLocation>(undefined);
   const versions = useRef(new Map<string, string>());
-  function navigate(next: Route) {
+  const remember = useCallback((location: ReportLocation) => {
+    setRecent((last) =>
+      last &&
+      (Date.parse(last.startedAt) > Date.parse(location.startedAt) ||
+        (last.hostId === location.hostId &&
+          last.taskId === location.taskId &&
+          last.requestId === location.requestId &&
+          last.targetItemId === location.targetItemId))
+        ? last
+        : location,
+    );
+  }, []);
+  // Keep only the currently opened live run's existing observation across
+  // navigation. Never discover candidates from the history list.
+  useEffect(() => {
+    if (!following) return;
+    const { hostId, taskId, requestId } = following;
+    const ref = { pluginId: "creator-build", taskId };
+    function update() {
+      const { detail, error } = taskObserver.get(ref);
+      if (!detail || error) return;
+      if (
+        detail.host?.hostId !== hostId ||
+        detail.task.requestId !== requestId
+      ) {
+        setFollowing(undefined);
+        return;
+      }
+      const facts = reportFacts(detail);
+      if (!facts.terminal) return;
+      const found = retainedReport(detail, versions.current.get(ref.taskId));
+      if (found) remember(found);
+      if (found || !facts.awaiting) setFollowing(undefined);
+    }
+    const unsubscribe = taskObserver.subscribe(ref, update);
+    update();
+    return unsubscribe;
+  }, [following, remember]);
+  function navigate(next: Route, report?: ReportLocation) {
     current.current = next;
-    if (next.kind !== "automation-report") {
+    returning.current = report;
+    if (next.kind !== "automation-report" && !report) {
       positions.automatic = next;
       if (next.kind === "automation-entry" && next.automation)
         rememberChain(next.automation);
@@ -130,7 +191,24 @@ export default function CreatorApp({
           },
     );
   }
-  return (
+  const restored = route.kind === "automation-run" && initial.current === route;
+  const resume =
+    recent && route.kind !== "automation-run" && location?.view === "round"
+      ? () => {
+          if (current.current !== route) return;
+          navigate(
+            {
+              kind: "automation-run",
+              pluginId: "creator-build",
+              id: recent.taskId,
+              versionItemId: recent.targetItemId,
+              back: origin,
+            },
+            recent,
+          );
+        }
+      : undefined;
+  const workspace = (
     <main className="main">
       <StartRecovery
         pluginId="creator-build"
@@ -146,11 +224,13 @@ export default function CreatorApp({
           )
             return;
           versions.current.set(ref.taskId, id);
+          if (returning.current) return;
           positions.automatic = { ...route, versionItemId: id };
           storePositions(positions);
         }}
       >
         <CreatorBuildWorkspace
+          key={route.kind === "automation-report" ? "history" : "workspace"}
           historical={route.kind === "automation-report"}
           saved={saved}
           save={save}
@@ -206,5 +286,28 @@ export default function CreatorApp({
         />
       </RememberVersion.Provider>
     </main>
+  );
+  return (
+    <ReportNavigation.Provider
+      value={{
+        restored,
+        returning: returning.current,
+        resume,
+        follow,
+        remember,
+        forget: (location) =>
+          setRecent((last) =>
+            last &&
+            last.hostId === location.hostId &&
+            last.requestId === location.requestId &&
+            last.taskId === location.taskId &&
+            last.targetItemId === location.targetItemId
+              ? undefined
+              : last,
+          ),
+      }}
+    >
+      {workspace}
+    </ReportNavigation.Provider>
   );
 }

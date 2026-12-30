@@ -323,7 +323,12 @@ export class SessionAccess {
       }
       if (owner.reference?.ended)
         return {
-          message: "原现场已解除",
+          // Preserve the read-only receipt, never the ended reference.
+          message:
+            result.message !== result.items![0].title &&
+            (reply.status !== "unknown" || result.message !== reply.reason)
+              ? "原现场绑定已解除。" + result.message
+              : "原现场绑定已解除。",
           items: [
             { title: "原现场", values: { ...expected, status: "unbound" } },
           ],

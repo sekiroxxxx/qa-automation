@@ -4,12 +4,22 @@ import { sessionRefSchema } from "@qa/automation-contracts";
 import { SessionControls } from "./SessionControls";
 import { RememberVersion, useTask, useConfirmedStart } from "./useTasks";
 import { reportFacts } from "./taskStatus";
-import { CreatorNav } from "./CreatorWorkspace";
+import {
+  CreatorNav,
+  ReportNavigation,
+  type ReportLocation,
+} from "./CreatorWorkspace";
 import { CreatorReport } from "./CreatorReport";
 import { ReportStatus } from "./CreatorResults";
 import { RoundProgress, VersionStage, versionSummary } from "./CreatorResults";
 import { StudioIcon } from "./StudioIcon";
-import { useContext, useEffect, useRef, useState } from "react";
+import {
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { SaveStableDialog, type StableStore } from "./StableCases";
 import { reportSource, clearPlan } from "./stableSources";
 import type { CaseSource } from "../../../domain/automation/stableCases";
@@ -28,6 +38,9 @@ import {
   BuildTaskVersions,
   BuildVersionFacts,
   buildTaskVersions,
+  retentionReason,
+  versionLabel,
+  versionProject,
   versionTaskStatus,
   versionTitle,
   versionValue,
@@ -44,8 +57,90 @@ import type {
 } from "@qa/automation-contracts";
 import { Dialog } from "../../components/Dialog";
 import { download } from "../../browserBridge";
+import type {
+  HostTaskDetail,
+  TaskOrigin,
+} from "../../../shared/automationHost";
 
 import { statusLabels, message } from "./presentation";
+
+// A direct V4 draft uses unscoped groups and a single frozen binding.
+// Do not turn it into a version queue or reuse the preparation's reference.
+function directWindow(task: AutomationTask, origin?: TaskOrigin) {
+  const { requestedTarget: target, actualTarget: actual, targetUses } = task;
+  if (
+    task.caseTargets ||
+    task.targetQueue ||
+    target.launchMode !== "direct" ||
+    target.versionItems !== undefined ||
+    actual?.versionItems !== undefined ||
+    actual?.cleanupState !== "retained"
+  )
+    return;
+  const binding =
+    origin?.draftId && origin.targets?.length === 1
+      ? origin.targets[0].targetItemId
+      : undefined;
+  const id =
+    binding &&
+    targetUses?.length === 1 &&
+    targetUses[0].targetItemId === binding &&
+    [target.versionItemId, actual.versionItemId, actual.targetItemId].every(
+      (v) => v === undefined || v === binding,
+    ) &&
+    actual.actualVersion === target.version
+      ? binding
+      : undefined;
+  return { id, target, actual };
+}
+
+function windowReference(
+  task: AutomationTask,
+  row?: { id?: string; actual?: AutomationTask["actualTarget"] },
+) {
+  if (!row?.id) return;
+  const use = task.targetUses?.find((u) => u.targetItemId === row.id);
+  const ref = sessionRefSchema.safeParse(row.actual?.sessionRef).data;
+  if (use && (use.state !== "connected" || use.sessionId === ref?.sessionId))
+    return ref;
+}
+
+// Only a location is kept. A later visit must read the task and query the
+// current host again, even if the location came from the selected version.
+export function retainedReport(
+  detail: HostTaskDetail,
+  preferred?: string,
+): ReportLocation | undefined {
+  const { task, host } = detail;
+  const facts = reportFacts(detail);
+  if (
+    task.pluginId !== "creator-build" ||
+    task.chainId !== "build" ||
+    !host?.origin ||
+    !facts.terminal ||
+    facts.history ||
+    facts.inconsistent ||
+    (!facts.verified && host.source !== "live")
+  )
+    return;
+  const versions = buildTaskVersions(task);
+  const candidates = versions.length
+    ? versions
+    : [directWindow(task, host.origin)];
+  const retained = candidates.filter(
+    (v) => v?.actual?.cleanupState === "retained" && windowReference(task, v),
+  );
+  const row = retained.find((v) => v?.id === preferred) ?? retained[0];
+  if (row?.id)
+    return {
+      hostId: host.hostId,
+      taskId: task.id,
+      requestId: task.requestId,
+      startedAt: task.startedAt,
+      targetItemId: row.id,
+    };
+}
+
 export function OriginalReport({
   html,
   title,
@@ -115,7 +210,22 @@ export function TaskView({
   }>();
   const [savedMessage, setSavedMessage] = useState("");
   const observation = useTask(reference, visible);
-  const { detail, error, invoke, historical, canStop, refresh } = observation;
+  const { detail, error, canStop, refresh } = observation;
+  const navigation = useContext(ReportNavigation);
+  const expected = navigation.returning;
+  const historical =
+    observation.historical ||
+    !!(
+      expected &&
+      detail &&
+      (detail.host?.hostId !== expected.hostId ||
+        detail.task.id !== expected.taskId ||
+        detail.task.requestId !== expected.requestId)
+    );
+  const canAct = observation.canAct && !historical;
+  const invoke: typeof observation.invoke = (action) => {
+    if (!historical) observation.invoke(action);
+  };
   const confirmed = useConfirmedStart(detail);
   const facts = detail && reportFacts(detail);
   const canReplay = !!facts?.canReplay && !error;
@@ -184,18 +294,47 @@ export function TaskView({
     versions.find((row) => row.id === selectedVersionId) ??
     attentionVersion ??
     versions[0];
-  const session =
+  const windowRow =
+    version ??
+    (creatorBuild ? directWindow(task, detail?.host?.origin) : undefined);
+  const windowReason = retentionReason(windowRow?.actual);
+  const selectedReport =
+    !expected ||
+    (versions.length
+      ? versions.some((v) => v.id === expected.targetItemId)
+      : windowRow?.id === expected.targetItemId);
+  const currentWindow =
     creatorBuild &&
     !historical &&
+    !navigation.restored &&
+    selectedReport &&
     visible &&
     !error &&
     !facts?.history &&
     !facts?.inconsistent &&
-    detail?.host?.origin &&
-    version &&
-    task.targetUses?.some((use) => use.targetItemId === version.id)
-      ? sessionRefSchema.safeParse(version.actual?.sessionRef).data
+    detail?.host?.origin;
+  const session =
+    currentWindow && task ? windowReference(task, windowRow) : undefined;
+  const reportLocation =
+    currentWindow && detail
+      ? retainedReport(detail, selectedVersionId)
       : undefined;
+  const { follow: followReport, remember: rememberReport } = navigation;
+  useLayoutEffect(() => {
+    if (!currentWindow || !detail?.host) return;
+    if (reportLocation) rememberReport?.(reportLocation);
+    else if (
+      !facts?.terminal &&
+      detail.host.source === "live" &&
+      detail.host.canControl
+    )
+      followReport?.({
+        taskId: detail.task.id,
+        requestId: detail.task.requestId,
+        hostId: detail.host.hostId,
+        startedAt: detail.task.startedAt,
+      });
+  }, [detail, currentWindow, selectedVersionId, followReport, rememberReport]);
   const source =
     creatorBuild &&
     stableStore &&
@@ -319,7 +458,7 @@ export function TaskView({
       rows={versions}
       selected={version.id}
       choose={chooseVersion}
-      busy={observation.busy || !observation.canAct}
+      busy={observation.busy || !canAct}
       invoke={invoke}
       summarize={creatorBuild ? (row) => versionSummary(task, row) : undefined}
       showReportedActions={automatic}
@@ -605,16 +744,6 @@ export function TaskView({
               observedAt={observation.observedAt}
               refresh={refresh}
             />
-            {session && detail.host && version && (
-              <SessionControls
-                owner={{
-                  hostId: detail.host.hostId,
-                  requestId: task.requestId,
-                  sessionRef: session,
-                }}
-                targetItemId={version.id}
-              />
-            )}
             {automatic && holdReason && (
               <p role="status" className="operation-problem">
                 后续派发已暂停 · {holdReason}
@@ -635,6 +764,54 @@ export function TaskView({
                 {versionQueue}
               </div>
             )}
+            {creatorBuild &&
+              windowRow &&
+              (session || windowRow.actual?.cleanupState === "retained") && (
+                <section
+                  className="version-window-report"
+                  aria-label="本轮版本窗口"
+                >
+                  <strong>
+                    {version
+                      ? versionLabel(version, versions.indexOf(version))
+                      : versionTitle(windowRow.target)}{" "}
+                    · {versionProject(windowRow.target)}
+                  </strong>
+                  {windowRow.actual?.cleanupState === "retained" && (
+                    <p>
+                      收尾记录 · 已保留窗口
+                      {windowReason && "。" + windowReason}
+                    </p>
+                  )}
+                  {session && detail.host && windowRow.id ? (
+                    <SessionControls
+                      owner={{
+                        hostId: detail.host.hostId,
+                        requestId: task.requestId,
+                        sessionRef: session,
+                      }}
+                      targetItemId={windowRow.id}
+                      onEnded={
+                        reportLocation
+                          ? () => navigation.forget?.(reportLocation)
+                          : undefined
+                      }
+                    />
+                  ) : (
+                    <small>
+                      {historical || navigation.restored || facts?.history
+                        ? "只读回看，收尾记录不代表当前窗口状态。"
+                        : error ||
+                            facts?.inconsistent ||
+                            !detail.host?.origin ||
+                            !windowRow.id ||
+                            windowRow.actual?.sessionRef
+                          ? "任务或窗口归属待核对，暂不可管理。请核对原 Creator 窗口。"
+                          : "未取得本轮该版本的窗口管理引用，请核对原 Creator 窗口。"}
+                    </small>
+                  )}
+                </section>
+              )}
             {!showingReport && (
               <>
                 {" "}
@@ -716,7 +893,7 @@ export function TaskView({
                 task={task}
                 queue={task.targetQueue}
                 actions={detail.actions ?? []}
-                busy={observation.busy || !observation.canAct}
+                busy={observation.busy || !canAct}
                 invoke={invoke}
               />
             )}
@@ -767,7 +944,7 @@ export function TaskView({
                     )
                     .map((action) => (
                       <button
-                        disabled={!observation.canAct}
+                        disabled={!canAct}
                         key={action.id}
                         onClick={() => invoke(action)}
                       >

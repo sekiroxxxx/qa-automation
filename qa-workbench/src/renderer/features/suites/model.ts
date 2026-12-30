@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   collectionMembers,
+  identifierSchema,
   suiteSchema,
   type CaseDefinition,
   type CollectionMember,
@@ -10,6 +11,7 @@ import {
 
 import {
   portableSuite,
+  resolveStepEnvironment,
   suiteInputSchema,
   suiteRequest,
 } from "../../../domain/automation/suite";
@@ -32,6 +34,15 @@ export const environmentSchema = z.object({
   materialsPath: z.string(),
 });
 export type Environment = z.infer<typeof environmentSchema>;
+const stepEnvironments = z
+  .record(identifierSchema, environmentSchema)
+  .optional();
+// A saved local revision may carry machine-specific overrides. The public
+// v1 suite stays strict and is always stored separately in an editing draft.
+export const shelfSchema = z.array(
+  suiteSchema.safeExtend({ stepEnvironments }),
+);
+export type LocalSuite = z.infer<typeof shelfSchema>[number];
 export const emptyEnvironment = {
   executable: "",
   projectPath: "",
@@ -59,10 +70,11 @@ export const draftSchema = z.object({
     steps: z.array(suiteSchema.shape.steps.element),
   }),
   repeatOf: z.uuid().optional(),
+  stepEnvironments,
 });
 export type Draft = z.infer<typeof draftSchema>;
 export function newDraft(
-  suite: Suite = {
+  local: LocalSuite = {
     schemaVersion: 1,
     id: uid(),
     title: "未命名集合",
@@ -71,11 +83,52 @@ export function newDraft(
   },
   repeatOf?: string,
 ): Draft {
+  const { stepEnvironments, ...suite } = structuredClone(local);
   return {
     draftId: uid(),
     inputRev: 0,
-    suite: structuredClone(suite),
+    suite,
+    stepEnvironments,
     repeatOf,
+  };
+}
+export function overrideFor(
+  local: Pick<Draft, "stepEnvironments">,
+  id: string,
+) {
+  const map = local.stepEnvironments;
+  return map && Object.hasOwn(map, id) ? map[id] : undefined;
+}
+
+export function withOverride(
+  draft: Draft,
+  id: string,
+  env?: Environment,
+): Draft {
+  const map = { ...draft.stepEnvironments };
+  if (env) map[id] = { ...env };
+  else delete map[id];
+  return {
+    ...draft,
+    stepEnvironments: Object.keys(map).length ? map : undefined,
+  };
+}
+
+export function previewBindings(draft: Draft, fallback: Environment) {
+  const overrides = Object.entries(draft.stepEnvironments ?? {}).map(
+    ([id, value]) => [id, binding(value)] as const,
+  );
+  // The transport always requires a default. Don't depend on an unrelated
+  // installation when every step has its own complete binding.
+  const usesDefault = draft.suite.steps.some(
+    (s) => !overrideFor(draft, s.stepId),
+  );
+  return {
+    environment:
+      usesDefault || !overrides.length ? binding(fallback) : overrides[0][1],
+    ...(overrides.length && {
+      stepEnvironments: Object.fromEntries(overrides),
+    }),
   };
 }
 export function member(def: CaseDefinition): CollectionMember {
@@ -193,8 +246,17 @@ export function stableSnapshot(
   step: Step,
   b: Business,
   title: string,
-  previous?: StableCase,
+  latest?: StableCase,
 ): StableCase {
+  if (
+    latest &&
+    (!step.source ||
+      latest.stable.familyId !== step.source.familyId ||
+      latest.stable.revision < step.source.revision ||
+      latest.collection.pluginId !== b.plugin.id ||
+      latest.collection.chainId !== b.chain.id)
+  )
+    throw Error("当前步骤的来源与待保存的修订不一致。");
   const collection = {
     ...structuredClone(step.collection),
     id: uid(),
@@ -213,12 +275,15 @@ export function stableSnapshot(
     collection,
     definitions: structuredClone(definitions),
     pluginName: b.plugin.name,
-    target: { options: step.options, materialIds: step.materialIds },
+    target: structuredClone({
+      options: step.options,
+      materialIds: step.materialIds,
+    }),
     stable: {
-      familyId: previous?.stable.familyId ?? uid(),
-      revision: (previous?.stable.revision ?? 0) + 1,
+      familyId: latest?.stable.familyId ?? uid(),
+      revision: (latest?.stable.revision ?? 0) + 1,
       source: "PinK 工作区",
-      ...(previous && { parentRevision: previous.stable.revision }),
+      ...(latest && { parentRevision: step.source?.revision }),
     },
   };
 }
@@ -289,12 +354,18 @@ export function matchingPlan(
     plan.input.environment.port === input.environment.port &&
     plan.input.environment.version === input.environment.version &&
     plan.input.environment.materialsPath === input.environment.materialsPath &&
+    equalData(
+      Object.keys(plan.input.stepEnvironments ?? {}).sort(),
+      Object.keys(input.stepEnvironments ?? {}).sort(),
+    ) &&
     equalData(plan.input.suite, input.suite) &&
     plan.input.requestId === input.requestId &&
     plan.input.repeatOf === input.repeatOf &&
     plan.steps.length === input.suite.steps.length &&
     plan.steps.every(({ request, preview }, i) => {
       const s = input.suite.steps[i];
+      const wanted = resolveStepEnvironment(input, s.stepId);
+      const resolved = resolveStepEnvironment(plan.input, s.stepId);
       // The host resolves .app bundles and symlinks. Reuse its request mapper
       // with the resolved paths, but never use a current catalog for history.
       if (
@@ -313,9 +384,12 @@ export function matchingPlan(
       return (
         equalData(request.collection, s.collection) &&
         request.suite?.followStepId === s.followStepId &&
-        request.target.port === plan.input.environment.port &&
-        request.target.projectPath === plan.input.environment.projectPath &&
-        request.target.executable === plan.input.environment.executable &&
+        resolved.port === wanted.port &&
+        resolved.version === wanted.version &&
+        resolved.materialsPath === wanted.materialsPath &&
+        request.target.port === resolved.port &&
+        request.target.projectPath === resolved.projectPath &&
+        request.target.executable === resolved.executable &&
         request.suite?.stepId === s.stepId &&
         request.suite.runId === c.requestId &&
         request.requestId === preview.requestId &&

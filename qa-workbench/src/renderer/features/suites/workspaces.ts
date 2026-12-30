@@ -194,9 +194,8 @@ export function createStep({ action, business }: Entry): Step {
   };
 }
 
-// A compatible pair shares the current suite environment. Preserve the
-// follow intent even when a revision is stale: it blocks preview separately
-// and must never silently convert the next step into an independent launch.
+// The host checks the resolved targets at preview. Never silently convert
+// incompatible follow intent into an independent launch.
 export function canFollow(source: Step, next: Step) {
   const from = actionFor(source),
     to = actionFor(next);

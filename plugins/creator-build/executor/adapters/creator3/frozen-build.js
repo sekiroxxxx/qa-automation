@@ -9,7 +9,7 @@ const { isTerminalState } = require('../../core/evidence/history-checks');
 const { assertProjectOutput, assertTaskOutput } = require('../../core/evidence/build-output-path');
 const { runtimePlatformId, matchesBuildPlatform, matchTaskParameters, taskProgress, taskFailureDetail } = require('../../core/execution/build-receipts');
 
-const { agcEntry } = require('../../core/evidence/artifact-verification');
+const { agcEntry, supportsWebDesktopMd5 } = require('../../core/evidence/artifact-verification');
 
 function actualParameter(options, key, provider) {
     const value = readFieldValue(options, key, provider);
@@ -21,7 +21,7 @@ const batchTime = native => native.options?.__builderUiBuildAllBatchTime;
 const isLinkedCandidate = native => native.options?.__builderUiAutoLinkedBuild === true
     && matchesBuildPlatform({ platformId: 'openpaas' }, native.options.platform, native.options.builderPlatform);
 
-function createBuildSession(projectPath, builder) {
+function createBuildSession(projectPath, builder, creatorVersion) {
     return {
         isPrimary(native, prepared) {
             return matchesBuildPlatform(prepared, native.options?.platform, native.options?.builderPlatform);
@@ -126,6 +126,8 @@ function createBuildSession(projectPath, builder) {
             return { id: native.id, builderPlatform: prepared.platformId,
                 nativePlatform: options.platform, nativeState: native.state, apiState: apiTask?.state,
                 state, stage: native.stage, progress: taskProgress(apiTask?.progress ?? native.progress), parameters, ...failure,
+                ...(supportsWebDesktopMd5(creatorVersion, prepared.platformId) && typeof prepared.expected.md5Cache === 'boolean' &&
+                    typeof options.debug === 'boolean' && { artifactDebug: options.debug }),
                 ...(unreadableFields.length && { unreadableFields }),
                 parametersMatch: linked ? undefined : matchTaskParameters(prepared.expected, parameters), outputPath,
                 ...(state === 'success' && prepared.platformId === 'huawei-agc' && { artifactEntry: { ...agcEntry } }),

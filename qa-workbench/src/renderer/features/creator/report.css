@@ -159,6 +159,20 @@
 .v4-more {
   margin-top: 16px;
 }
+.creator-task .version-window-report {
+  margin-top: 12px;
+  padding: 12px 16px;
+  background: var(--control);
+  border-radius: 7px;
+  overflow-wrap: anywhere;
+}
+.version-window-report p {
+  margin: 4px 0 8px;
+}
+.version-window-report .toolbar {
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
 .v4-more .build-version-list ol {
   display: flex;
   gap: 10px;

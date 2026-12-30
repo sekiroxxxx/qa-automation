@@ -14,29 +14,69 @@ export {
   type SuiteAdapter,
 } from "./suiteAdapters.js";
 import { selectedDefinitions } from "./stableCases.js";
-import { isAbsolutePath } from "../../shared/platformPaths.js";
+import { isAbsolutePath, samePath } from "../../shared/platformPaths.js";
 
 const absolute = z
   .string()
   .refine((s) => isAbsolutePath(s), "需要本机绝对路径");
+const environmentSchema = z.strictObject({
+  executable: absolute,
+  projectPath: absolute,
+  port: z.number().int().min(1024).max(65535),
+  version: z.string().trim().min(1).optional(),
+  materialsPath: absolute.optional(),
+});
 export const suiteInputSchema = z.strictObject({
   requestId: z.uuid(),
   draftId: identifierSchema,
   inputRev: z.number().int().nonnegative(),
   suite: suiteSchema,
-  environment: z.strictObject({
-    executable: absolute,
-    projectPath: absolute,
-    port: z.number().int().min(1024).max(65535),
-    version: z.string().trim().min(1).optional(),
-    materialsPath: absolute.optional(),
-  }),
+  environment: environmentSchema,
+  // A record parser can discard reserved keys. Never let a supplied binding
+  // silently disappear and send the step to the default project.
+  stepEnvironments: z
+    .unknown()
+    .refine(
+      (map) => !map || !Object.hasOwn(map, "__proto__"),
+      "本机环境含无效的步骤编号",
+    )
+    .pipe(z.record(identifierSchema, environmentSchema))
+    .optional(),
   // A repeat is a separate request, including when only one step is selected.
   repeatOf: z.uuid().optional(),
 });
 export type SuiteInput = z.infer<typeof suiteInputSchema>;
 
 type Step = Suite["steps"][number];
+
+export function resolveStepEnvironment(
+  input: Pick<SuiteInput, "environment" | "stepEnvironments">,
+  stepId: string,
+): SuiteInput["environment"] {
+  const map = input.stepEnvironments;
+  return map && Object.hasOwn(map, stepId) ? map[stepId] : input.environment;
+}
+
+// Compare already-bound targets. Reopening a plan never probes the current
+// machine, loads an adapter or adds fields to a legacy confirmation.
+export function bindingProblem(input: SuiteInput) {
+  const { steps } = input.suite;
+  const ids = new Set(steps.map((s) => s.stepId));
+  for (const id of Object.keys(input.stepEnvironments ?? {}))
+    if (!ids.has(id)) return "本机环境绑定了集合中不存在的步骤：" + id;
+  for (const { stepId, followStepId } of steps) {
+    if (!followStepId) continue;
+    const from = resolveStepEnvironment(input, followStepId);
+    const to = resolveStepEnvironment(input, stepId);
+    if (
+      !samePath(from.executable, to.executable) ||
+      !samePath(from.projectPath, to.projectPath) ||
+      from.port !== to.port ||
+      (from.version && to.version && from.version !== to.version)
+    )
+      return `步骤 ${stepId} 无法续接 ${followStepId}，请核对程序、工程、端口及版本要求。`;
+  }
+}
 
 function operation(step: Step) {
   const { pluginId, chainId } = step.collection;
@@ -68,7 +108,8 @@ function portableJson(value: unknown) {
       typeof v === "string" &&
       (isAbsolutePath(v, "win32") ||
         isAbsolutePath(v, "posix") ||
-        /^file:\/\//i.test(v))
+        v.startsWith("\\") ||
+        /^file:(?:[a-z]:)?[\\/]/i.test(v))
     )
       throw Error("集合中含本机路径，请改用本机环境或材料引用。");
     return v && typeof v === "object" && !Array.isArray(v)
@@ -129,7 +170,7 @@ export function suiteRequest(
     throw Error("链路修订变化，请核对后显式更新");
   portableJson(step);
   const { executable, projectPath, port, version, materialsPath } =
-    input.environment;
+    resolveStepEnvironment(input, stepId);
   if (version && !chain.targetSchema.properties?.version)
     throw Error("当前执行器不支持核验指定版本，请更新后重新预览");
   const target = {

@@ -1,4 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
+import history from './core/evidence/history-checks.js';
+import { confirmedExitText, windowReasonText } from '../connectors/launcher/window-observation.mjs';
 
 const mutating = new Set(['retainSession', 'handoffSession', 'closeSession', 'reconnectSession', 'unbindSession']);
 const instanceActions = ['reconnectSession', 'unbindSession', 'closeSession'];
@@ -92,7 +94,12 @@ export class SessionActions {
         const registry = sessions.registry;
         const query = actionId === 'querySession';
         const ref = registry.liveReference(input);
-        const unable = (reason, status = 'blocked') => ({ status, reason, actions: [], observedAt: new Date().toISOString() });
+        let refusal;
+        const unable = (reason, status = 'blocked') => {
+            const result = { status, reason, actions: [], observedAt: new Date().toISOString() };
+            if (actionId === 'closeSession') refusal = result;
+            return result;
+        };
         if (!ref) return unable('当前执行器没有匹配的有效现场引用', 'unknown');
         if (ref.managementOnly && actionId !== 'querySession' && !instanceActions.includes(actionId))
             return unable('此引用仅用于管理 Creator 现场');
@@ -136,7 +143,7 @@ export class SessionActions {
             const state = session.status().state;
             if (state === 'handed-off' || state === 'unbound') {
                 sessions.forgetHandle(session, true);
-                return unable('原窗口已解除绑定', query ? state : 'blocked');
+                return unable(state === 'handed-off' ? '原窗口已交给 QA，工具不再控制' : '原窗口已解除绑定', query ? state : 'blocked');
             }
             const process = state === 'closed' ? 'closed' : await session.checkProcess();
             if (process === 'closed') {
@@ -179,8 +186,8 @@ export class SessionActions {
                 return unable('核验期间窗口引用或使用状态已变化');
             const handingOff = actionId === 'handoffSession';
             if (!handingOff && !evidence.safeToClose)
-                return unable(evidence.reasons.includes('login') ? '请在原窗口完成登录，已保留窗口' :
-                    '无法确认可安全关闭，已保留原窗口，请检查对话框和未保存的修改');
+                return unable('工具已核对原窗口，关闭前检查未通过。' + windowReasonText(evidence.reasons) +
+                    '，未发出关闭请求，保留原窗口');
             const expected = handingOff ? 'handed-off' : 'closed';
             const observed = facts();
             const outcome = await registry.dispose(session, undefined, () => {
@@ -194,7 +201,9 @@ export class SessionActions {
                 final.processState !== (handingOff ? 'running' : 'closed'))
                 throw new Error('处置未收到明确回执');
             sessions.forgetHandle(session, handingOff);
+            const close = !handingOff && outcome.closeReport;
             return { ...observed, status: expected, state: expected, processState: outcome.processState,
+                ...(close && { closeReport: close, reason: confirmedExitText(close.request) }),
                 control: handingOff ? 'qa' : 'none', actions: [] };
         } catch (error) {
             const uncertain = dispatched && error.closeIssued !== false;
@@ -202,14 +211,22 @@ export class SessionActions {
                 actionId === 'closeSession' ? { stage: 'close', buildSubmitted: false } : undefined, session);
             if (session.status().state === 'closed') sessions.forgetHandle(session);
             if (query) return cannotVerifyProcess(error.message);
-            return unable(error.message, uncertain ? 'unknown' : 'blocked');
+            if (actionId === 'closeSession' && !dispatched)
+                return unable(error.code === history.activeQueueCode
+                    ? 'Builder 队列有在途任务，未发出关闭请求'
+                    : '关闭前无法核实原窗口、使用权或队列状态，未发出关闭请求');
+            const result = unable(error.message, uncertain ? 'unknown' : 'blocked');
+            if (actionId === 'closeSession' && error.closeReport) result.closeReport = error.closeReport;
+            return result;
         } finally {
             try {
                 if (temporaryConnection && !['disconnected', 'closed', 'handed-off', 'unbound'].includes(session.status().state))
                     await session.disconnect();
             } catch (error) {
-                sessions.uncertain = error.message;
-                return unable('现场连接未确认释放，请核对原窗口', 'unknown');
+                const reason = '现场连接未确认释放，请核对原窗口';
+                sessions.uncertain = refusal ? reason : error.message;
+                if (refusal) return { ...refusal, status: 'unknown', reason: refusal.reason + '。' + reason };
+                return unable(reason, 'unknown');
             } finally {
                 this.#checking.delete(session);
             }

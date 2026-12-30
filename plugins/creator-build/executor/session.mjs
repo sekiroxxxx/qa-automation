@@ -1,6 +1,7 @@
 import { appKey, installationKey } from '../connectors/creator-access.mjs';
 import { randomUUID } from 'node:crypto';
 import { Lifecycle, separate, assertInteractive, localConfiguration, windowEffect } from './lifecycle.mjs';
+import { confirmedExitText, windowReasons, windowReasonText } from '../connectors/launcher/window-observation.mjs';
 import { dashboardReceipt } from '../connectors/launcher/dashboard-ownership.mjs';
 import { startCreator, startDashboard } from '../connectors/launcher/index.mjs';
 import { processes, readApp, sameInstallation, samePath } from '../connectors/launcher/host.mjs';
@@ -11,14 +12,6 @@ import { SessionActions } from './session-actions.mjs';
 import history from './core/evidence/history-checks.js';
 
 export const activeQueueReason = 'Builder 队列有在途任务，请在任务结束后重试';
-
-const windowReasons = new Map([
-    ['frame-changed', '核验期间页面发生变化'], ['frame-unreadable', '部分页面无法读取'],
-    ['observation-missing', '部分页面缺少连续观测'], ['document-loading', '页面仍在加载'],
-    ['modified', '检测到未保存的修改标记'], ['input-observed', '检测到输入事件，无法确认由谁触发'],
-    ['modal-visible', '检测到对话框或密码输入框'], ['editing', '检测到人工编辑'],
-    ['login', '登录待处理'], ['unverified', '缺少安全关闭依据'],
-]);
 
 export class CreatorSessions {
     constructor({ direct = startCreator, dashboard = startDashboard, assertIdle = assertBuilderIdle, projectReceipt,
@@ -170,7 +163,7 @@ export class CreatorSessions {
             try {
                 windowCheck = await this.inspectSession(session, row.target);
                 protect = !windowCheck.safeToClose;
-                if (protect) reason = windowCheck.reasons.map(code => windowReasons.get(code)).join('，') + '，保留窗口';
+                if (protect) reason = windowReasonText(windowCheck.reasons) + '，保留窗口，未发出关闭请求';
             } catch (error) {
                 if (session.status().state === 'closed') {
                     this.finishTaskTarget(input);
@@ -199,8 +192,16 @@ export class CreatorSessions {
             }
             if (status.state !== 'disconnected' || status.processState !== 'running')
                 throw new Error('断开后原窗口是否可用尚未核实');
+            if (windowCheck && result.requested && !result.sessionRef && !this.protected(session)) {
+                const ref = this.registry.followProtectedWindow(input, session);
+                if (ref) result.sessionRef = ref;
+            }
+            if (!result.sessionRef) {
+                const why = this.protected(session) ? '原窗口有待核对操作' : '原窗口另有使用或保留关系';
+                reason = [reason, why + '，本次未取得管理引用'].filter(Boolean).join('。');
+            }
             return { ...result, status: result.requested ? 'retained' : 'protected', ...(windowCheck && { windowCheck }),
-                ...(reason ? { reason } : !result.requested && { reason: '其他使用关系仍在，保留窗口' }) };
+                ...(reason && { reason }) };
         } catch (error) {
             this.uncertain = error.message;
             throw Object.assign(error, { outcome: 'unknown' });
@@ -238,7 +239,7 @@ export class CreatorSessions {
             // previous version may have been configured interactively.
             if (previousSession && !entry?.configured && !signal?.aborted && !this.protected(previousSession) &&
                 !this.registry.isInUse(previousSession) && (this.inspectPreparationWindow || previousSession.inspectWindow)) {
-                const cleanup = this.retireTemporary(previousSession, previous.target, signal);
+                const cleanup = this.retireTemporary(previousSession, previous, signal);
                 this.retiring.add(cleanup);
                 if (entry) entry.retirement = cleanup;
                 cleanup.finally(() => {
@@ -250,17 +251,27 @@ export class CreatorSessions {
         return result;
     }
 
-    async retireTemporary(session, target, signal) {
+    async retireTemporary(session, previous, signal) {
+        let note, inspected = false;
         try {
-            const evidence = await this.inspectSession(session, target);
+            const evidence = await this.inspectSession(session, previous.target);
+            inspected = true;
             // A task can reserve this editor during inspection. Only the actual
             // quit needs an exclusive lock, and it has an independent receipt.
-            if (!signal?.aborted && evidence.safeToClose && !this.protected(session) && !this.registry.isInUse(session))
-                await this.registry.dispose(session, undefined, () => this.lifecycle.retire(session));
-        } catch {
-            // A failed optional inspection preserves the instance. It must
-            // never turn a different project's preparation into a failure.
+            if (!signal?.aborted && evidence.safeToClose && !this.protected(session) && !this.registry.isInUse(session)) {
+                const result = await this.registry.dispose(session, undefined, () => this.lifecycle.retire(session));
+                note = confirmedExitText(result.closeReport?.request);
+            } else {
+                note = (evidence.safeToClose ? '已停止或窗口仍在使用' : windowReasonText(evidence.reasons)) +
+                    '，未发出关闭请求，保留原窗口';
+            }
+        } catch (error) {
+            // Report only to the old preparation. Never block the new one.
+            note = error.closeReport ? error.message : !inspected || error.closeIssued === false
+                ? '未能核实窗口或队列，未发出关闭请求，请核对原窗口'
+                : '关闭请求是否发出及退出结果均未确认，请核对原窗口';
         } finally {
+            this.registry.recordRetirement(previous, note);
             if (session.status().state === 'closed') this.forgetHandle(session);
             else if (!['disconnected', 'handed-off', 'unbound'].includes(session.status().state)) {
                 try { await session.disconnect(); }
@@ -947,13 +958,14 @@ export class CreatorSessions {
         } catch (error) {
             if (owned.status().state === 'closed') return;
             const active = error.code === history.activeQueueCode;
-            const reason = active ? activeQueueReason : '无法确认 Builder 队列空闲：' + error.message;
+            const reason = (active ? activeQueueReason : '关闭前无法核实原窗口或 Builder 队列空闲') + '，未发出关闭请求';
             if (!this.protected(owned)) this.hold(reason, { stage: 'idle', identity: {
                 creatorVersion: owned.version, projectPath: owned.project } }, owned);
             try { await owned.disconnect(); }
-            catch (error) {
-                this.uncertain = error.message;
-                throw Object.assign(error, { outcome: 'unknown' });
+            catch {
+                const message = reason + '。现场连接未确认释放，请核对原窗口';
+                this.uncertain = message;
+                throw Object.assign(new Error(message), { outcome: 'unknown' });
             }
             throw Object.assign(new Error(reason, { cause: error }), { outcome: 'unknown', activeQueue: active, owned });
         }

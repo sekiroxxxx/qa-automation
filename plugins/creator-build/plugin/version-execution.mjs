@@ -190,12 +190,14 @@ export async function executeVersions(state, plan, sessions, artifacts, checkpoi
                     row.processState = status.processState;
                     row.pid ??= status.pid;
                 }
+                if (canClose && status?.closeReport) row.closeReport = status.closeReport;
                 row.cleanupState = settlement?.retained ? 'retained' : status?.state || 'not-needed';
                 if (!automatic && canClose && row.verified)
                     finishedVersions.set(targetItemId, session);
             } catch (error) {
                 unsafe = error.message;
                 if (error.activeQueue) sessions.hold(unsafe, { stage: 'idle' }, error.owned);
+                if (error.closeReport) row.closeReport = error.closeReport;
                 Object.assign(row, { state: 'unknown', outcome: 'unknown', cleanupState: 'unconfirmed', reason: error.message });
                 task.errors.push(targetItemId + '：' + error.message);
                 if (automatic && !preserving) {
@@ -225,6 +227,7 @@ export async function executeVersions(state, plan, sessions, artifacts, checkpoi
             await sessions.closeRetainedVersions(finishedVersions, (targetItemId, status) => {
                 const row = task.actualTarget.versionItems.find(row => row.versionItemId === targetItemId);
                 placeResult(row, status);
+                if (status?.closeReport) row.closeReport = status.closeReport;
                 row.cleanupState = status?.state || 'not-needed';
                 checkpoint();
             });
@@ -233,6 +236,7 @@ export async function executeVersions(state, plan, sessions, artifacts, checkpoi
             if (error.activeQueue) sessions.hold(unsafe, { stage: 'idle' }, error.owned);
             else sessions.uncertain = unsafe;
             const row = task.actualTarget.versionItems.find(row => row.versionItemId === error.targetItemId);
+            if (row && error.closeReport) row.closeReport = error.closeReport;
             if (row) Object.assign(row, { state: 'unknown', outcome: 'unknown', cleanupState: 'unconfirmed', reason: unsafe });
             task.errors.push(unsafe);
         }

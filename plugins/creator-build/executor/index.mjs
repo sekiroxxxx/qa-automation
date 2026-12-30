@@ -252,7 +252,7 @@ export function createCaseExecution(input, { preparedCases, expectedTarget } = {
                     return () => readSessionQueue(session, builder.platformMap, { requirePanel: true });
                 },
                 build: (builder.host.version.startsWith('2.') ? buildAdapter2.createBuildSession : createBuildSession)(
-                    builder.host.projectPath, builder.builder),
+                    builder.host.projectPath, builder.builder, builder.host.version),
             });
             if (builder.platformMap) Object.defineProperty(result, 'platformMap', { value: builder.platformMap });
             return result;

@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { type TaskPreview } from "@qa/automation-contracts";
 import {
+  bindingProblem,
   previewInputSchema,
   suiteInputSchema,
   suiteStepError,
@@ -110,7 +111,25 @@ export class SuiteRunner {
         const { requestId } = input;
         const blocked = await this.repeatBlock(input);
         if (blocked) throw Error(blocked);
-        input.environment = await bindEnvironment(input.environment);
+        // Normalize only environments actually used by this plan. Complete
+        // overrides do not depend on a default project still being installed.
+        const overrides = input.stepEnvironments;
+        let defaultBound = false;
+        for (const [i, step] of input.suite.steps.entries()) {
+          const id = step.stepId;
+          try {
+            if (overrides && Object.hasOwn(overrides, id))
+              overrides[id] = await bindEnvironment(overrides[id]);
+            else if (!defaultBound) {
+              input.environment = await bindEnvironment(input.environment);
+              defaultBound = true;
+            }
+          } catch (error) {
+            throw suiteStepError(i, step, error);
+          }
+        }
+        const problem = bindingProblem(input);
+        if (problem) throw Error(problem);
         const catalog = this.host.catalog();
         const steps: SuiteStepPlan[] = [];
         try {

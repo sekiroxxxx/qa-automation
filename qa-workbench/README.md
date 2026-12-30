@@ -60,6 +60,19 @@ npm run test:packaged -- path/to/with-creator.zip --expect-creator
 
 本地临时签名仅用于本机试验。跨机器交付需单独核对目标机首次启动。需要 macOS 签名及公证时，配置 `QA_WORKBENCH_MAC_SIGN_IDENTITY` 与 `QA_WORKBENCH_MAC_NOTARY_PROFILE` 后显式使用 `--notarize`。Windows 成品在对应平台独立验证。
 
+### QA 集成候选
+
+需要同时核对桌面和集合 CLI 时，在对应系统的本目录执行以下命令。先准备 Node.js 24.2+、锁定依赖的 npm 缓存和本机平台、架构对应的 Electron ZIP。可指定 `QA_ELECTRON_ZIP_DIR`。macOS 需使用带有效签名的 Node，保留其原始签名与文件摘要。
+
+```sh
+npm run package:integrated
+npm run test:packaged -- "release/实际文件名.zip" --expect-integrated
+```
+
+此选项独立使用，不与原体验包参数组合。它复用[运行目录](scripts/RUNTIME.md)的离线装配，在 Electron 外壳内带齐三个插件、配套 Node、集合命令和核验脚本。第二条只检查包体。另可用 `node tests/integrated-runtime.mjs` 在临时目录检查资源移动、旧偏好、混装与历史读取，不生成 ZIP 或打开产品。
+
+记录内外清单中的构建号、源码基线、输入摘要和 ZIP 摘要。含未提交改动时，基线只能标识起点。双端交付前须由同一远端提交的干净副本分别组包，并在两端各自验收实际桌面与命令行。集成候选使用 Mac 临时签名或 Windows 未签名方式，未提供安装、发布或自动升级流程。
+
 ### 独立升级核对
 
 从已保存的执行器目录或随包目录中加载实际入口。工作台不会自动覆盖用户的目录选择。在「工程设置 → 执行器信息」核对随包或外置来源、绝对入口、执行器版本、协议、工作台构建号与代码摘要。原目录替换代码后，完成任务并重启工作台。任务的技术详情保留本轮本机来源，旧记录或外部导入记录不补写当前来源。代码摘要用于区分运行源码及锁定输入，不能替代整个包的文件摘要、签名或依赖校验。

@@ -104,7 +104,7 @@ export function applyAgcMaterialCheck(result, row) {
 
 export function applyVerification(result, row, verification) {
     if (!verification || (!row.task && result.status !== 'passed')) return;
-    const checks = verificationRules.evaluateChecks(verification, row.task, row.artifactCheck, row);
+    const checks = verificationRules.evaluateReportedChecks(verification, row);
     result.checks.push(...checks);
     const failure = verificationRules.requiredFailure(verification, checks);
     if (failure && result.status === 'passed') {

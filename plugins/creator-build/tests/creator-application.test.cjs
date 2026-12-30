@@ -8,18 +8,19 @@ const { setTimeout: delay } = require('node:timers/promises');
 const json = async path => JSON.parse(await readFile(path, 'utf8'));
 const scope = (draftId, inputRev = 1) => ({ draftId, inputRev, chainId: 'build' });
 
-async function fixture(t, { pause, makeExecution, automatic, inspectPreparationWindow, observe } = {}) {
+async function fixture(t, { pause, makeExecution, automatic, inspectPreparationWindow, observe,
+    firstVersion = '2.4.12', inspectWindow } = {}) {
     const { createPlugin } = await import('../plugin/index.mjs');
     const { CreatorSessions } = await import('../executor/session.mjs');
     const root = await realpath(await mkdtemp(join(tmpdir(), 'creator-admission-')));
     const context = { outputDirectory: join(root, 'tasks'), dataDirectory: join(root, 'data') };
     const calls = [], instances = [];
     const versions = [];
-    for (const [id, version] of [['A', '2.4.12'], ['B', '3.8.7']]) {
+    for (const [id, version] of [['A', firstVersion], ['B', '3.8.7']]) {
         const projectPath = join(root, id);
         await mkdir(join(projectPath, 'assets'), { recursive: true });
-        await writeFile(join(projectPath, id === 'A' ? 'project.json' : 'package.json'),
-            JSON.stringify(id === 'A' ? { version } : { creator: { version } }));
+        await writeFile(join(projectPath, version.startsWith('2.') ? 'project.json' : 'package.json'),
+            JSON.stringify(version.startsWith('2.') ? { version } : { creator: { version } }));
         versions.push({ creatorPath: root, dashboardPath: root, launchMode: 'dashboard', versionItemId: id, projectPath, version });
     }
     function request(requestId, items = versions) {
@@ -29,8 +30,9 @@ async function fixture(t, { pause, makeExecution, automatic, inspectPreparationW
     function open({ taskId, versionItemId, version, projectPath }) {
         calls.push({ taskId, versionItemId, projectPath });
         let state = 'connected';
-        return { project: projectPath, version,
-            status: () => ({ state, processState: state === 'closed' ? 'closed' : 'running', pid: 123,
+        const pid = firstVersion === '3.8.8' && version === '3.8.7' ? 124 : 123;
+        return { project: projectPath, version, inspectWindow,
+            status: () => ({ state, processState: state === 'closed' ? 'closed' : 'running', pid,
                 actualVersion: version, projectPath, taskId, versionItemId }),
             connect() { state = 'connected'; return this; },
             checkProcess() { return this.status().processState; },
@@ -864,6 +866,70 @@ async function successfulWebBuild(session, selection) {
         }] },
     };
 }
+
+test('retained editor: two confirmed Web rounds rotate only the current protected default reference', async t => {
+    const safe = { automationOwned: true, humanEditing: false, loginPending: false, safeToClose: true, reasons: [] };
+    const input = { ...safe, safeToClose: false, humanEditing: true, reasons: ['input-observed'], builderEdits: 0 };
+    let executions = 0;
+    const { plugin, versions, request, calls, finished, create } = await fixture(t, {
+        firstVersion: '3.8.8',
+        inspectWindow() { return this.version === '3.8.7' ? input : safe; },
+        makeExecution: ({ cases: [selection] }) => session => {
+            executions++;
+            return successfulWebBuild(session, selection);
+        },
+    });
+    const plan = request('web-1');
+    delete plan.target.buildMode;
+    plan.targetDefinitions = [];
+    plan.collection.groups = [];
+    for (const target of versions) {
+        const targetItemId = target.versionItemId;
+        const prepared = await plugin.prepareCases({ chainId: 'build', targetItemId, target,
+            requestId: 'read-' + targetItemId }, binding());
+        assert.equal(prepared.status, 'ready');
+        const [def] = prepared.definitions;
+        plan.targetDefinitions.push({ targetItemId, definitions: prepared.definitions });
+        plan.collection.groups.push({ groupId: 'web-' + targetItemId, targetItemId, title: 'Web', scopeId: 'web-desktop',
+            members: [{ instanceId: 'case-' + targetItemId, caseId: def.id, caseRevision: def.revision,
+                parameters: { useCurrentConfiguration: true } }] });
+    }
+    async function run(n) {
+        plan.requestId = 'web-' + n;
+        const preview = await plugin.preview(plan, { ...scope('main', n),
+            origin: { targets: versions.map(v => ({ targetItemId: v.versionItemId, bindingRev: 1 })) } });
+        assert.equal(preview.canStart, true, preview.reason);
+        assert.equal(preview.plannedSubmissions, 2);
+        await plugin.beginConfirmation({ requestId: plan.requestId, previewId: preview.id });
+        const task = await finished(await plugin.start(preview.id));
+        assert.equal(task.outcome, 'passed', task.errors.join());
+        assert.ok(task.targetUses.every(use => use.state === 'released'));
+        const [a, b] = task.actualTarget.versionItems;
+        assert.deepEqual([a.pid, b.pid], [123, 124]);
+        assert.equal(a.retention.windowCheck.safeToClose, true);
+        assert.deepEqual(b.retention.windowCheck.reasons, ['input-observed', 'editing']);
+        assert.equal(b.cleanupState, 'retained');
+        assert.ok(b.sessionRef, 'protected 3.8.7 window missing from round ' + n);
+        return { ...b.sessionRef, taskId: task.id, targetItemId: 'B', ownerRequestId: task.requestId };
+    }
+    const old = await run(1);
+    assert.equal((await action(plugin, 'querySession', old)).status, 'available');
+    const current = await run(2);
+    assert.equal(current.sessionId, old.sessionId);
+    assert.notEqual(current.referenceId, old.referenceId);
+    assert.equal((await action(plugin, 'querySession', old)).status, 'unknown');
+    assert.equal((await action(plugin, 'closeSession', { ...old, requestId: 'old-close' })).status, 'unknown');
+    assert.equal((await action(plugin, 'querySession', { ...current, taskId: old.taskId })).status, 'unknown');
+    assert.equal((await action(plugin, 'querySession', current)).status, 'available');
+    const refused = await action(plugin, 'closeSession', { ...current, requestId: 'new-close' });
+    assert.equal(refused.status, 'blocked');
+    assert.match(refused.reason, /输入事件.*未发出/);
+    assert.equal((await action(plugin, 'queryOperation', { operationId: 'new-close' })).status, 'blocked');
+    assert.equal((await action(create().plugin, 'querySession', current)).status, 'unknown');
+    assert.equal((await plugin.detail(old.taskId)).record.task.actualTarget.versionItems[1].sessionRef.referenceId, old.referenceId);
+    assert.equal(executions, 4);
+    assert.equal(calls.length, 2);
+});
 
 for (const [grouped, retain] of [[false, true], [true, true], [true, undefined], [true, false]])
 test(`single-target definitions keep the original binding during confirmation, grouped=${grouped}, retain=${retain}`, async t => {

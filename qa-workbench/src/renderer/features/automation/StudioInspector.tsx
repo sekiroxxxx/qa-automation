@@ -1,3 +1,5 @@
+import { useEffect, useState } from "react";
+import { lookupPreparationNotice } from "./buildReferences";
 import { Dialog } from "../../components/Dialog";
 import { sameCreatorTarget } from "./buildStudioModel";
 import { versionTitle } from "./BuildVersionTargets";
@@ -6,6 +8,7 @@ import { DashboardSessionPanel } from "./CreatorSessionPanel";
 import { type StudioParts } from "./useBuildStudio";
 
 export function StudioInspector({
+  receiptHost,
   showInspector,
   showingScene,
   dashboard,
@@ -36,6 +39,25 @@ export function StudioInspector({
   setStartedQueue,
   setEditQueue,
 }: StudioParts["studioInspector"]) {
+  const requestId = bucket?.attempt?.requestId;
+  const targetItemId = bucket?.targetItemId;
+  const original = bindingNotice?.requestId === requestId ? bindingNotice : undefined;
+  // An explicit close or handoff already has its own confirmed result.
+  const readReceipt =
+    visible && showInspector && showingScene && !!bucket?.attempt?.status &&
+    !activeUse?.awaitingResult && (!original || original.ended || !!activeUse);
+  const [receipt, setReceipt] = useState<{ key: string; note: string }>();
+  const key = JSON.stringify([receiptHost, targetItemId, requestId]);
+  useEffect(() => {
+    setReceipt(undefined);
+    if (!readReceipt || !receiptHost || !targetItemId || !requestId) return;
+    let current = true;
+    void lookupPreparationNotice(window.qa, { hostId: receiptHost, targetItemId, requestId }).then(
+      note => { if (current && note) setReceipt({ key, note }); },
+      () => { /* No live receipt. Keep the original observation and no controls. */ },
+    );
+    return () => { current = false; };
+  }, [readReceipt, receiptHost, targetItemId, requestId, key]);
   if (!showInspector) return null;
   if (showingScene) {
     const close = () => {
@@ -64,10 +86,9 @@ export function StudioInspector({
           collectionId={roundDraft.collection.id}
           preparationRef={sessionOwner}
           preparationNotice={
-            bindingNotice &&
-            bindingNotice.requestId === bucket?.attempt?.requestId
-              ? bindingNotice.note
-              : undefined
+            readReceipt && receipt?.key === key
+              ? receipt.note
+              : original?.note
           }
           onPreparationEnded={endPreparationBinding}
           draftId={ownerId}

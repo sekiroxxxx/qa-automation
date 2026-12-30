@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "id": "pink-duplicate-name-stale-y",
+  "title": "同名节点切换 · 上一节点 Y 预期",
+  "revision": 1,
+  "steps": [
+    {
+      "stepId": "editor",
+      "materialIds": [
+        "assets/duplicate-name-selection.scene",
+        "assets/duplicate-name-selection.scene.meta"
+      ],
+      "collection": {
+        "id": "duplicate-name-selection",
+        "title": "同名节点切换与位置归属",
+        "pluginId": "pink-editor",
+        "chainId": "editor",
+        "revision": "1",
+        "cases": [
+          {
+            "caseId": "editor.duplicate-name-selection",
+            "instanceId": "duplicate-name-01",
+            "caseRevision": "1",
+            "parameters": {
+              "expectPreviousY": true
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

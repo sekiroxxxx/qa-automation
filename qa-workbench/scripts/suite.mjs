@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
+import { ZodError } from "zod";
 import { PluginHost } from "../dist-electron/main/plugin-host/index.js";
 import { InvalidSuiteRecord } from "../dist-electron/main/plugin-host/suite-record.js";
 import {
@@ -26,6 +27,7 @@ const { values: f } = parseArgs({
     port: str,
     version: str,
     materials: str,
+    "step-environments": str,
     run: flag,
     list: flag,
     view: str,
@@ -34,12 +36,20 @@ const { values: f } = parseArgs({
   },
 });
 const print = (value) => console.log(JSON.stringify(value, null, 2));
-const read = async (path) => JSON.parse(await readFile(path, "utf8"));
+async function read(path, label) {
+  const text = await readFile(path, "utf8");
+  try {
+    return JSON.parse(text.replace(/^\uFEFF/, ""));
+  } catch (cause) {
+    throw Error(label + "不是有效的 JSON 文件：" + path, { cause });
+  }
+}
 if (
   !f.data ||
   f["runtime-root"] === "" ||
   [f.view, f.recover, f.list, f.suite].filter(Boolean).length !== 1 ||
   (f.run && !f.suite) ||
+  (f["step-environments"] !== undefined && !f.suite) ||
   (f.suite && (!f.executable || !f.project))
 )
   throw Error(
@@ -141,24 +151,41 @@ async function main() {
     }
     return display(await api.suiteDetail(f.recover));
   }
-  const suite = portableSuite(await read(f.suite));
-  const ids = [...new Set(suite.steps.map((s) => s.collection.pluginId))];
-  await load(ids);
   const requestId = randomUUID();
-  const plan = await api.previewSuite({
-    requestId,
-    draftId: randomUUID(),
-    inputRev: 1,
-    suite,
-    ...(f["repeat-of"] && { repeatOf: f["repeat-of"] }),
-    environment: {
-      executable: resolve(f.executable),
-      projectPath: resolve(f.project),
-      port: Number(f.port ?? 9222),
-      ...(f.version !== undefined && { version: f.version }),
-      ...(f.materials && { materialsPath: resolve(f.materials) }),
-    },
-  });
+  let plan, ids;
+  try {
+    const suite = portableSuite(await read(f.suite, "集合"));
+    const bindings = f["step-environments"];
+    const stepEnvironments =
+      bindings === undefined ? undefined : await read(bindings, "本机环境");
+    ids = [...new Set(suite.steps.map((s) => s.collection.pluginId))];
+    await load(ids);
+    plan = await api.previewSuite({
+      requestId,
+      draftId: randomUUID(),
+      inputRev: 1,
+      suite,
+      ...(stepEnvironments !== undefined && { stepEnvironments }),
+      ...(f["repeat-of"] && { repeatOf: f["repeat-of"] }),
+      environment: {
+        executable: resolve(f.executable),
+        projectPath: resolve(f.project),
+        port: Number(f.port ?? 9222),
+        ...(f.version !== undefined && { version: f.version }),
+        ...(f.materials && { materialsPath: resolve(f.materials) }),
+      },
+    });
+  } catch (error) {
+    const issue = error instanceof ZodError && error.issues[0];
+    const reason = issue
+      ? `请核对 ${issue.path.join(".")} · ${issue.message}`
+      : error instanceof Error
+        ? error.message
+        : String(error);
+    console.error("集合预览失败，未启动任务：" + reason);
+    process.exitCode = 1;
+    return;
+  }
   print(plan);
   if (!plan.canStart) throw Error("整轮预览尚未就绪");
   if (!f.run) return;

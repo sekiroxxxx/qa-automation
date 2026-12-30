@@ -91,6 +91,7 @@ function LiveSession({
     sessionRef: { sessionId, referenceId },
   } = owner;
   const [declared, setDeclared] = useState<string[]>([]);
+  const [unavailable, setUnavailable] = useState("");
   const [actions, setActions] = useState<Operation[]>([]);
   const [connectionState, setConnectionState] = useState("待核对");
   const [note, setNote] = useState("");
@@ -118,15 +119,22 @@ function LiveSession({
     void window.qa
       .plugins()
       .then((catalog) => {
-        if (!active || catalog.hostId !== hostId) return;
+        if (!active) return;
+        if (catalog.hostId !== hostId) {
+          setUnavailable("当前宿主与原请求不一致。");
+          return;
+        }
         const chain = catalog.plugins
           .find((p) => p.id === "creator-build")
           ?.chains.find((c) => c.id === "build");
-        if (!chain?.supportsSessionRefs) return;
-        const names = chain.setupActions?.map((a) => a.id) ?? [];
-        if (names.includes("querySession")) setDeclared(names);
+        const names = chain?.setupActions?.map((a) => a.id) ?? [];
+        if (chain?.supportsSessionRefs && names.includes("querySession"))
+          setDeclared(names);
+        else setUnavailable("当前执行器未提供窗口查询能力。");
       })
-      .catch(() => {});
+      .catch((error) => {
+        if (active) setUnavailable("读取执行器目录失败 · " + message(error));
+      });
     return () => {
       active = false;
       mount.current = false;
@@ -143,6 +151,8 @@ function LiveSession({
     return result.items[0].values;
   };
   function apply(result: Reply, expected?: Operation) {
+    if (!expected && result.historical === true)
+      throw new Error("仅有历史回报，当前窗口状态待核对。");
     if (expected === "closeSession" && result.status === "unknown") {
       const op = pending.get(ownerKey);
       if (op && result.requestId === op.id) {
@@ -259,7 +269,11 @@ function LiveSession({
           visibleActions.length === 1 && visibleActions[0] === "unbindSession"
             ? "当前仅可解除本次绑定"
             : undefined,
-          new Date(reference.data.observedAt).toLocaleTimeString(),
+          !visibleActions.length ? "当前未开放管理操作" : undefined,
+          typeof result.observedAt === "string" &&
+          Number.isFinite(Date.parse(result.observedAt))
+            ? "查询于 " + new Date(result.observedAt).toLocaleTimeString()
+            : undefined,
         ]
           .filter(Boolean)
           .join(" · "),
@@ -271,6 +285,7 @@ function LiveSession({
     // Timers may be delayed in a background window. An expired click can
     // refresh the observation, but must never replay the requested operation.
     if (action && Date.now() >= validUntil.current) action = undefined;
+    const prior = pending.get(ownerKey);
     validUntil.current = 0;
     lock.current = true;
     clearTimeout(expiry.current);
@@ -279,7 +294,6 @@ function LiveSession({
     setNote("");
     setActions([]);
     try {
-      const prior = pending.get(ownerKey);
       if (prior) {
         if (!declared.includes("queryOperation"))
           throw new Error("原操作待核对，未重新发起。");
@@ -298,7 +312,13 @@ function LiveSession({
       } else apply(await invoke("querySession", { sessionId, referenceId }));
     } catch (e) {
       if (mount.current)
-        setNote((pending.has(ownerKey) ? "处置待核对 · " : "") + message(e));
+        setNote(
+          pending.has(ownerKey)
+            ? "处置待核对 · " + message(e)
+            : action || prior
+              ? message(e)
+              : "未取得实时操作 · " + message(e) + " 请核对原 Creator 窗口。",
+        );
     } finally {
       lock.current = false;
       if (mount.current) setBusy(false);
@@ -307,9 +327,15 @@ function LiveSession({
   useEffect(() => {
     if (declared.includes("querySession")) void perform();
   }, [declared]);
-  if (!declared.length && !details) return null;
   const controls = (
     <div className="toolbar" aria-label="Creator 现场管理">
+      {!declared.length && (
+        <small role="status">
+          {unavailable
+            ? unavailable + " 请核对原 Creator 窗口。"
+            : "正在核对窗口管理能力…"}
+        </small>
+      )}
       {!ended && declared.length > 0 && (
         <button type="button" disabled={busy} onClick={() => void perform()}>
           {pending.has(ownerKey) ? "核对原操作" : "查询现场"}
@@ -324,6 +350,9 @@ function LiveSession({
           {labels[action]}
         </button>
       ))}
+      {actions.includes("closeSession") && (
+        <small>关闭前会重新核对窗口和使用权。</small>
+      )}
       {note && <small role="status">{note}</small>}
     </div>
   );

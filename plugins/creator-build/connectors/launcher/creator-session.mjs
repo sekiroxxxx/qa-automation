@@ -4,7 +4,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { chromium } from 'playwright-core';
 import { LaunchError, checkStop, deadline, ownWebSocket, remaining, waitFor, withDeadline } from './common.mjs';
 import { projectIdentity } from './project.mjs';
-import { windowObservation } from './window-observation.mjs';
+import { confirmedExitText, windowObservation, windowReasonText } from './window-observation.mjs';
 import { loginInstructions, visibleLoginPrompt } from './observed-controls.mjs';
 
 export function pagePath(url, appPath, windows = process.platform === 'win32') {
@@ -205,26 +205,44 @@ export function reportStatus(observer, status) {
 // A native save/quit confirmation is left entirely to Creator and the QA user.
 function requestNativeQuit({ key, major, until }) {
   const marker = window[Symbol.for(key)]?.read();
-  if (Date.now() >= until || !marker?.tracked || !marker.ready || marker.inputObserved || marker.modified || marker.modalVisible)
-    return false;
+  if (Date.now() >= until) return 'expired';
+  if (!marker?.tracked || !marker.ready) return 'document-loading';
+  if (marker.inputObserved) return 'input-observed';
+  if (marker.modified) return 'modified';
+  if (marker.modalVisible) return 'modal-visible';
   if (major === '3' && typeof Editor.App?.quit === 'function') {
     Editor.App.quit();
     return true;
   }
   if (major === '2') {
     let app;
-    try { app = require('electron').remote?.app; } catch { return false; }
+    try { app = require('electron').remote?.app; } catch { return 'api-unavailable'; }
     if (typeof app?.quit === 'function') {
       app.quit();
       return true;
     }
   }
-  return false;
+  return 'api-unavailable';
+}
+
+const refusalCodes = new Set(['expired', 'document-loading', 'input-observed', 'modified', 'modal-visible', 'api-unavailable']);
+const closeStages = {
+  identity: '原进程和工程身份核验', window: '工具接入后的窗口核验',
+  dispatch: '原生关闭请求', exit: '原进程退出核验', pending: '上次关闭核对',
+};
+
+function closeMessage({ phase, request, exit, reasons }) {
+  if (exit === 'closed') return closeStages[phase] + '期间，' + confirmedExitText(request);
+  const why = reasons.length ? windowReasonText(reasons) : '未通过';
+  const result = request === 'not-sent' ? '未发出关闭请求，保留窗口'
+    : (request === 'sent' ? '已发出关闭请求' : '关闭请求是否发出未确认') + '，请核对原进程是否退出，勿重复关闭';
+  return closeStages[phase] + '，' + why + '。' + result;
 }
 
 export function creatorSession(host, owner, app, project, target, observer, template, directoryIdentity) {
   let connection, detaching, terminal, identity;
-  let quitPending = false;
+  // Both an acknowledged request and a lost reply forbid a second quit.
+  let quitPending;
   let processState = 'running';
   let detail = {};
   let queue = Promise.resolve();
@@ -285,7 +303,8 @@ export function creatorSession(host, owner, app, project, target, observer, temp
     if (terminal) throw new LaunchError('session', '会话已解除，请重新接入');
   }
   function failure(error, outcome = 'unknown') {
-    publish({ stage: error.stage || 'session', reason: error.message, outcome });
+    publish({ stage: error.stage || 'session', reason: error.message, outcome,
+      ...(error.closeReport && { closeReport: error.closeReport }) });
     return Object.assign(error, { session, outcome });
   }
   async function verifyPage(active, until, signal) {
@@ -352,7 +371,7 @@ export function creatorSession(host, owner, app, project, target, observer, temp
     await verifyPage(active, until, signal);
     return evidence;
   }
-  async function confirmExit(until) {
+  async function confirmExit(until, request) {
     if (processState !== 'closed') {
       processState = 'unknown';
       await waitFor(() => withDeadline(async () =>
@@ -363,7 +382,7 @@ export function creatorSession(host, owner, app, project, target, observer, temp
     // unconfirmed quit or trigger a second shutdown request.
     try { await detachUntil(until); } catch {}
     processState = 'closed';
-    return publish();
+    return publish(request ? { closeReport: { phase: 'exit', request, exit: 'closed', reasons: [] } } : {});
   }
   const session = {
     pid: owner.pid, project, template, startedAt: owner.startedAt, directoryIdentity,
@@ -442,8 +461,11 @@ export function creatorSession(host, owner, app, project, target, observer, temp
         assertCanControl();
         const until = deadline(timeoutMs);
         let closeIssued = false;
+        let phase = 'identity', reasons = [];
+        let windowControl = 'unverified';
         try {
-          if (await refreshProcess(until, 'session-close') === 'closed') return await confirmExit(until);
+          if (await refreshProcess(until, 'session-close') === 'closed')
+            return await confirmExit(until, requireSafe ? quitPending || 'not-sent' : undefined);
           if (!requireSafe) {
             // Independent CLI and connection queues retain their explicit
             // process-disposition contract.
@@ -455,18 +477,28 @@ export function creatorSession(host, owner, app, project, target, observer, temp
             return await confirmExit(until);
           }
           if (quitPending) {
+            phase = 'pending';
             closeIssued = true;
             throw new LaunchError('session-close', '原关闭请求尚未确认，保留窗口');
           }
           const active = await attach(until);
+          phase = 'window';
           const evidence = await inspect(active, until);
-          if (!evidence.safeToClose || active !== connection || !connected())
-            throw new LaunchError('session-close', '无法确认窗口可安全关闭，保留窗口');
-          if (await refreshProcess(until, 'session-close') === 'closed') return await confirmExit(until);
+          const changed = active !== connection || !connected();
+          if (!changed && evidence.automationOwned === true) windowControl = 'executor';
+          if (!evidence.safeToClose || changed) {
+            reasons = [...evidence.reasons];
+            if (evidence.loginPending) reasons.push('login');
+            if (changed) reasons.push('connection-changed');
+            throw new LaunchError('session-close', '关闭前窗口检查未通过');
+          }
+          phase = 'identity';
+          if (await refreshProcess(until, 'session-close') === 'closed') return await confirmExit(until, 'not-sent');
+          phase = 'dispatch';
           publish({}, 'closing');
           remaining(until, 'session-close');
           closeIssued = true;
-          quitPending = true;
+          quitPending = 'unknown';
           let accepted;
           try {
             accepted = await withDeadline(() => active.page.evaluate(requestNativeQuit,
@@ -476,14 +508,27 @@ export function creatorSession(host, owner, app, project, target, observer, temp
             // Only the disappearance of the original PID confirms exit.
             if (Date.now() >= until) throw error;
           }
-          if (accepted === false) {
+          if (refusalCodes.has(accepted)) {
             closeIssued = false;
-            quitPending = false;
+            quitPending = undefined;
+            reasons = [accepted];
             throw new LaunchError('session-close', '原生关闭请求未发出，保留窗口');
           }
+          if (accepted === true) quitPending = 'sent';
+          phase = 'exit';
           active.verified = false;
-          return await confirmExit(until);
+          return await confirmExit(until, quitPending);
         } catch (error) {
+          if (requireSafe) {
+            if (error.code === 'LAUNCH_TIMEOUT') reasons.push('expired');
+            else if (error.message === loginInstructions) reasons.push('login');
+            else if (error.stage === 'creator-identity') reasons.push('identity-unverified');
+            else if (error.stage === 'playwright') reasons.push('connection-changed');
+            const closeReport = { phase, windowControl, request: quitPending || 'not-sent',
+              exit: processState === 'closed' ? 'closed' : 'unconfirmed', reasons };
+            error = Object.assign(new LaunchError(error.stage || 'session-close', closeMessage(closeReport)),
+              { closeReport, code: error.code });
+          }
           throw failure(Object.assign(error, { closeIssued }), closeIssued || !requireSafe ? 'unknown' : 'blocked');
         }
       });
