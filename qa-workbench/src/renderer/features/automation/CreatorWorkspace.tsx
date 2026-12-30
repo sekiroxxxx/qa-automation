@@ -1,4 +1,4 @@
-import { useId, type ReactNode } from "react";
+import { createContext, useContext, useId, type ReactNode } from "react";
 import type { VersionChoice } from "../../../domain/automation/versionChoices";
 
 import { StudioIcon } from "./StudioIcon";
@@ -12,17 +12,38 @@ import {
 import type { BuildTarget } from "./buildStudioModel";
 
 type Page = "work" | "library" | "history";
+
+// A location within this open workbench, never a persisted session reference.
+export type ReportOwner = {
+  hostId: string;
+  taskId: string;
+  requestId: string;
+  startedAt: string;
+};
+export type ReportLocation = ReportOwner & {
+  targetItemId: string;
+};
+export const ReportNavigation = createContext<{
+  restored?: boolean;
+  returning?: ReportLocation;
+  follow?: (owner: ReportOwner) => void;
+  remember?: (location: ReportLocation) => void;
+  forget?: (location: ReportLocation) => void;
+  resume?: () => void;
+}>({});
+
 export function CreatorNav({
   page,
   go,
-
+  preventResume,
   children,
 }: {
   page: Page;
   go: (p: Page) => void;
-
+  preventResume?: boolean;
   children?: ReactNode;
 }) {
+  const { resume } = useContext(ReportNavigation);
   return (
     <header className="v4-head">
       <div className="workspace-brand">
@@ -68,6 +89,16 @@ export function CreatorNav({
         ))}
       </nav>
       {children}
+      {resume && (
+        <button
+          className="text-button"
+          onClick={resume}
+          disabled={preventResume}
+          title="回到最近有保留窗口的报告，重新查询现场"
+        >
+          返回本轮报告
+        </button>
+      )}
     </header>
   );
 }

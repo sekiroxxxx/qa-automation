@@ -6,6 +6,8 @@ import {
   type StableCase,
 } from "../../../domain/automation/stableCases";
 import { Dialog, PathInput } from "../../components/Dialog";
+import { chooseFile, download } from "../../browserBridge";
+import { exportStable, importStable } from "./stableFile";
 import { StudioIcon } from "../automation/StudioIcon";
 import { portableSuite } from "../../../domain/automation/suite";
 import { recordedAction } from "./workspaces";
@@ -19,6 +21,7 @@ import {
   type Step,
   type Business,
   type Environment,
+  type LocalSuite,
 } from "./model";
 
 export type Library = {
@@ -27,10 +30,14 @@ export type Library = {
 };
 export function EnvironmentDialog({
   value,
+  stepTitle,
+  useDefault,
   save,
   close,
 }: {
   value: Environment;
+  stepTitle?: string;
+  useDefault?: () => void;
   save: (env: Environment) => void;
   close: () => void;
 }) {
@@ -66,10 +73,21 @@ export function EnvironmentDialog({
   }
   return (
     <Dialog
-      title="本机环境"
+      title={stepTitle ? "步骤环境" : "本机环境"}
       onClose={close}
       footer={
         <>
+          {useDefault && (
+            <button
+              disabled={picking}
+              onClick={() => {
+                useDefault();
+                close();
+              }}
+            >
+              改用默认环境
+            </button>
+          )}
           <button onClick={close}>取消</button>
           <button className="primary" disabled={picking} onClick={commit}>
             保存环境
@@ -77,9 +95,12 @@ export function EnvironmentDialog({
         </>
       }
     >
+      {stepTitle && <strong>{stepTitle}</strong>}
       <p className="ps-help">
-        PinK
-        测试共用此环境。路径只保存在本机，不随集合导出。修改后需要重新预览。
+        {stepTitle
+          ? "仅绑定这一步。请填写完整环境，留空的版本和材料清单不会从默认环境补入。"
+          : "未单独绑定的 PinK 步骤共用此环境。"}
+        路径只保存在本机，不随集合导出。修改后需要重新预览。
       </p>
       <div className="field">
         <label htmlFor="pink-executable">PinK 程序</label>
@@ -136,8 +157,8 @@ export function SavedSuites({
   open,
   close,
 }: {
-  suites: Suite[];
-  open: (s: Suite) => void;
+  suites: LocalSuite[];
+  open: (s: LocalSuite) => void;
   close: () => void;
 }) {
   return (
@@ -153,6 +174,7 @@ export function SavedSuites({
             <strong>{s.title}</strong>
             <small>
               修订 {s.revision}　·　{s.steps.map(nameForStep).join(" → ")}
+              {s.stepEnvironments && "　·　含本机步骤绑定"}
             </small>
           </span>
           <StudioIcon name="next" />
@@ -176,12 +198,65 @@ export function StableDialog({
   close: () => void;
 }) {
   const all = stableRevisions(library.saved, undefined, step.collection);
-  const latest = all.find((s) => s.stable.familyId === step.source?.familyId);
+  const family = all.filter((s) => s.stable.familyId === step.source?.familyId);
+  const latest = family.some((s) => s.stable.revision === step.source?.revision)
+    ? family[0]
+    : undefined;
   const [title, setTitle] = useState(step.collection.title);
   const [error, fail] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState("");
   const [candidate, setCandidate] = useState<Step>();
+  const [notice, inform] = useState("");
+  async function loadFile() {
+    setBusy("导入中…");
+    fail("");
+    inform("");
+    try {
+      const file = await chooseFile();
+      if (!file) return;
+      const entry = importStable(
+        JSON.parse((await file.text()).replace(/^\uFEFF/, "")),
+        b,
+        all,
+      );
+      if (!(await library.save([...library.saved, entry])))
+        throw Error("未保存稳定用例，请检查个人数据。");
+      inform(
+        "已导入「" +
+          entry.collection.title +
+          "」为独立修订 1。当前步骤未改变。",
+      );
+    } catch (e) {
+      fail("导入失败，原用例和步骤保留。" + problem(e));
+    } finally {
+      setBusy("");
+    }
+  }
+  function exportFile(entry: StableCase) {
+    fail("");
+    inform("");
+    try {
+      download(
+        "pink-case-" +
+          entry.collection.id +
+          "-r" +
+          entry.stable.revision +
+          ".json",
+        exportStable(entry, b),
+      );
+      inform(
+        "已请求导出「" +
+          entry.collection.title +
+          "」修订 " +
+          entry.stable.revision +
+          "。",
+      );
+    } catch (e) {
+      fail("无法导出。" + problem(e));
+    }
+  }
   function pick(entry: StableCase) {
+    inform("");
     try {
       setCandidate(applyStable(step, b, entry));
       fail("");
@@ -190,8 +265,9 @@ export function StableDialog({
     }
   }
   async function save(previous?: StableCase) {
-    setBusy(true);
+    setBusy("保存中…");
     fail("");
+    inform("");
     try {
       const entry = stableSnapshot(step, b, title, previous);
       if (!(await library.save([...library.saved, entry])))
@@ -206,7 +282,7 @@ export function StableDialog({
     } catch (e) {
       fail(problem(e));
     } finally {
-      setBusy(false);
+      setBusy("");
     }
   }
   const summary = (s: Step) => (
@@ -237,6 +313,7 @@ export function StableDialog({
       }}
     >
       {error && <p role="alert">{error}</p>}
+      {notice && <p role="status">{notice}</p>}
       {candidate ? (
         <>
           <p>
@@ -257,7 +334,7 @@ export function StableDialog({
           </div>
         </>
       ) : (
-        <fieldset disabled={busy}>
+        <fieldset disabled={!!busy}>
           <p className="ps-help">
             固定当前配置与用例修订，不包含本机路径、续接和步骤依赖。已有引用需单独选择更新。
           </p>
@@ -277,29 +354,47 @@ export function StableDialog({
                 保存为修订 {latest.stable.revision + 1}
               </button>
             )}
-            {busy && <span role="status">保存中…</span>}
+            {latest && <small>基于修订 {step.source?.revision}</small>}
+            {busy && <span role="status">{busy}</span>}
           </div>
-          <h3 className="ps-subtitle">当前业务的修订</h3>
+          <div className="ps-row">
+            <h3 className="ps-subtitle">当前业务的修订</h3>
+            <button onClick={() => void loadFile()}>导入单条用例</button>
+          </div>
+          <p className="ps-help">
+            导入会在当前业务新建一条用例。选用前请先核对修订与参数。
+          </p>
           {!all.length && <p>暂无保存的修订。</p>}
           {all.map((s) => (
-            <button
-              key={s.collection.id}
-              className="ps-open"
-              onClick={() => pick(s)}
-            >
-              <span>
-                <strong>{s.collection.title}</strong>
-                <small>
-                  修订 {s.stable.revision}　·　
-                  {collectionMembers(s.collection).length} 项
-                  {s.stable.familyId === step.source?.familyId &&
-                  s.stable.revision === step.source.revision
-                    ? "　·　当前来源"
-                    : ""}
-                </small>
-              </span>
-              <span>对照并选用 ›</span>
-            </button>
+            <div className="ps-line ps-library-item" key={s.collection.id}>
+              <button className="ps-open" onClick={() => pick(s)}>
+                <span>
+                  <strong>{s.collection.title}</strong>
+                  <small>
+                    修订 {s.stable.revision}　·　
+                    {collectionMembers(s.collection).length} 项
+                    {s.stable.parentRevision &&
+                      "　·　基于修订 " + s.stable.parentRevision}
+                    {s.stable.familyId === step.source?.familyId &&
+                    s.stable.revision === step.source.revision
+                      ? "　·　当前来源"
+                      : ""}
+                  </small>
+                </span>
+                <span>对照并选用 ›</span>
+              </button>
+              <button
+                aria-label={
+                  "导出单条用例 " +
+                  s.collection.title +
+                  " 修订 " +
+                  s.stable.revision
+                }
+                onClick={() => exportFile(s)}
+              >
+                导出单条用例
+              </button>
+            </div>
           ))}
         </fieldset>
       )}

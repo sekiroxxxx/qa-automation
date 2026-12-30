@@ -2332,6 +2332,7 @@ export function useBuildStudio({
       fetchCases,
     },
     studioInspector: {
+      receiptHost: creatorBuild && chain.setupActions?.some(a => a.id === "queryPreparation") ? hostId : undefined,
       showInspector,
       creatorWorkflow,
       dashboardVersion,

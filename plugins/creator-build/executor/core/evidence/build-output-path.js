@@ -3,7 +3,8 @@
 const fs = require('fs');
 const path = require('path');
 const { createHash } = require('node:crypto');
-const { artifactEntry, readContent } = require('./artifact-verification');
+const { artifactEntry, readContent, supportsWebDesktopMd5, webDesktopMd5Id, webDesktopEntryScript,
+    webDesktopMd5Scope } = require('./artifact-verification');
 
 const realpathNative = fs.realpathSync.native || fs.realpathSync;
 const pathKey = value => process.platform === 'win32'
@@ -173,6 +174,29 @@ function captureGeneric(projectPath, prepared, roots, remember) {
     return unscanned;
 }
 
+function webDesktopTemplate(projectPath) {
+    // Both supported Web Desktop hooks can render a project template and
+    // copy project overrides to the finished output. Check the source, not
+    // whether the resulting HTML happens to look like the built-in template.
+    try {
+        const parent = path.join(projectPath, 'build-templates');
+        const root = lstatIfExists(parent);
+        if (!root) return 'default';
+        if (!root.isDirectory() || root.isSymbolicLink()) return 'unknown';
+        const directory = path.join(parent, 'web-desktop');
+        const template = lstatIfExists(directory);
+        if (!template) return 'default';
+        if (!template.isDirectory() || template.isSymbolicLink()) return 'unknown';
+        // The hooks render index.ejs first and then copy project files.
+        // An index.html override therefore takes precedence.
+        for (const name of ['index.html', 'index.ejs']) {
+            const entry = lstatIfExists(path.join(directory, name));
+            if (entry) return entry.isFile() && !entry.isSymbolicLink() ? name : 'unknown';
+        }
+        return 'default';
+    } catch { return 'unknown'; }
+}
+
 function captureArtifacts(projectPath, prepared, version) {
     const entry = artifactEntry(version, prepared.platformId);
     const previous = new Map(), unreadable = new Map();
@@ -196,6 +220,8 @@ function captureArtifacts(projectPath, prepared, version) {
         .filter(item => item.isDirectory()).map(item => path.join(parent, item.name)) : [];
     if (!entry || entry.required === false) baseline.unscanned = captureGeneric(projectPath, prepared.outputPath, roots, remember);
     if (!entry) return baseline;
+    if (supportsWebDesktopMd5(version, prepared.platformId) && typeof prepared.expected?.md5Cache === 'boolean')
+        baseline.webDesktopMd5 = { template: webDesktopTemplate(projectPath), unreadable: new Map() };
     for (const root of roots) {
         const file = path.join(root, entry.file);
         try {
@@ -211,10 +237,26 @@ function captureArtifacts(projectPath, prepared, version) {
             unreadable.set(pathKey(root), error.code || error.message);
         }
     }
+    const md5 = baseline.webDesktopMd5;
+    if (md5?.template === 'default') {
+        for (const root of roots) {
+            try {
+                assertProjectOutput(projectPath, root);
+                for (const name of fs.readdirSync(root)) {
+                    // A lowercase reference can open the same existing file
+                    // via an uppercase alias on a case-insensitive volume.
+                    if (!webDesktopEntryScript.test(name.toLowerCase())) continue;
+                    const file = path.join(root, name);
+                    const stat = lstatIfExists(file);
+                    if (stat?.isFile()) remember(file, stat);
+                }
+            } catch (error) { md5.unreadable.set(pathKey(root), error.code || error.message); }
+        }
+    }
     return baseline;
 }
 
-function verifyFile(projectPath, task, relative, { previous, unreadable }, verification) {
+function verifyFile(projectPath, task, relative, { previous, unreadable }, verification, fingerprintMd5 = false) {
     const entry = inspectArtifact(projectPath, task, relative);
     entry.nativeTaskId = task.id;
     if (entry.status !== 'passed') return entry;
@@ -231,12 +273,14 @@ function verifyFile(projectPath, task, relative, { previous, unreadable }, verif
         if (!priorDigest && previous.has(key)) throw new Error('BUILD_ARTIFACT_UNCHANGED');
         if (!stat.isFile() || size <= 0 || size !== entry.size) throw new Error('BUILD_ARTIFACT_CHANGED');
         const hash = createHash('sha256');
+        const md5 = fingerprintMd5 && createHash('md5');
         const chunk = Buffer.alloc(65536);
         const contents = verification && size <= 8 * 1024 * 1024 ? [] : undefined;
         for (let remaining = size; remaining > 0;) {
             const count = fs.readSync(fd, chunk, 0, Math.min(chunk.length, remaining), null);
             if (!count) throw new Error('BUILD_ARTIFACT_CHANGED');
             hash.update(chunk.subarray(0, count));
+            if (md5) md5.update(chunk.subarray(0, count));
             contents?.push(Buffer.from(chunk.subarray(0, count)));
             remaining -= count;
         }
@@ -247,6 +291,7 @@ function verifyFile(projectPath, task, relative, { previous, unreadable }, verif
         const sha256 = hash.digest('hex');
         if (priorDigest === sha256) throw new Error('BUILD_ARTIFACT_UNCHANGED');
         return { ...entry, sha256,
+            ...(md5 && { md5Prefix: md5.digest('hex').slice(0, 5) }),
             ...(verification && { readings: readContent(verification, contents && Buffer.concat(contents).toString('utf8')) }) };
     } catch (error) {
         const reason = error.code || error.message;
@@ -274,7 +319,23 @@ function genericOutput(projectPath, task, { previous, unscanned }) {
     return { status: 'unknown', nativeTaskId: task.id, reason: '未发现本轮写入的非空产物，无法确认归属' };
 }
 
-function checkBuildArtifact(projectPath, task, baseline, verification) {
+function checkWebDesktopMd5(projectPath, task, admission, baseline, readings) {
+    const before = baseline.webDesktopMd5;
+    if (!before || admission?.id !== task.id || admission.outputPath !== task.outputPath) return;
+    const scope = {
+        templateBefore: before.template, templateAfter: webDesktopTemplate(projectPath),
+        debugAdmission: admission.artifactDebug, debugTerminal: task.artifactDebug,
+    };
+    if (webDesktopMd5Scope(scope).applicable !== true) return { scope };
+    const reference = readings?.find(({ id }) => id === webDesktopMd5Id);
+    const name = reference?.actual;
+    if (typeof name !== 'string' || !webDesktopEntryScript.test(name))
+        return { scope, reason: reference?.reason || '缺少本任务的入口脚本引用' };
+    return { scope, script: verifyFile(projectPath, task, name, { previous: baseline.previous, unreadable: before.unreadable },
+        undefined, name !== 'index.js') };
+}
+
+function checkBuildArtifact(projectPath, task, baseline, verification, admission) {
     if (task.state !== 'success') return;
     const entry = baseline?.entry ?? task.artifactEntry ?? artifactEntry(undefined, task.builderPlatform);
     const extra = entry && entry.file !== 'index.html' ? entry : {};
@@ -290,6 +351,10 @@ function checkBuildArtifact(projectPath, task, baseline, verification) {
         assertTaskOutput(projectPath, task.outputPath, baseline.outputPath);
         if (!entry) return { ...genericOutput(projectPath, task, baseline), generic: true };
         const checked = verifyFile(projectPath, task, entry.file, baseline, verification);
+        if (checked.status === 'passed' && verification?.checks.some(({ id }) => id === webDesktopMd5Id)) {
+            const md5 = checkWebDesktopMd5(projectPath, task, admission, baseline, checked.readings);
+            if (md5) checked.webDesktopMd5 = md5;
+        }
         if (checked.status !== 'passed' && entry.required === false) {
             checked.status = 'unknown';
             checked.output = genericOutput(projectPath, task, baseline);

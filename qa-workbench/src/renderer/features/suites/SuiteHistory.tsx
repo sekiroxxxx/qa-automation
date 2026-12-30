@@ -2,9 +2,20 @@ import { useEffect, useState } from "react";
 import type { Suite } from "@qa/automation-contracts";
 import type { SuiteReport } from "../../../shared/suite";
 import { Dialog } from "../../components/Dialog";
+import { readStoredDraft } from "../../draftStore";
 import { StudioIcon } from "../automation/StudioIcon";
-import { repeatSelection, uid, type Draft, newDraft } from "./model";
-import { recordedAction } from "./workspaces";
+import {
+  draftSchema,
+  emptyEnvironment,
+  newDraft,
+  overrideFor,
+  repeatSelection,
+  storageKey,
+  uid,
+  withOverride,
+  type Draft,
+} from "./model";
+import { recordedAction, workspaces } from "./workspaces";
 import { useReport, type Runs } from "./useSuiteRuns";
 import { PlanReview, StepStatus } from "./PlanReview";
 
@@ -19,7 +30,25 @@ function RepeatDialog({
 }) {
   const [chosen, set] = useState<string[]>([]);
   const [allow, setAllow] = useState(false);
-  const { suite } = report.plan.input;
+  const { suite, draftId, stepEnvironments } = report.plan.input;
+  // Only the original local draft can supply current overrides. A historical
+  // binding marks the need to rebind when the local value is unavailable.
+  const [local] = useState(() =>
+    ["suite", "repeat", ...workspaces.map((w) => w.id)]
+      .map(
+        (scope) =>
+          draftSchema.safeParse(readStoredDraft(storageKey(scope))).data,
+      )
+      .find((candidate) => candidate?.draftId === draftId),
+  );
+  function localEnvironment(id: string) {
+    return (
+      (local && overrideFor(local, id)) ??
+      (stepEnvironments && Object.hasOwn(stepEnvironments, id)
+        ? emptyEnvironment
+        : undefined)
+    );
+  }
   const { steps, detached, dependencies } = repeatSelection(suite, chosen);
   const unavailable = steps.some((step) => !recordedAction(step));
   const uncertain = dependencies.length > 0 || detached.length > 0;
@@ -31,7 +60,12 @@ function RepeatDialog({
       title: suite.title + " · 复验",
       steps,
     };
-    create(newDraft(copy, report.runId));
+    let draft = newDraft(copy, report.runId);
+    for (const { stepId } of steps) {
+      const env = localEnvironment(stepId);
+      if (env) draft = withOverride(draft, stepId, env);
+    }
+    create(draft);
   }
   return (
     <Dialog
@@ -52,10 +86,13 @@ function RepeatDialog({
     >
       <p className="ps-help">
         勾选需要重测的步骤。将沿用原计划配置，使用当前本机环境，重新预览后才能执行。
+        {stepEnvironments &&
+          "原来单独绑定的步骤只读取本机原草稿，找不到时请重新绑定。"}
       </p>
       {suite.steps.map((s, i) => {
         const auto = dependencies.includes(s);
         const action = recordedAction(s);
+        const binding = localEnvironment(s.stepId);
         return (
           <label key={s.stepId} className="ps-choice">
             <input
@@ -75,6 +112,17 @@ function RepeatDialog({
               {i + 1}. {s.collection.title}
               {auto && "（必要依赖）"}
               {!action && "（缺少匹配的业务适配，无法复验）"}
+              <small className="ps-meta">
+                <br />
+                {binding
+                  ? binding.projectPath
+                    ? "本机步骤环境 · " +
+                      binding.projectPath +
+                      " · 端口 " +
+                      binding.port
+                    : "需重新绑定"
+                  : "使用本机默认环境"}
+              </small>
             </span>
             <StepStatus row={report.steps[i]} />
           </label>

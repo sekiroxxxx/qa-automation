@@ -10,6 +10,7 @@ import {
 } from "../../../domain/automation/versionChoices";
 import {
   buildTaskVersions,
+  retentionReason,
   versionTitle,
   versionValue,
   versionWindowStatus,
@@ -44,7 +45,7 @@ function facts(r: Group | AutomationTask["items"][number]) {
     ...(r.checks ?? []).map((c) =>
       [
         c.title,
-        labels[c.status],
+        c.status === "skipped" ? "未核对" : labels[c.status],
         c.reason,
         c.expected !== undefined && "预期 " + displayValue(c.expected),
         c.actual !== undefined && "实际 " + displayValue(c.actual),
@@ -74,6 +75,30 @@ export function reportData(
   const versions = buildTaskVersions(task);
   const planned = input?.collection.groups ?? [];
   const actual = task.groups ?? [];
+  // V4 direct groups have no targetItemId. The executor still tags their
+  // diagnostics with the single binding from the admitted task.
+  const bindings = detail.host?.origin?.targets;
+  const singleId =
+    bindings?.length === 1 ? bindings[0].targetItemId : undefined;
+  const diagnosticTarget =
+    singleId &&
+    reportFacts(detail).verified &&
+    !task.caseTargets &&
+    !task.targetQueue &&
+    task.requestedTarget.launchMode === "direct" &&
+    task.requestedTarget.versionItems === undefined &&
+    task.actualTarget?.versionItems === undefined &&
+    task.targetUses?.length === 1 &&
+    task.targetUses[0].targetItemId === singleId &&
+    [
+      task.requestedTarget.versionItemId,
+      task.actualTarget?.versionItemId,
+      task.actualTarget?.targetItemId,
+    ].every((v) => v === undefined || v === singleId) &&
+    !planned.some((g) => g.targetItemId) &&
+    !actual.some((g) => g.targetItemId)
+      ? singleId
+      : undefined;
   const sources = recordedSources(origin, !!task.caseTargets);
   const auto = task.requestedTarget.buildMode === "automatic";
   const keys = new Map<string, { targetItemId?: string; groupId: string }>();
@@ -107,9 +132,10 @@ export function reportData(
           check.required && !group?.checks?.some((c) => c.id === check.id),
       ) ?? [];
     const version = versions.find((v) => v.id === id);
-    const cleanup = versionWindowStatus(
-      version?.actual ?? (!id ? task.actualTarget : undefined),
-    );
+    const settled = version?.actual ?? (!id ? task.actualTarget : undefined);
+    const cleanup = [versionWindowStatus(settled), retentionReason(settled)]
+      .filter(Boolean)
+      .join(" · ");
     const target = version?.target ?? (id ? {} : task.requestedTarget);
     const defs = id
       ? input?.targetDefinitions?.find((d) => d.targetItemId === id)
@@ -126,12 +152,20 @@ export function reportData(
       version?.actual?.projectPath ?? target.projectPath,
     );
     const diagnostics =
-      task.diagnostics
-        ?.filter(
-          (d) =>
-            d.groupId === groupId && (!d.targetItemId || d.targetItemId === id),
-        )
-        .map((d) => d.reason) ?? [];
+      task.diagnostics?.filter(
+        (d) =>
+          d.groupId === groupId &&
+          (!d.targetItemId || d.targetItemId === (id ?? diagnosticTarget)),
+      ) ?? [];
+    // Prefer the executor's explanation for a failed check's exact code.
+    // The check in the expanded details still carries the original code.
+    const explained = group?.checks?.find(
+      (c) =>
+        c.status === "failed" &&
+        c.reason &&
+        group.reason === c.reason &&
+        diagnostics.some((d) => d.code === c.reason && d.reason),
+    );
     const failure = items.find((i) => i.status === "failed");
     const status: Status =
       group?.status === "pending" &&
@@ -142,7 +176,11 @@ export function reportData(
     const reason =
       [
         ...new Set(
-          [group?.reason, failure?.reason, ...diagnostics].filter(Boolean),
+          [
+            explained?.title ?? group?.reason,
+            failure?.reason !== group?.reason && failure?.reason,
+            ...diagnostics.map((d) => d.reason),
+          ].filter(Boolean),
         ),
       ].join(" · ") ||
       (!group
@@ -190,7 +228,24 @@ export function reportData(
       status,
       reason,
       conflict: !!failure && status !== "failed",
-      uncovered: verification?.uncovered ?? [],
+      explanations: (group?.checks ?? [])
+        .filter(
+          (c) => c.status === "passed" && c.reason && c.actual !== undefined,
+        )
+        .map(
+          (c) =>
+            c.title + " · 实际 " + displayValue(c.actual) + " · " + c.reason,
+        ),
+      // Some checks can only be classified after submission. Keep the
+      // executor's original verdict and surface skips beside a passed group.
+      uncovered: [
+        ...(verification?.uncovered ?? []),
+        ...(group?.status === "passed"
+          ? (group.checks ?? [])
+              .filter((c) => c.status === "skipped")
+              .map((c) => [c.title, c.reason].filter(Boolean).join(" · "))
+          : []),
+      ],
       details: [
         ...missing.map(
           (c) =>
@@ -315,6 +370,9 @@ function ReportRow({
         <td>
           <strong className="v4-verdict">{labels[row.status]}</strong>
           {row.reason && <p>{row.reason}</p>}
+          {row.explanations.map((text, i) => (
+            <small key={i}>{text}</small>
+          ))}
           {!!row.uncovered.length && (
             <small>未覆盖 · {row.uncovered.join("、")}</small>
           )}

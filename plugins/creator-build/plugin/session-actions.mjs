@@ -36,7 +36,8 @@ export function sessionActions(sessions, application) {
         else if (id === 'releaseSessionRef') values = await sessions.releaseSessionRef(input);
         else if (id === 'queryOperation') values = await sessions.sessionAction(id, input);
         else values = await application.exclusive(() => sessions.sessionAction(id, input));
-        return { message: values.reason || titles[id], items: [{ title: titles[id], values: structuredClone(values) }] };
+        const note = (id === 'resolvePreparation' || id === 'queryPreparation') && sessions.registry?.retirementMessage?.(input);
+        return { message: note || values.reason || titles[id], items: [{ title: titles[id], values: structuredClone(values) }] };
     }
     return { descriptors, supports: id => actions.includes(id), perform };
 }

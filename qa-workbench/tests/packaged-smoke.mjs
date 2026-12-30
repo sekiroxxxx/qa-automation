@@ -6,11 +6,13 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { treeDigest } from "../scripts/stage-trial-resources.mjs";
+import { verifyRuntimeFiles } from "../scripts/verify-runtime.mjs";
 
 const { positionals, values } = parseArgs({
   allowPositionals: true,
   options: {
     "expect-creator": { type: "boolean" },
+    "expect-integrated": { type: "boolean" },
     "expect-empty": { type: "boolean" },
     launch: { type: "boolean" },
   },
@@ -19,10 +21,10 @@ const [archive] = positionals;
 if (
   !archive ||
   positionals.length !== 1 ||
-  (values["expect-creator"] && values["expect-empty"])
+  (values["expect-empty"] && (values["expect-creator"] || values["expect-integrated"]))
 )
   throw new Error(
-    "用法：npm run test:packaged -- <体验包.zip> [--expect-creator | --expect-empty] [--launch]",
+    "用法：npm run test:packaged -- <体验包.zip> [--expect-creator | --expect-empty | --expect-integrated] [--launch]",
   );
 const { platform, arch } = process;
 if (platform !== "win32" && platform !== "darwin")
@@ -76,6 +78,13 @@ try {
   await access(executablePath);
   const app = join(resources, "app");
   assert.deepEqual(await readJson(join(app, "build-info.json")), build);
+  if (values["expect-integrated"]) assert.equal(build.deliveryKind, "integrated");
+  if (build.deliveryKind === "integrated") {
+    assert.equal((await verifyRuntimeFiles(resources)).buildId, build.buildId);
+    await access(join(app, "scripts/suite.mjs"));
+    await access(join(app, "scripts/verify-runtime.mjs"));
+    await access(join(directory, "Creator使用说明.md"));
+  }
   const pkg = await readJson(join(app, "package.json"));
   assert.equal(pkg.version, appVersion);
   assert.equal(pkg.main, "dist-electron/main/index.js");

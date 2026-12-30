@@ -5,6 +5,10 @@ import { z } from "zod";
 import type { TaskRef } from "@qa/automation-contracts";
 import { samePath } from "../../shared/platformPaths.js";
 import {
+  bindingProblem,
+  resolveStepEnvironment,
+} from "../../domain/automation/suite.js";
+import {
   suiteRunSchema,
   type SuiteHistory,
   type SuiteRun,
@@ -92,10 +96,12 @@ export class SuiteRecords {
       confirmation.requestId !== id ||
       confirmation.draftId !== input.draftId ||
       confirmation.inputRev !== input.inputRev ||
+      bindingProblem(input) ||
       steps.length !== input.suite.steps.length ||
       steps.length !== run.steps.length ||
       steps.some(({ request, preview }, i) => {
         const step = input.suite.steps[i];
+        const env = resolveStepEnvironment(input, step.stepId);
         const progress = run.steps[i];
         const link = progress.continuation;
         const previous = run.steps[i - 1];
@@ -115,9 +121,12 @@ export class SuiteRecords {
           request.suite.followStepId !== step.followStepId ||
           progress.stepId !== step.stepId ||
           (progress.state === "finished" && !progress.taskRef) ||
-          request.target.executable !== input.environment.executable ||
-          request.target.projectPath !== input.environment.projectPath ||
-          request.target.port !== input.environment.port ||
+          request.target.executable !== env.executable ||
+          request.target.projectPath !== env.projectPath ||
+          request.target.port !== env.port ||
+          request.target.version !== env.version ||
+          (request.target.materialsPath !== undefined &&
+            request.target.materialsPath !== env.materialsPath) ||
           !isDeepStrictEqual(request.collection, step.collection) ||
           request.chainId !== step.collection.chainId ||
           preview.pluginId !== step.collection.pluginId ||

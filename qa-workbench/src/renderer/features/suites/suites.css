@@ -268,6 +268,9 @@
   width: 100%;
   margin: 8px 0;
 }
+.ps-library-item .ps-open {
+  flex: 1 1 240px;
+}
 .ps-item > span,
 .ps-open > span:first-child,
 .ps-asset > div {
@@ -446,6 +449,17 @@
 }
 .ps-relations button {
   margin-left: auto;
+}
+.ps-binding {
+  margin: 12px 0;
+  padding: 10px 14px;
+  background: var(--control);
+  border-radius: 7px;
+}
+.ps-binding > div {
+  flex: 1 1 220px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .ps-empty {
   display: flex;

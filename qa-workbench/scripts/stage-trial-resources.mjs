@@ -82,9 +82,12 @@ export async function stageTrialApplication(root, app, productName, build) {
     recursive: true,
     dereference: true,
   });
-  const { name, version, type, main } = JSON.parse(
+  const { name, version: release, type, main } = JSON.parse(
     await readFile(join(root, "package.json"), "utf8"),
   );
+  // Electron Packager writes the numeric app version before signing.
+  // Freeze that exact file in the integrated manifest.
+  const version = build.deliveryKind === "integrated" ? release.split(/[-+]/)[0] : release;
   await writeFile(
     join(app, "package.json"),
     JSON.stringify({ name, productName, version, type, main }, null, 2),

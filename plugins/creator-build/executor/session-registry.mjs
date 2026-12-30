@@ -210,11 +210,33 @@ export class SessionRegistry {
             const ref = { sessionId: row.sessionId, referenceId: randomUUID(), observedAt: new Date().toISOString() };
             this.#retained.set(ref.referenceId, { ...ref, taskId: row.taskId, requestId: row.requestId,
                 implicit: row.retainAfterBuild === undefined && !protect,
+                protectedDefault: row.retainAfterBuild === undefined && requested && protect,
                 targetItemId: row.targetItemId, target: row.target, status: 'retained' });
             result.sessionRef = ref;
         }
         row.status = 'released';
         return result;
+    }
+
+    // A protected default hold is not an independent user reservation.
+    // Keep its protection against automatic disposal, but move its single
+    // management reference to the latest verified use after safe detach.
+    followProtectedWindow(input, session) {
+        const row = this.#taskRow(input);
+        if (!row.cutoff || row.status !== 'released' || this.access.current(session) !== row ||
+            row.retainAfterBuild !== undefined || !row.defaultRetain ||
+            this.verifyProcessIdentity(session, row.target) !== row.sessionId) return;
+        for (const hold of this.#retained.values()) {
+            if (!hold.protectedDefault || hold.status !== 'retained' || hold.taskId === row.taskId ||
+                hold.sessionId !== row.sessionId || hold.targetItemId !== row.targetItemId ||
+                !sameTarget(hold.target, row.target)) continue;
+            if (this.isInUse(session, row.usageId, hold.referenceId)) return;
+            const ref = { sessionId: row.sessionId, referenceId: randomUUID(), observedAt: new Date().toISOString() };
+            this.#retained.delete(hold.referenceId);
+            Object.assign(hold, ref, { taskId: row.taskId, requestId: row.requestId });
+            this.#retained.set(ref.referenceId, hold);
+            return ref;
+        }
     }
 
     confirmationReferences({ draftId, targets }) {
@@ -371,6 +393,17 @@ export class SessionRegistry {
         this.#latest.set(owner.draftId, row);
         this.#preparations.set(owner.requestId, row);
         return preparationSnapshot(row);
+    }
+
+    // An observation on the old request, never a new live reference.
+    recordRetirement({ requestId, sessionRef }, message) {
+        const row = this.#preparations.get(requestId);
+        if (row && row.referenceId === sessionRef.referenceId) row.retirementMessage = message;
+    }
+
+    retirementMessage({ requestId, targetItemId }) {
+        const row = this.#preparations.get(requestId);
+        if (row?.owner.targetItemId === targetItemId) return row.retirementMessage;
     }
 
     queryPreparation({ requestId, targetItemId }) {

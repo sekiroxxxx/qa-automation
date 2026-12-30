@@ -73,20 +73,19 @@ function storageChecks(root: string, installed: string[]) {
 }
 export type StorageChecks = ReturnType<typeof storageChecks>;
 
-// A damaged installation may have lost both the manifest and verifier.
+// A damaged installation may have lost the manifest, verifier or Node.
 // The directory name alone is not evidence of an installed runtime.
 export function hasRuntimeLayout(appPath: string) {
   return (
     basename(appPath) === "app" &&
     existsSync(join(appPath, "scripts/runtime-digest.mjs")) &&
     existsSync(join(appPath, "scripts/suite.mjs")) &&
-    existsSync(join(dirname(appPath), "runtime")) &&
     !existsSync(join(appPath, "src/main/index.ts"))
   );
 }
 
-// A staged app can run under a development Electron. Its resources live
-// next to app/, not under Electron's own process.resourcesPath.
+// Both the integrated package and the loose development layout use the
+// same app, plugins and runtime. Legacy packages have no suite manifest.
 // Resolve it synchronously before Electron writes its single-instance lock.
 export function workbenchRuntime(appPath: string, packagedRoot?: string) {
   const root = packagedRoot ?? dirname(appPath);
@@ -107,6 +106,7 @@ export function workbenchRuntime(appPath: string, packagedRoot?: string) {
   const build = z
     .object({
       buildId: z.string(),
+      deliveryKind: z.string().optional(),
       applicationSha256: z.unknown().optional(),
       bundledPlugins: z.unknown().optional(),
     })
@@ -115,8 +115,9 @@ export function workbenchRuntime(appPath: string, packagedRoot?: string) {
     .array(z.object({ id: z.string() }))
     .safeParse(build?.bundledPlugins).data;
   const staged =
-    !packagedRoot &&
-    (build?.applicationSha256 !== undefined || hasRuntimeLayout(appPath));
+    build?.deliveryKind === "integrated" ||
+    build?.applicationSha256 !== undefined ||
+    hasRuntimeLayout(appPath);
   const storage = staged
     ? storageChecks(root, installed?.map((p) => p.id) ?? [])
     : undefined;

@@ -110,7 +110,7 @@ export function CreatorStudio({ parts }: { parts: StudioParts }) {
     >
       <CreatorNav
         page={page}
-
+        preventResume={busy || !!parts.shell.draft.storageError}
         go={(p) => {
           setScene(false);
           setTab("edit");

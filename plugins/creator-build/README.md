@@ -16,6 +16,12 @@ node cli/index.mjs run --creator "$CREATOR_APP" --project "$TEST_PROJECT" \
 
 `run` 生成新的用例文件并等待输入。编辑 `cases[].steps`，保留需要的平台。输入 `execute` 才开始构建，安全结束后交给 QA。`execute close` 请求安全关闭本次启动的窗口。`quit` 停止本轮并断开连接。单独的 `prepare` 输出准备结果并在安全时回收窗口，`execute --cases` 直接执行指定文件。运行前请查阅 `--help`。CLI 会在用例文件旁的 `.creator-runs/` 保存确认和提交证据，标准输出为 JSON。退出码 0 表示通过，2 表示部分完成或已停止，1 表示其他未通过情形。
 
+请求安全关闭时，CLI 的 `operationStatus` 是收尾前的业务结果。即使取例通过，关闭被拒仍会返回 `status: failed` 和退出码 1。先看 `sessionError`，再按原工程、进程和 `session.closeReport` 核对。工作台在原窗口操作提示或任务收尾记录中显示拒绝原因。成功提示只确认窗口已关闭。需区分是否派发时，核对关闭操作回执或任务实际目标中对应版本的 `closeReport`。
+
+- 切换工程后，旧临时窗口在后台独立回收。在同一工作台切回原版本，从「查看接入详情」核对原取例窗口的回收结果。若回收还未完成，可稍后重新打开详情。解除引用不能证明窗口已退出。仅在原取例记录和宿主仍可核对时显示，不改变新工程的取例结果。
+- `phase` 区分身份、窗口、原生派发、退出核验和前次请求待确认。窗口检查时的 `windowControl: executor` 仅说明当时由工具接入。输入事件不能证明是谁操作，也不授予关闭权。
+- `request: not-sent` 表示未派发，请检查原窗口、未保存修改或提示框。`sent` 表示退出接口已调用，`unknown` 表示没有明确的派发回执。只有 `exit: closed` 确认原进程已退出。结果未明时保留现场，按原请求核对，勿重复关闭或重发构建。未进入启动器关闭流程时可能没有该报告。
+
 不指定平台会发现全部平台。沿用当前配置使用 `useCurrentConfiguration: true` 和空的 `steps`。取例可能将 SUD 的联动构建设置保存为关闭，执行已有用例时仍需核实实际工程设置。原操作及计划逻辑源自 builder-ui-test-extension 的 `e1691f6`，旧产物规则需结合当前实际版本复核。
 
 ## 同一工程被占用或提交待核对
@@ -58,6 +64,10 @@ node cli/index.mjs run --creator "$CREATOR_APP" --project "$TEST_PROJECT" \
 4. 对照 [artifact-verification.test.cjs](tests/artifact-verification.test.cjs)，至少验证正确文件、内容错误、缺失或旧文件、任务错配及规则不适用。必要结果失败或缺失时不得全通过。检查预览与归档的清单一致。
 5. 在本目录运行 `node --test tests/artifact-verification.test.cjs`。完整执行器测试用 `npm test`，连接器场景用 `npm run test:launcher`。推荐 Node.js 24。归属测试使用本机回环锁，建议隔离 HOME。浏览器夹具需要显式指定 `CREATOR_TEST_BROWSER`。模拟通过后仍需在适用版本的隔离工程确认真实输出。
 
-首批内容规则覆盖 Creator 3.8.4 Web Desktop 的 HTML 标题、3.8.8 Android 的 Gradle 包名和目标 SDK、3.8.4 OpenPaaS 的 Manifest 游戏 ID 及新生成的 .sp 包。其他版本按已知入口或通用输出检查说明实际覆盖，不推定所有平台结构相同。
+内容规则覆盖 Creator 3.8.4 Web Desktop 的 HTML 标题、3.8.8 Android 的 Gradle 包名和目标 SDK、3.8.4 OpenPaaS 的 Manifest 游戏 ID 及新生成的 .sp 包。其他版本按已知入口或通用输出检查说明实际覆盖，不推定所有平台结构相同。
+
+Creator 3.8.7、3.8.8 的 Web Desktop 用例明确指定 MD5 缓存开关时，预览将「Web Desktop 入口 MD5 核验或不适用依据」列为必需项。工作台和独立 CLI 使用同一规则。两版默认模板的非调试产物均由 `index.html` 引入本任务输出根目录中的入口脚本。开时应引入 `index.<5 位小写十六进制>.js`，且文件名的五位指纹与该脚本内容的 MD5 前五位一致。关时应引入 `index.js`。网页入口和脚本都须为对应原生任务新写或改写的非空文件。原始报告保存入口引用、脚本任务号、路径及文件摘要。
+
+入队与终态的调试读数须一致。已确认的调试构建，以及构建前后均存在同一项目替换入口 `build-templates/web-desktop/index.ejs` 或 `index.html` 的情况，在报告中显示「不适用（未核对入口脚本 MD5）」及对应依据。空目录或只自定义图标时仍检查默认入口。只有默认页面末尾实际生效的内联引用会参与核验，模板容器、文本域或注释中的文字不能提供有效引用。无法确认适用条件，或明确适用但文件缺失、沿用旧文件、归属不符或内容不合预期，均不能通过必需项。未明确选择 MD5 时在未覆盖项中说明。规则限入口脚本及其引用，资源与缓存行为和网页运行另行验证。定向样例见 [web-desktop-md5.test.cjs](tests/web-desktop-md5.test.cjs)。
 
 工作台任务归档中，检查 `record.json`、提交意图和回执，再按目标与组查看 `builder-result.json`。只分享必要的配置读数和摘要，避免分发含敏感设置的完整工程。

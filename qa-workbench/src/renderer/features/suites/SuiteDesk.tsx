@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import {
   collectionMembers,
-  suiteSchema,
   type PluginDescriptor,
   type Suite,
 } from "@qa/automation-contracts";
@@ -40,30 +39,42 @@ import {
 import { PlanReview } from "./PlanReview";
 import { type Runs } from "./useSuiteRuns";
 import {
-  binding,
   draftSchema,
   edited,
   emptyEnvironment,
   environmentSchema,
+  equalData,
   matchingPlan,
   missingCases,
   newDraft,
+  overrideFor,
+  previewBindings,
   problem,
   relationProblem,
   repeatBlock,
   revisionDifferences,
+  shelfSchema,
   storageKey,
   uid,
   updateRevision,
+  withOverride,
   type Step,
   type Draft,
+  type Environment,
+  type LocalSuite,
 } from "./model";
 
 const shelfKey = "pink-suite.library.v1",
   envKey = "pink-suite.environment.v1";
-const shelfSchema = z.array(suiteSchema);
 type DialogName =
-  "copy" | "save" | "open" | "env" | "stable" | "revision" | "materials";
+  | "copy"
+  | "save"
+  | "open"
+  | "env"
+  | "stepEnv"
+  | "stable"
+  | "revision"
+  | "materials";
 type Props = {
   scope: Scope;
   plugins: PluginDescriptor[];
@@ -72,7 +83,7 @@ type Props = {
   library: Library;
   runs: Runs;
   showRun: (id: string) => void;
-  join: (step: Step) => void;
+  join: (step: Step, environment?: Environment) => void;
   switchScope: (s: Scope) => void;
   hasRepeat: boolean;
 };
@@ -111,7 +122,7 @@ export function SuiteDesk({
     return draft;
   });
   const store = useDraft(key, initial, draftSchema);
-  const shelf = useDraft<Suite[]>(shelfKey, [], shelfSchema);
+  const shelf = useDraft<LocalSuite[]>(shelfKey, [], shelfSchema);
   const env = useDraft(envKey, emptyEnvironment, environmentSchema);
   const focus = useViewState(key + ".step", "", z.string());
   // Saving the environment with a missing plugin could persist an empty
@@ -124,6 +135,9 @@ export function SuiteDesk({
   const { steps } = suite;
   const step = steps.find((s) => s.stepId === focus.draft) ?? steps[0];
   const i = steps.indexOf(step);
+  const override = step && overrideFor(draft, step.stepId);
+  const target = override ?? env.draft;
+  const local = { ...suite, stepEnvironments: draft.stepEnvironments };
   const entries = steps.map((s) => stepEntry(s, plugins));
   const entry = entries[i];
   const business = entry?.business;
@@ -176,19 +190,26 @@ export function SuiteDesk({
     inform("");
     setBusy("");
   }
-  function edit(next: Suite, selected?: string) {
+  function edit(next: Suite, selected?: string, source = draft) {
     clear();
-    store.setDraft(edited(draft, next, shelf.draft));
+    store.setDraft(edited(source, next, shelf.draft));
     if (selected) focus.setDraft(selected);
   }
   function change(next: Step) {
     edit({ ...suite, steps: steps.map((s) => (s === step ? next : s)) });
   }
+  function bindStep(value?: Environment) {
+    clear();
+    store.setDraft({
+      ...withOverride(draft, step.stepId, value),
+      inputRev: draft.inputRev + 1,
+    });
+  }
   function open(value: Draft, force = false) {
     if (
       !force &&
       steps.length &&
-      !shelf.draft.some((s) => JSON.stringify(s) === JSON.stringify(suite))
+      !shelf.draft.some((s) => equalData(s, local))
     ) {
       dialog(undefined);
       setReplace(value);
@@ -196,13 +217,21 @@ export function SuiteDesk({
     }
     clear();
     store.setDraft(value);
+    if (value.suite.steps.length && !value.stepEnvironments)
+      inform("使用本机默认环境。若各步目标不同，请逐步设置「步骤环境」。");
     focus.setDraft("");
     dialog(undefined);
     setReplace(undefined);
   }
   function add(b: Entry) {
     const next = appendStep(suite, createStep(b));
-    edit(next, next.steps.at(-1)?.stepId);
+    const added = next.steps.at(-1)!;
+    const from = added.followStepId && overrideFor(draft, added.followStepId);
+    edit(
+      next,
+      added.stepId,
+      from ? withOverride(draft, added.stepId, from) : draft,
+    );
   }
   function arrange(action: "up" | "down" | "remove" | "copy") {
     const rows = steps.slice();
@@ -245,7 +274,13 @@ export function SuiteDesk({
       );
       return;
     }
-    edit({ ...suite, steps: rows }, selected);
+    const source =
+      action === "copy"
+        ? withOverride(draft, selected, override)
+        : action === "remove"
+          ? withOverride(draft, step.stepId)
+          : draft;
+    edit({ ...suite, steps: rows }, selected, source);
   }
   async function importSuite() {
     const before = ticket.current;
@@ -274,7 +309,10 @@ export function SuiteDesk({
     }
   }
   async function save(s: Suite) {
-    shelf.setDraft([s, ...shelf.draft]);
+    const saved = draft.stepEnvironments
+      ? { ...s, stepEnvironments: draft.stepEnvironments }
+      : s;
+    shelf.setDraft([saved, ...shelf.draft]);
     await awaitDraftWrite(shelfKey);
     if (!live.current) return;
     store.setDraft({ ...draft, suite: s, inputRev: draft.inputRev + 1 });
@@ -293,8 +331,13 @@ export function SuiteDesk({
       fail(suiteStepError(stale, steps[stale], problems[stale]).message);
       return;
     }
-    if (!env.draft.executable || !env.draft.projectPath) {
-      dialog("env");
+    const missingTarget = steps.find((s) => {
+      const value = overrideFor(draft, s.stepId) ?? env.draft;
+      return !value.executable || !value.projectPath;
+    });
+    if (missingTarget) {
+      focus.setDraft(missingTarget.stepId);
+      dialog(overrideFor(draft, missingTarget.stepId) ? "stepEnv" : "env");
       return;
     }
     const id = ++ticket.current;
@@ -306,12 +349,11 @@ export function SuiteDesk({
         steps.some((s) => !collectionMembers(s.collection).length)
       )
         throw Error("请先为每个步骤选入用例或构建字段。");
-      const environment = binding(env.draft);
       const input = {
         requestId: uid(),
         draftId: draft.draftId,
         inputRev: draft.inputRev,
-        environment,
+        ...previewBindings(draft, env.draft),
         suite: portableSuite(suite),
         ...(repeatOf && { repeatOf }),
       };
@@ -335,7 +377,10 @@ export function SuiteDesk({
       setBase(base?.plan);
       review(plan);
     } catch (e) {
-      if (id === ticket.current) fail(problem(e));
+      if (id === ticket.current) {
+        const message = problem(e);
+        fail(message);
+      }
     } finally {
       if (id === ticket.current) setBusy("");
     }
@@ -375,6 +420,24 @@ export function SuiteDesk({
   const hasNew =
     !!newest && newest.stable.revision > (step.source?.revision ?? 0);
   const close = () => dialog(undefined);
+  // Keep the host error intact. Localize only the step identifiers in a
+  // follow diagnostic for display, never to determine permissions.
+  const errorLabel = (n: number) =>
+    "第 " + (n + 1) + " 步「" + steps[n].collection.title + "」";
+  let feedback = error;
+  if (error) {
+    for (const [n, s] of steps.entries()) {
+      if (!n || !s.followStepId) continue;
+      const pair = "步骤 " + s.stepId + " 无法续接 " + s.followStepId;
+      if (error.includes(pair + "，")) {
+        feedback = error.replace(
+          pair,
+          () => errorLabel(n) + "无法续接" + errorLabel(n - 1),
+        );
+        break;
+      }
+    }
+  }
   return (
     <>
       <div className="ps-title">
@@ -465,7 +528,7 @@ export function SuiteDesk({
               <button className="ps-env" onClick={() => dialog("env")}>
                 <span className="ps-line">
                   <StudioIcon name="device" />
-                  本机环境 <StudioIcon name="next" />
+                  本机环境 · 默认 <StudioIcon name="next" />
                 </span>
                 <strong title={env.draft.projectPath}>{envTitle}</strong>
                 <small>
@@ -475,7 +538,7 @@ export function SuiteDesk({
                         : "不限版本") +
                       " · 端口 " +
                       env.draft.port
-                    : "运行前配置，两个工作区共用"}
+                    : "未单独绑定的步骤共用"}
                 </small>
               </button>
               {single ? (
@@ -540,6 +603,7 @@ export function SuiteDesk({
                           {entries[n].problem && " · 不可用"}
                           {s.followStepId ? " · 续接" : ""}
                           {s.requires?.length ? " · 有依赖" : ""}
+                          {overrideFor(draft, s.stepId) && " · 单独绑定"}
                         </small>
                       </span>
                     </button>
@@ -595,9 +659,10 @@ export function SuiteDesk({
           {(error || invalid || message || busy) && (
             <div
               role={error || invalid ? "alert" : "status"}
+              title={feedback !== error ? error : undefined}
               className="ps-feedback"
             >
-              {error || invalid || busy || message}
+              {feedback || invalid || busy || message}
             </div>
           )}
           <div className="ps-scroll" ref={scroll}>
@@ -723,6 +788,27 @@ export function SuiteDesk({
                       )}
                     </>
                   )}
+                  {step && (
+                    <div className="ps-row ps-binding">
+                      <div>
+                        <strong>
+                          {override ? "单独绑定" : "使用默认环境"}
+                        </strong>
+                        {target.projectPath
+                          ? " · 端口 " +
+                            target.port +
+                            " · " +
+                            target.projectPath
+                          : override
+                            ? " · 需重新绑定"
+                            : " · 尚未配置"}
+                      </div>
+                      <button onClick={() => dialog("stepEnv")}>
+                        <StudioIcon name="device" />
+                        步骤环境
+                      </button>
+                    </div>
+                  )}
                   {!business || !Editor ? (
                     <div className="ps-note warn">
                       <strong>
@@ -815,7 +901,7 @@ export function SuiteDesk({
                 {single && step && (
                   <button
                     disabled={!!busy || stale >= 0}
-                    onClick={() => join(step)}
+                    onClick={() => join(step, override)}
                   >
                     <StudioIcon name="plus" />
                     加入测试集合
@@ -843,6 +929,15 @@ export function SuiteDesk({
             if (!single || steps.length)
               store.setDraft({ ...draft, inputRev: draft.inputRev + 1 });
           }}
+          close={close}
+        />
+      )}
+      {modal === "stepEnv" && step && (
+        <EnvironmentDialog
+          stepTitle={i + 1 + ". " + step.collection.title}
+          value={override ?? emptyEnvironment}
+          useDefault={override ? () => bindStep() : undefined}
+          save={bindStep}
           close={close}
         />
       )}

@@ -28,6 +28,15 @@ export function versionTitle(target: BuildTarget) {
   return version ? "Creator " + version : "Creator 版本待选择";
 }
 
+// A settlement explains the original window disposition. It cannot tell us
+// which operations (if any) are still available from the current host.
+export function retentionReason(target?: BuildTarget) {
+  const retention = target?.retention;
+  return retention && typeof retention === "object" && "reason" in retention
+    ? versionValue(retention.reason).trim()
+    : "";
+}
+
 export function versionWindowStatus(target?: BuildTarget) {
   const state = versionValue(target?.sessionState ?? target?.state);
   if (target?.cleanupState === "unconfirmed" || state === "unknown")
@@ -241,7 +250,11 @@ export function BuildVersionFacts({
           </div>
           {versionWindowStatus(actual) && (
             <div>
-              <dt>Creator 窗口</dt>
+              <dt>
+                {actual.cleanupState === "retained"
+                  ? "收尾时的窗口"
+                  : "Creator 窗口"}
+              </dt>
               <dd>{versionWindowStatus(actual)}</dd>
             </div>
           )}

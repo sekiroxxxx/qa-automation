@@ -41,10 +41,11 @@ export async function bounded(call, operation, ms = 12000) {
 }
 
 // Only the node identity determines when to compare. Values may legitimately fail.
-export async function click(session, selection, trace, action, signal) {
+export async function click(session, selection, trace, action, signal, checkBeforeInput) {
   const { x, y } = await bounded(selection.pointFor(action.from, action.to), "定位层级行");
   await bounded(session.verify(true), "核对输入窗口");
   signal?.throwIfAborted();
+  checkBeforeInput?.(); // Synchronous only: don't carry the hit point across another wait.
   trace.reset(); // Never attribute a pre-click reading to the attempted transition.
   action.input = "unconfirmed";
   await bounded(session.page.mouse.click(x, y), "层级单击");

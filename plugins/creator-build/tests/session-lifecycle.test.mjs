@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { CreatorSessions } from '../executor/session.mjs';
 import { createPlugin } from '../plugin/index.mjs';
+import { sessionActions } from '../plugin/session-actions.mjs';
 
 const target = name => ({ launchMode: 'direct', version: '3.8.8', creatorPath: resolve('/test/Creator.app'), projectPath: resolve('/' + name) });
 const safe = { automationOwned: true, humanEditing: false, loginPending: false, safeToClose: true, reasons: [] };
@@ -128,6 +129,46 @@ test('an explicit hold still protects the same editor against a later close requ
     assert.deepEqual(calls, []);
 });
 
+for (const condition of ['explicit keep', 'request close', 'other item', 'other user', 'pending', 'detach failed', 'pid changed'])
+test('retained editor: preserve the previous hold on ' + condition, async () => {
+    const { sessions, options, calls } = fixture();
+    options.evidence = { ...safe, humanEditing: true, safeToClose: false, reasons: ['input-observed'], builderEdits: 0 };
+    const first = key('A');
+    sessions.registerTaskTargets({ ...stop, targets: [{ targetItemId: 'A', target: target('A'),
+        ...(condition === 'explicit keep' && { retainAfterBuild: true }) }] });
+    const session = await sessions.acquire(target('A'), first.taskId, first);
+    const previous = (await sessions.settleTaskTarget(first)).sessionRef;
+    const second = { requestId: 'next', taskId: 'second', targetItemId: condition === 'other item' ? 'B' : 'A' };
+    sessions.registerTaskTargets({ ...second, targets: [{ targetItemId: second.targetItemId, target: target('A'),
+        ...(condition === 'request close' && { retainAfterBuild: false }) }] });
+    assert.equal(await sessions.acquire(target('A'), second.taskId, second), session);
+    options.evidence = safe;
+    const disconnect = session.disconnect;
+    session.disconnect = async () => {
+        if (condition === 'detach failed') throw new Error('lost detach');
+        if (condition === 'other user') sessions.registerTaskTargets({ requestId: 'queued', taskId: 'other',
+            targets: [{ targetItemId: 'C', target: target('A') }] });
+        if (condition === 'pending') sessions.hold('manual check needed', { stage: 'close' }, session);
+        if (condition === 'pid changed') {
+            const status = session.status;
+            session.status = () => ({ ...status(), pid: 101 });
+        }
+        return disconnect();
+    };
+    const result = sessions.settleTaskTarget(second);
+    if (condition === 'detach failed' || condition === 'pid changed') {
+        await assert.rejects(result, { outcome: 'unknown' });
+        assert.ok(sessions.uncertain);
+    } else {
+        const retained = await result;
+        assert.equal(retained.sessionRef, undefined);
+        assert.equal(retained.retained, true);
+        assert.match(retained.reason, /未取得管理引用/);
+    }
+    assert.ok(sessions.registry.liveReference(previous));
+    assert.deepEqual(calls, []);
+});
+
 test('R3/R4: retain during the final probe, then reject late changes to A while B is still queued', async () => {
     const { sessions, options, register, acquire, action, calls } = fixture();
     const [original] = register(false);
@@ -220,6 +261,86 @@ for (const [name, evidence] of [['login', { ...safe, loginPending: true }], ['ed
         assert.deepEqual(calls, ['close:11']);
     });
 }
+
+test('close receipt explains preflight refusal through the session action without attributing input', async () => {
+    const { prepare, sessions, options, calls } = fixture();
+    const { perform } = sessionActions(sessions, { exclusive: run => run() });
+    const action = async (id, input) => (await perform(id, input)).items[0].values;
+    const ref = await prepare('A');
+    options.evidence = { ...safe, safeToClose: false, humanEditing: true,
+        reasons: ['input-observed', 'frame-unreadable', 'private page text'] };
+    const result = await action('closeSession', { ...ref, requestId: 'refusal' });
+    assert.equal(result.status, 'blocked');
+    assert.match(result.reason, /输入事件.*页面无法读取.*未发出关闭请求/);
+    assert.doesNotMatch(result.reason, /人工编辑|private|登录/);
+    assert.deepEqual(await action('queryOperation', { operationId: 'refusal' }), result);
+    assert.deepEqual(calls, []);
+    options.evidence = safe;
+    assert.equal((await action('closeSession', { ...ref, requestId: 'new' })).status, 'closed');
+    assert.deepEqual(calls, ['close:11']);
+});
+
+test('close receipt keeps dispatch distinct from confirmed exit in the workbench action', async () => {
+    for (const request of ['sent', 'not-sent', 'unknown']) {
+        const { sessions, prepare, windows } = fixture();
+        const { perform } = sessionActions(sessions, { exclusive: run => run() });
+        const ref = await prepare('A');
+        const close = windows[0].close;
+        const closeReport = { phase: 'exit', request, exit: 'closed', reasons: [] };
+        windows[0].close = async () => ({ ...await close(), closeReport });
+        const result = await perform('closeSession', { ...ref, requestId: 'close' });
+        assert.equal(result.items[0].values.status, 'closed');
+        assert.deepEqual(result.items[0].values.closeReport, closeReport);
+        assert.match(result.message, request === 'sent' ? /已发出/ : request === 'not-sent' ? /未发出/ : /回执不明/);
+        assert.deepEqual(await perform('queryOperation', { operationId: 'close' }).then(r => r.items[0].values),
+            result.items[0].values);
+    }
+});
+
+test('close receipt keeps queue errors private and preserves the refusal on disconnect failure', async () => {
+    const { sessions, prepare, windows, action, calls } = fixture();
+    const ref = await prepare('A');
+    sessions.assertIdle = () => { throw new Error('private renderer text'); };
+    windows[0].disconnect = () => { throw new Error('private transport text'); };
+    const result = await action('closeSession', { ...ref, requestId: 'close' });
+    assert.equal(result.status, 'unknown');
+    assert.match(result.reason, /队列.*未发出关闭请求.*连接未确认释放/);
+    assert.doesNotMatch(JSON.stringify([result, sessions.uncertain]), /private/);
+    assert.deepEqual(calls, []);
+});
+
+test('close receipt for CLI idle and detach failures keeps the original no-dispatch fact', async () => {
+    const { sessions, calls } = fixture();
+    const owned = await sessions.acquire(target('A'), 'T');
+    sessions.assertIdle = () => { throw new Error('private renderer text'); };
+    owned.disconnect = () => { throw new Error('private transport text'); };
+    await assert.rejects(sessions.closeCurrent(), { outcome: 'unknown', message: /未发出关闭请求.*连接未确认释放/ });
+    assert.match(sessions.uncertain, /未发出关闭请求/);
+    assert.doesNotMatch(JSON.stringify(sessions.lifecycle.snapshot()), /private/);
+    assert.deepEqual(calls, []);
+});
+
+test('close receipt for automatic retirement belongs solely to the previous preparation', async () => {
+    for (const late of [false, true]) {
+        const { sessions, prepare, windows, calls } = fixture();
+        const a = await prepare('A');
+        sessions.releaseSessionRef({ ...a, requestId: 'drop', preparationRequestId: 'read-A', targetItemId: 'A' });
+        if (late) windows[0].close = async () => {
+            throw Object.assign(new Error('原生退出接口不可用，未发出关闭请求'),
+                { closeIssued: false, closeReport: { phase: 'dispatch', request: 'not-sent' } });
+        };
+        else windows[0].inspectWindow = async () => ({ ...safe, safeToClose: false, reasons: ['modified'] });
+        const b = await prepare('B');
+        const lookup = id => sessionActions(sessions, {}).perform('queryPreparation',
+            { requestId: 'read-' + id, targetItemId: id });
+        assert.match((await lookup('A')).message, late ? /原生退出接口不可用/ : /未保存/);
+        const current = await lookup('B');
+        assert.doesNotMatch(current.message, /原生退出接口|未保存/);
+        assert.equal(current.items[0].values.sessionRef.referenceId, b.referenceId);
+        assert.equal(windows[0].status().state, 'disconnected');
+        assert.deepEqual(calls, []);
+    }
+});
 
 test('the retention report carries verifiable evidence without attributing input to QA or inventing a login', async () => {
     const { sessions, register, acquire, options, calls } = fixture();

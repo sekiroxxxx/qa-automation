@@ -37,9 +37,12 @@ export async function lookupPreparation(
   return status.sessionRef;
 }
 
-export async function lookupPreparationBinding(
+type PreparationIdentity = Pick<PreparationUse, "requestId" | "targetItemId" | "hostId">;
+
+async function readPreparation(
   bridge: Bridge,
-  use: PreparationUse,
+  use: PreparationIdentity,
+  actionId: "resolvePreparation" | "queryPreparation",
 ) {
   const { requestId, targetItemId, hostId } = use;
   if (!hostId || hostId !== (await bridge.plugins()).hostId)
@@ -47,13 +50,31 @@ export async function lookupPreparationBinding(
   const input = { requestId, targetItemId };
   const reply = await bridge.setupAction(
     "creator-build",
-    { chainId: "build", actionId: "resolvePreparation", input },
+    { chainId: "build", actionId, input },
     { requestId, hostId },
   );
   if (reply.items?.length !== 1) throw new Error("缺少唯一的取例回报。");
-  const status = parsePreparationLookup(input, reply.items[0].values);
+  const item = reply.items[0];
+  const status = parsePreparationLookup(input, item.values);
+  const notice =
+    reply.message !== item.title &&
+    (status.status !== "unknown" || reply.message !== status.reason)
+      ? reply.message
+      : undefined;
+  return { status, notice };
+}
+
+export async function lookupPreparationBinding(bridge: Bridge, use: PreparationUse) {
+  const { status } = await readPreparation(bridge, use, "resolvePreparation");
   if (status.status === "unknown") throw new Error(status.reason);
   return status;
+}
+
+// A previous version can still have an attempt after the studio dropped its
+// active binding. Only the note may reach the inspector, never a capability.
+export async function lookupPreparationNotice(bridge: Bridge, use: PreparationIdentity) {
+  const { notice } = await readPreparation(bridge, use, "queryPreparation");
+  return notice;
 }
 
 export async function retirePreparation(

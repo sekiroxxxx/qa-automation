@@ -13,6 +13,8 @@
     "cases/catalog.mjs",
     "cases/selection.mjs",
     "cases/selection-sync/index.mjs",
-    "cases/selection-sync/fixture.mjs"
+    "cases/selection-sync/fixture.mjs",
+    "cases/duplicate-name-selection/index.mjs",
+    "cases/duplicate-name-selection/fixture.mjs"
   ]
 }

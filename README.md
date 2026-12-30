@@ -2,7 +2,9 @@
 
 供 QA 和研发共同使用的自动化测试工具。仓库包含 QA Workbench 桌面工作台、Creator 构建、PinK 编辑器和构建执行器，以及公共契约。开发和交付统一以 [main](https://github.com/sekiroxxxx/qa-automation/tree/main) 为主线。
 
-工作台默认进入 Creator 构建测试。QA 可以按版本配置工程、获取平台用例、保存稳定修订、确认计划、查看结果并复验。体验 PinK 请用本仓库的桌面开发版或命令行。两者共用同一份测试集合，可单跑编辑器检查、单跑 Web 构建，也可按顺序执行并回看整轮。已有 Creator 试用包沿用包内说明。
+工作台默认进入 Creator 构建测试。QA 可以按版本配置工程、获取平台用例、保存稳定修订、确认计划、查看结果并复验。已有 Creator 试用包沿用包内说明。
+
+PinK 集成候选仅供内部验收。请同时取得 ZIP 旁的同版 `*-materials/` 目录，按[解压根目录的 `使用说明.md`](qa-workbench/scripts/RUNTIME.md)操作。源码用户可用桌面开发版或命令行，按同一集合单跑编辑器检查、Web 构建或依次执行并回看整轮。
 
 ## 选择入口
 
@@ -17,7 +19,8 @@
 | 维护 Mac / Windows 跨平台底座契约与红线 | [跨平台底座契约](docs/cross-platform-foundation.md) |
 | 新增 PinK 构建用例 | [源码准备与调试](plugins/pink-build/README.md#准备与运行) · [独立包使用与示例改写](plugins/pink-build/USAGE.md) · [换人复验](docs/qa-handoff.md#pink-构建复验) |
 | 开发 PinK 自动化 | [连接与实例交接](plugins/pink-build/connectors/README.md) · [扩展字段和检查](plugins/pink-build/README.md#扩展字段和检查) |
-| 编写 PinK 编辑器用例 | [首次接入与离线验证](docs/pink-editor-onboarding.md) · [独立开发练习](docs/pink-editor-exercise.md) · [资源树选择、独立断言和失败反例](examples/pink-editor/README.md) |
+| 新增 PinK 编辑器用例 | [从干净检出到登记和换人复验](plugins/pink-editor/README.md) · [同名节点切换的工程材料与正反例](plugins/pink-editor/cases/duplicate-name-selection/README.md) |
+| 学习接入与选区观察 | [首次接入与离线验证](docs/pink-editor-onboarding.md) · [资源树示例](examples/pink-editor/README.md) · [主相机与灯光参考步骤](docs/pink-editor-exercise.md) |
 
 ## 工作台如何完成一次测试
 

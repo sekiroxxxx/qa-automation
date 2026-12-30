@@ -29,7 +29,8 @@ function install(cwd, build = false) {
   if (build) run(["run", "build"]);
 }
 
-async function assemble(source, resources) {
+export async function assembleRuntime(source, resources, desktop) {
+  requireNodeVersion();
   const workbench = join(source, "qa-workbench");
   const contract = join(source, "contracts/automation");
   const creator = join(source, "plugins/creator-build");
@@ -41,7 +42,7 @@ async function assemble(source, resources) {
   await copy(join(repo, "contracts/automation"), contract, [...pkg, "src", "tsconfig.json"]);
   await copy(join(repo, "qa-workbench"), workbench, [...pkg, "src", "index.html",
     "tsconfig.json", "tsconfig.node.json", "vite.config.ts", "scripts/build.mjs", ...scripts]);
-  await stageCreatorInputs(join(repo, "plugins/creator-build"), creator);
+  const creatorInfo = await stageCreatorInputs(join(repo, "plugins/creator-build"), creator);
   await copy(join(repo, "plugins/pink-build"), build, [...pkg, "qa-plugin.json", "tsconfig.json",
     "cli", "connectors", "executor", "plugin", "scripts/build.mjs",
     "builtin-cases/schema.json", "builtin-cases/presentation.json"]);
@@ -68,7 +69,11 @@ async function assemble(source, resources) {
     const info = await json(join(dir, "qa-plugin.json"));
     if (info.id !== id) throw Error("插件目录与标识不符：" + id);
     const { version } = await json(join(dir, "package.json"));
-    plugins.push({ id, entry: info.entry, version, filesSha256: await treeDigest(dir) });
+    const details = desktop && id === "creator-build" ? {
+      inputsSha256: creatorInfo.inputsSha256,
+      dependencies: { "playwright-core": (await json(join(dir, "node_modules/playwright-core/package.json"))).version },
+    } : {};
+    plugins.push({ id, entry: info.entry, version, ...details, filesSha256: await treeDigest(dir) });
   }
 
   const runtime = join(resources, "runtime");
@@ -79,13 +84,15 @@ async function assemble(source, resources) {
   const app = join(resources, "app");
   const workbenchPkg = await json(join(workbench, "package.json"));
   await stageTrialApplication(workbench, app, "QA Workbench", {
-    buildId: randomUUID(), createdAt: new Date().toISOString(),
+    buildId: desktop?.buildId ?? randomUUID(), createdAt: new Date().toISOString(),
+    ...(desktop && { deliveryKind: "integrated", executable: desktop.executable, signing: desktop.signing }),
     version: workbenchPkg.version, electronVersion: workbenchPkg.devDependencies.electron,
-    platform: process.platform, arch: process.arch, source: { inputsSha256 },
+    platform: process.platform, arch: process.arch,
+    source: { inputsSha256, ...(desktop && { baseCommit: desktop.baseCommit }) },
     contractVersion: (await json(join(contract, "package.json"))).version,
     contractDistSha256: await treeDigest(join(contract, "dist")),
     bundledPlugins: plugins,
-    bundledNode: { executable: "runtime/" + binary, version: process.version,
+    bundledNode: { executable: (desktop ? "resources/runtime/" : "runtime/") + binary, version: process.version,
       sha256: createHash("sha256").update(await readFile(node)).digest("hex") },
   });
   await copy(workbench, app, scripts);
@@ -93,28 +100,31 @@ async function assemble(source, resources) {
   const applicationSha256 = { "package.json": createHash("sha256").update(await readFile(join(app, "package.json"))).digest("hex") };
   for (const name of ["scripts", "dist", "dist-electron", "node_modules"])
     applicationSha256[name] = await treeDigest(join(app, name));
-  await write(info, { ...await json(info), applicationSha256 });
+  const result = { ...await json(info), applicationSha256 };
+  await write(info, result);
   execFileSync(join(runtime, binary), [join(app, "scripts/verify-runtime.mjs")], { stdio: "inherit" });
+  return result;
 }
 
-requireNodeVersion();
-if (process.argv.length !== 3 || !isAbsolute(process.argv[2]))
-  throw Error("请指定源码树外尚不存在的运行根目录绝对路径");
-const dest = resolve(process.argv[2]);
-const parent = await realpath(dirname(dest));
-const outside = relative(repo, parent);
-if (!(outside === ".." || outside.startsWith(".." + sep) || isAbsolute(outside)))
-  throw Error("运行根目录必须在源码树外");
-const scratch = await mkdtemp(join(parent, ".qa-runtime-"));
-try {
-  const resources = join(scratch, "resources");
-  await mkdir(resources);
-  await assemble(join(scratch, "source"), resources);
-  // Reserve the requested path without replacing an existing directory.
-  await mkdir(dest);
-  for (const name of ["app", "plugins", "runtime"])
-    await rename(join(resources, name), join(dest, name));
-  console.log(dest);
-} finally {
-  await rm(scratch, { recursive: true, force: true });
+if (import.meta.main) {
+  if (process.argv.length !== 3 || !isAbsolute(process.argv[2]))
+    throw Error("请指定源码树外尚不存在的运行根目录绝对路径");
+  const dest = resolve(process.argv[2]);
+  const parent = await realpath(dirname(dest));
+  const outside = relative(repo, parent);
+  if (!(outside === ".." || outside.startsWith(".." + sep) || isAbsolute(outside)))
+    throw Error("运行根目录必须在源码树外");
+  const scratch = await mkdtemp(join(parent, ".qa-runtime-"));
+  try {
+    const resources = join(scratch, "resources");
+    await mkdir(resources);
+    await assembleRuntime(join(scratch, "source"), resources);
+    // Reserve the requested path without replacing an existing directory.
+    await mkdir(dest);
+    for (const name of ["app", "plugins", "runtime"])
+      await rename(join(resources, name), join(dest, name));
+    console.log(dest);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
 }

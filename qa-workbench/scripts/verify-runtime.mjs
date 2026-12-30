@@ -1,7 +1,7 @@
 // Shared by the installed desktop and suite CLI. An omitted selection checks all plugins.
 import { createHash } from "node:crypto";
 import { lstat, readFile, realpath, readdir } from "node:fs/promises";
-import { resolve, join } from "node:path";
+import { resolve, join, relative } from "node:path";
 import { treeDigest } from "./runtime-digest.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
@@ -16,8 +16,14 @@ async function local(path) {
 }
 
 export async function verifyRuntime({ runtimeRoot = root, nodePath = process.execPath, pluginIds } = {}) {
-  if (await realpath(runtimeRoot) !== await realpath(root))
+  if (relative(await realpath(runtimeRoot), await realpath(root)))
     throw Error("运行根目录与集合命令不匹配：" + runtimeRoot);
+  return verifyRuntimeFiles(root, nodePath, pluginIds);
+}
+
+// Package inspection uses the source verifier and reads files only, without
+// executing the candidate's Node, CLI or any of its plugins.
+export async function verifyRuntimeFiles(root, nodePath, pluginIds) {
   const app = await local(join(root, "app"));
   const info = await json(await local(join(app, "build-info.json")));
   if (!info.buildId || !info.applicationSha256 || !Array.isArray(info.bundledPlugins))
@@ -28,8 +34,9 @@ export async function verifyRuntime({ runtimeRoot = root, nodePath = process.exe
   const binary = process.platform === "win32" ? "node.exe" : "node";
   const node = await local(join(await local(join(root, "runtime")), binary));
   const executable = await realpath(node);
-  if (info.bundledNode?.executable !== "runtime/" + binary ||
-      await realpath(nodePath) !== executable ||
+  const prefix = info.deliveryKind === "integrated" ? "resources/runtime/" : "runtime/";
+  if (info.bundledNode?.executable !== prefix + binary ||
+      (nodePath !== undefined && relative(await realpath(nodePath), executable)) ||
       info.bundledNode.sha256 !== await digest(node))
     throw Error("请使用此目录配套的 Node 运行时：" + node);
   // Assembly runs this check with the bundled binary, binding its actual version
@@ -37,7 +44,7 @@ export async function verifyRuntime({ runtimeRoot = root, nodePath = process.exe
   // a replacement binary to discover its version.
   const { version } = info.bundledNode;
   if (typeof version !== "string" || !/^v\d+\.\d+\.\d+$/.test(version) ||
-      (await realpath(process.execPath) === executable && process.version !== version))
+      (!relative(await realpath(process.execPath), executable) && process.version !== version))
     throw Error("配套的 Node 版本与装配清单不匹配");
   for (const name of ["package.json", "scripts", "dist", "dist-electron", "node_modules"]) {
     const path = join(app, name);
