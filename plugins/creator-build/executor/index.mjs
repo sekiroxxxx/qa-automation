@@ -5,7 +5,7 @@ import { openBuilder2, readCreator2Queue } from './adapters/creator2/session.mjs
 import buildAdapter from './adapters/creator3/frozen-build.js';
 import buildAdapter2 from './adapters/creator2/frozen-build.js';
 import observer from './core/execution/builder-observation.js';
-import { preparationHold } from './core/execution/dispatch-order.js';
+import { preparationHold, executionHold } from './core/execution/dispatch-order.js';
 import automaticVersion from './core/planning/automatic-version.js';
 import caseSteps from './core/planning/case-steps.js';
 import agc from './core/configuration/agc-material.js';
@@ -257,6 +257,7 @@ export function createCaseExecution(input, { preparedCases, expectedTarget } = {
             if (builder.platformMap) Object.defineProperty(result, 'platformMap', { value: builder.platformMap });
             return result;
         });
+        if (report.buildSubmitted === true && !executionHold(report)) observeStage(session, 'submission-verified');
         if (Object.keys(caseSource).length) report.caseSource = caseSource;
         return report;
     };

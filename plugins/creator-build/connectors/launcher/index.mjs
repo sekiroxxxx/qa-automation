@@ -11,12 +11,17 @@ function spawnedProcess(result) {
     : { pid: result, parent: process.pid };
 }
 
-async function launchDirect(app, { project, projectFlag }, until, signal) {
+async function launchDirect(app, { project, projectFlag }, until, { signal, onDirectLaunch }) {
   assertProjectAvailable(host, await host.processes(), app, project);
   remaining(until, 'startup');
   checkStop(signal, 'startup');
-  const { pid } = spawnedProcess(await host.spawnWithCdp(app.executable, [projectFlag, project], project));
+  // All earlier steps are reads. Journal immediately before the OS call;
+  // a returned PID still does not establish ownership of an editor.
+  onDirectLaunch?.();
+  let pid;
   try {
+    ({ pid } = spawnedProcess(await host.spawnWithCdp(app.executable, [projectFlag, project], project)));
+    onDirectLaunch?.(pid);
     return await waitFor(async () => {
       const current = (await host.processes()).find(entry => entry.pid === pid);
       if (!current) return null;
@@ -25,6 +30,7 @@ async function launchDirect(app, { project, projectFlag }, until, signal) {
       return current;
     }, until, 'startup');
   } catch (error) {
+    if (!pid && error.syscall?.startsWith('spawn ')) throw error;
     throw Object.assign(error, { pid, outcome: 'unknown' });
   }
 }
@@ -77,7 +83,7 @@ async function openVersion(options, dashboard, receipt) {
     checkStop(options.signal, 'startup');
     const owner = dashboard
       ? await dashboard.launch(app, prepared, { justCreated: Boolean(created || receipt), until, signal: options.signal, taskId, versionItemId, operationId: options.launchId })
-      : await launchDirect(app, prepared, until, options.signal);
+      : await launchDirect(app, prepared, until, options);
     const session = creatorSession(host, owner, app, prepared.project, target, onStatus, created?.template ?? receipt?.templateId,
       directoryIdentity);
     // Binding is local to the owner of this launch. Editor readiness and

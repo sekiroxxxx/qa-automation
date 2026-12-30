@@ -6,6 +6,7 @@ import { createInterface } from "node:readline/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { PluginHost } from "../dist-electron/main/plugin-host/index.js";
+import { InvalidSuiteRecord } from "../dist-electron/main/plugin-host/suite-record.js";
 import {
   hasRuntimeLayout,
   workbenchRuntime,
@@ -69,16 +70,17 @@ const host = new PluginHost({
     Boolean(f.suite) || (!runtime.verifySelection && !installedTarget()),
   nodePath: process.execPath,
 });
-console.error(
-  JSON.stringify({
-    runtimeRoot,
-    pluginsDirectory,
-    dataDirectory: data,
-    workbenchBuild,
-    nodePath: process.execPath,
-    nodeVersion: process.version,
-  }),
-);
+const showRuntime = () =>
+  console.error(
+    JSON.stringify({
+      runtimeRoot,
+      pluginsDirectory,
+      dataDirectory: data,
+      workbenchBuild,
+      nodePath: process.execPath,
+      nodeVersion: process.version,
+    }),
+  );
 const api = automationHandlers(() => host);
 async function verifySelection(pluginIds) {
   if (!runtime.verifySelection) {
@@ -102,12 +104,29 @@ const display = (report) => {
   if (report.outcome !== "passed") process.exitCode = 1;
 };
 async function main() {
-  if (f.list) return print(await api.listSuiteRuns());
-  if (f.view) return display(await api.suiteDetail(f.view));
+  const id = f.view || f.recover;
+  let report;
+  if (id) {
+    try {
+      report = await api.suiteDetail(id);
+    } catch (error) {
+      if (!(error instanceof InvalidSuiteRecord)) showRuntime();
+      throw error;
+    }
+  }
+  showRuntime();
+  if (f.list) {
+    const { rows, issues } = await api.listSuiteHistory();
+    for (const { fileName, reason } of issues)
+      console.error(
+        `列表已跳过 ${JSON.stringify(fileName)}（${reason}），原文件已保留。`,
+      );
+    return print(rows);
+  }
+  if (f.view) return display(report);
   if (f.recover) {
     // Resolve archived receipts first. Only a still-unresolved original
     // request needs a plugin, and the host verifies its pinned source.
-    const report = await api.suiteDetail(f.recover);
     const ids = report.steps.flatMap((state, i) =>
       !state.taskRef && state.state === "unknown"
         ? [report.plan.steps[i].preview.pluginId]
@@ -197,6 +216,13 @@ async function main() {
 }
 try {
   await main();
+} catch (error) {
+  const id = f.view || f.recover;
+  if (!id || !(error instanceof InvalidSuiteRecord)) throw error;
+  console.error(
+    `无法核对运行记录 ${id}.json（${error.message}）。请保留原文件，按原运行号联系维护者核查，勿重新发起任务。`,
+  );
+  process.exitCode = 1;
 } finally {
   await host.shutdown();
 }

@@ -17,6 +17,7 @@ const bridge: DesktopBridge = {
   previewSuite: (...args) => call("previewSuite", ...args),
   startSuite: (...args) => call("startSuite", ...args),
   listSuiteRuns: (...args) => call("listSuiteRuns", ...args),
+  listSuiteHistory: () => call("listSuiteHistory"),
   suiteDetail: (...args) => call("suiteDetail", ...args),
   stopSuite: (...args) => call("stopSuite", ...args),
   setupAction: (...args) => call("setupAction", ...args),

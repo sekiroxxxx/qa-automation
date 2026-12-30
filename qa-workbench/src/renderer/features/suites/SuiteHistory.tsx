@@ -116,18 +116,29 @@ export function SuiteHistory({
   runs,
   id,
   open,
+  hasRepeat,
   create,
   back,
 }: {
   runs: Runs;
   id?: string;
   open: (id: string) => void;
+  hasRepeat: boolean;
   create: (d: Draft) => void;
   back: () => void;
 }) {
   useEffect(() => {
     void runs.list();
   }, [runs.list, id]);
+  // A recently observed run can have a host diagnostic before (or without)
+  // a readable file. Never carry a listed report's dialogs into that lookup.
+  const listed = runs.rows.some((row) => row.runId === id);
+  const direct =
+    !!id &&
+    (id === runs.watching ||
+      id === runs.refusal?.id ||
+      id === runs.last?.runId);
+  const hasIssues = runs.issues.length > 0;
   return (
     <div className="ps-layout">
       <aside className="ps-sidebar">
@@ -141,12 +152,46 @@ export function SuiteHistory({
             <StudioIcon name="refresh" />
           </button>
         </div>
-        {runs.listError && <p role="alert">{runs.listError}</p>}
-        {!runs.rows.length && (
-          <p className="ps-help">
-            {runs.loading ? "读取记录中…" : "暂无运行记录"}
+        {runs.listError && (
+          <p role="alert">
+            读取运行记录失败。{runs.listError}
+            {(runs.rows.length > 0 || hasIssues) && (
+              <>
+                <br />
+                下方保留上次读取的结果。
+              </>
+            )}
           </p>
         )}
+        {hasIssues && (
+          <section
+            className="ps-note warn ps-history-issues"
+            aria-label="异常记录"
+          >
+            <strong role="status">{runs.issues.length} 份记录无法读取</strong>
+            <p>
+              原件未改动。不能据此判断任务状态、停止任务或创建复验。请核对原请求，勿重复提交。
+            </p>
+            数据目录 → <bdi>plugins/.suite-runs/</bdi>
+            <ul tabIndex={0} aria-label="文件名和原因">
+              {runs.issues.map(({ fileName, reason }) => (
+                <li key={fileName}>
+                  <bdi>{fileName}</bdi>
+                  <div>{reason}</div>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+        {!runs.rows.length &&
+          !hasIssues &&
+          !runs.listError &&
+          !runs.watching &&
+          !direct && (
+            <p className="ps-help">
+              {runs.loading ? "读取记录中…" : "暂无运行记录"}
+            </p>
+          )}
         {runs.rows.map((r) => (
           <button
             key={r.runId}
@@ -172,13 +217,40 @@ export function SuiteHistory({
           </button>
         ))}
       </aside>
-      {id ? (
-        <Report key={id} id={id} runs={runs} create={create} back={back} />
+      {id && (listed || direct) ? (
+        <Report
+          key={listed ? id + "-" + runs.listRecovery : "direct-" + id}
+          id={id}
+          listed={listed}
+          runs={runs}
+          hasRepeat={hasRepeat}
+          create={create}
+          back={back}
+        />
       ) : (
         <div className="ps-empty">
           <StudioIcon name="history" />
-          <h2>查看整轮记录</h2>
-          <p>选择一次运行，核对当时的计划、实际结果和收尾情况。</p>
+          {runs.listError ? (
+            <>
+              <h2>无法读取运行记录</h2>
+              <p>请检查数据目录和读取权限，再刷新记录。</p>
+            </>
+          ) : hasIssues ? (
+            <>
+              <h2>
+                {runs.rows.length ? "所选记录当前不可用" : "没有可回看的记录"}
+              </h2>
+              <p>
+                请按文件名核对原件。
+                {runs.rows.length > 0 && "仍可查看其他运行记录。"}
+              </p>
+            </>
+          ) : (
+            <>
+              <h2>查看整轮记录</h2>
+              <p>选择一次运行，核对当时的计划、实际结果和收尾情况。</p>
+            </>
+          )}
           <button onClick={back}>返回工作区</button>
         </div>
       )}
@@ -188,18 +260,24 @@ export function SuiteHistory({
 
 function Report({
   id,
+  listed,
   runs,
+  hasRepeat,
   create,
   back,
 }: {
   id: string;
+  listed: boolean;
   runs: Runs;
+  hasRepeat: boolean;
   create: (d: Draft) => void;
   back: () => void;
 }) {
   const { report, error, refresh, canRepeat, repeatBlockedReason, refused } =
-    useReport(id, runs);
+    useReport(id, runs, listed);
   const [repeat, set] = useState(false);
+  // Both confirmations belong to this report and expire with it.
+  const [replacement, setReplacement] = useState<Draft>();
   return (
     <section className="ps-pane">
       <div className="ps-scroll">
@@ -238,11 +316,36 @@ function Report({
         )}
       </footer>
       {report && canRepeat && repeat && (
-        <RepeatDialog
-          report={report}
-          close={() => set(false)}
-          create={create}
-        />
+        <>
+          <RepeatDialog
+            report={report}
+            close={() => set(false)}
+            create={hasRepeat ? setReplacement : create}
+          />
+          {replacement && (
+            <Dialog
+              title="替换已有的复验草稿？"
+              onClose={() => setReplacement(undefined)}
+              footer={
+                <>
+                  <button onClick={() => setReplacement(undefined)}>
+                    取消
+                  </button>
+                  <button
+                    onClick={() => {
+                      setReplacement(undefined);
+                      create(replacement);
+                    }}
+                  >
+                    替换复验草稿
+                  </button>
+                </>
+              }
+            >
+              <p>只替换上次的复验草稿。主集合、已保存修订与原报告均保留。</p>
+            </Dialog>
+          )}
+        </>
       )}
     </section>
   );

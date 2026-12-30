@@ -12,6 +12,7 @@ export function automationHandlers(getHost: () => PluginHost) {
     previewSuite: input => getHost().suites.preview(input),
     startSuite: confirmation => getHost().suites.start(confirmation),
     listSuiteRuns: () => getHost().suites.list(),
+    listSuiteHistory: () => getHost().suites.history(),
     suiteDetail: runId => getHost().suites.detail(runId),
     stopSuite: (runId, hostId) => getHost().suites.stop(runId, hostId),
     prepareCases: (plugin, request, context) =>

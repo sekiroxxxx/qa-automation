@@ -4,7 +4,9 @@
 
 ## 使用 CLI
 
-本目录执行 `npm ci` 后可独立使用。下面的变量分别指向本机 Creator 应用、测试工程和对应版本。加上 `--dashboard "$DASHBOARD_APP"` 可使用 Dashboard。
+使用内部运行目录时，从 `resources` 执行 `./runtime/node plugins/creator-build/cli/index.mjs --help`（Windows 使用 `.\runtime\node.exe`），不要在已装配目录重装依赖。下文链接以源码仓库为准。
+
+使用源码时，在本插件目录用 Node.js 22.12+ 执行 `npm ci`，无需安装工作台。下面的 shell 示例中，变量分别指向本机 Creator 应用、测试工程和对应版本。加上 `--dashboard "$DASHBOARD_APP"` 可使用 Dashboard。
 
 ```sh
 node cli/index.mjs --help
@@ -16,12 +18,25 @@ node cli/index.mjs run --creator "$CREATOR_APP" --project "$TEST_PROJECT" \
 
 不指定平台会发现全部平台。沿用当前配置使用 `useCurrentConfiguration: true` 和空的 `steps`。取例可能将 SUD 的联动构建设置保存为关闭，执行已有用例时仍需核实实际工程设置。原操作及计划逻辑源自 builder-ui-test-extension 的 `e1691f6`，旧产物规则需结合当前实际版本复核。
 
+## 同一工程被占用或提交待核对
+
+工作台和独立 CLI 对同一用户的同一工程协调使用权。遇到占用，先让原操作收尾。提示「工程有待核对操作」时，记下原请求号或操作号，回到发起操作的入口。不要换用直启、Dashboard 或另一个入口重发，也不要清理使用权记录。
+
+- **工作台发起**　有报告时在「运行记录」找原版本和组。无论有无终报，先回原工作台的对应工程，展开现场提示中的「查看现场详情」核对请求号。有「只读重新核验」时先点它。原 Creator 仍可连接时保留其窗口。若原 Creator 已退出、只留下部分报告且提交仍待核对，确认其他任务已收尾后，用原数据、输出目录和执行器重开原工作台，再查「历史待核对」。重开不能保证解除限制。
+- **CLI 发起**　已写入执行凭据时，查看原终端结果的 `evidenceDirectory`，或到原用例文件旁的 `.creator-runs/<任务号>/` 查证。取例、等待输入或提前中断时可能还没有该目录。保留原命令、终端输出及可取得的请求号或操作号，请维护者核对原 CLI 的本机记录和现场。工作台与 CLI 各自保存原账，重开工作台无法代查 CLI 的记录。
+
+**Creator CLI 没有只读恢复命令。** `execute` 会发起新执行，`run` 和 `prepare` 也可能打开或操作工程，都不能用来查询旧请求。PinK 集合的 `--recover` 不适用于 Creator。
+
+工作台的任务目录是 `<输出目录>/creator-build/<任务号>/`。两种入口均按 `admission.json` 核对请求、目标工程和版本，在对应的 `submissions/<标识>/` 对照 `intent.json` 和 `receipt.json`。意图只说明准备提交。按回执核对原生主任务及同批联动任务是否已结束，不能只看最新一条成功记录。
+
+若只取得进程号、工程身份不明、回执缺失或主任务与联动任务无法对应，保留原件，请维护者结合原进程、工程和 Builder 记录人工核实。进程退出不能证明未提交。确认收尾且限制解除后，才按新一轮范围重新准备。
+
 ## 按职责定位
 
 | 变化 | 入口 |
 | --- | --- |
 | 接入、登录和窗口身份 | [连接器](connectors/launcher/README.md) · [窗口观察](connectors/launcher/window-observation.mjs) |
-| 使用权与构建后处置 | [使用登记](executor/session-registry.mjs) · [会话结算](executor/session.mjs) |
+| 使用权与构建后处置 | [工程使用权](executor/project-ownership.mjs) · [使用登记](executor/session-registry.mjs) · [会话结算](executor/session.mjs) · [历史核验](executor/recovery.mjs) |
 | 平台字段、包名和候选 | [字段约束](executor/core/configuration/case-credibility.js) · [Android 工具](executor/adapters/creator3/android-tools.mjs) |
 | 用例、预览与发现 | [用例快照](plugin/cases.mjs) · [版本诊断](plugin/version-preview.mjs) · [自动发现](plugin/automatic-build.mjs) |
 | 确认与提交 | [执行许可](executor/application/creator-application.mjs) · [原生提交意图和回执](executor/storage/submissions.mjs) |
@@ -45,4 +60,4 @@ node cli/index.mjs run --creator "$CREATOR_APP" --project "$TEST_PROJECT" \
 
 首批内容规则覆盖 Creator 3.8.4 Web Desktop 的 HTML 标题、3.8.8 Android 的 Gradle 包名和目标 SDK、3.8.4 OpenPaaS 的 Manifest 游戏 ID 及新生成的 .sp 包。其他版本按已知入口或通用输出检查说明实际覆盖，不推定所有平台结构相同。
 
-证据保存在输出目录下的 `creator-build/<任务号>/`。检查 `record.json`、提交意图和回执，再按目标与组查看 `builder-result.json`。只保存必要的配置读数和摘要，避免分发含敏感设置的完整工程。遇到未决提交，按原请求核对，不能通过删除账本重新运行。
+工作台任务归档中，检查 `record.json`、提交意图和回执，再按目标与组查看 `builder-result.json`。只分享必要的配置读数和摘要，避免分发含敏感设置的完整工程。

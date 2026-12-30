@@ -256,6 +256,15 @@ async function fixture(t, inspectWorkspaces = false) {
           });
         },
       };
+      if (localStorage.withHistory) {
+        window.qa.listSuiteHistory = () => window.historyOffline();
+        const read = window.qa.suiteDetail;
+        window.lookups = [];
+        window.qa.suiteDetail = (id) => {
+          window.lookups.push(id);
+          return read(id);
+        };
+      }
       window.finishOffline = () => {
         const r = reports()[window.starts.at(-1)];
         r.finishedAt = new Date().toISOString();
@@ -347,6 +356,7 @@ async function fixture(t, inspectWorkspaces = false) {
   );
   return {
     page,
+    host,
     inputs,
     errors,
     dir,
@@ -1270,6 +1280,513 @@ test(
     }
   },
 );
+
+async function historyView(page, name) {
+  const overflow = await page
+    .locator(
+      ".ps-layout,.ps-sidebar,.ps-history-issues,.ps-history-issues ul,.ps-content,.ps-foot,.ps-live",
+    )
+    .evaluateAll((nodes) =>
+      nodes
+        .filter((n) => n.scrollWidth > n.clientWidth + 1)
+        .map((n) => n.className),
+    );
+  assert.deepEqual(overflow, []);
+  if (!process.env.PINK_UI_PROOF) return;
+  await mkdir(process.env.PINK_UI_PROOF, { recursive: true });
+  await page.screenshot({
+    path: join(process.env.PINK_UI_PROOF, name + ".png"),
+  });
+}
+
+async function previewHistoryEditor(p) {
+  const click = (name) => p.getByRole("button", { name, exact: true }).click();
+  await click("PinK 编辑器");
+  await p.locator(".ps-env").click();
+  await click("选择程序");
+  await p.getByLabel("测试工程").fill("/QA/Sample QA");
+  await p.getByLabel("预期 PinK 版本").fill("0.0.2.4");
+  await click("保存环境");
+  await click("预览整轮");
+}
+
+async function repeatHistoryStep(p) {
+  const button = (name) => p.getByRole("button", { name, exact: true });
+  await button("创建复验").click();
+  await p.locator("dialog .ps-choice input").check();
+  await button("生成复验草稿（1 步）").click();
+}
+
+async function holdRefreshWhileReplacing(p) {
+  const button = (name) => p.getByRole("button", { name, exact: true });
+  await button("创建复验").waitFor();
+  await p.evaluate(() => {
+    const read = window.qa.listSuiteHistory;
+    window.qa.listSuiteHistory = () =>
+      new Promise((resolve) => {
+        window.finishRefresh = () => {
+          delete window.finishRefresh;
+          window.qa.listSuiteHistory = read;
+          resolve(read());
+        };
+      });
+  });
+  await button("刷新记录").click();
+  await p.waitForFunction(() => !!window.finishRefresh);
+  await repeatHistoryStep(p);
+  await button("替换复验草稿").waitFor();
+}
+
+test("PinK history · valid and unreadable files, refresh and legacy lists", async (t) => {
+  const { host, dir, page: p, errors } = await fixture(t);
+  const { SuiteRecords } =
+    await import("../src/main/plugin-host/suite-record.ts");
+  const { automationHandlers } =
+    await import("../src/main/plugin-host/bridge.ts");
+  const button = (name) => p.getByRole("button", { name, exact: true });
+  const records = p.locator(".ps-sidebar .ps-item");
+  const warning = p.getByRole("region", { name: "异常记录" });
+  const runId = crypto.randomUUID();
+  const dataDirectory = join(dir, "archive");
+  const folder = join(dataDirectory, ".suite-runs");
+  const plan = await host.suites.preview({
+    requestId: runId,
+    draftId: "fixture",
+    inputRev: 1,
+    suite: await load("pink-editor-only"),
+    environment: {
+      executable: join(dir, "PinK.exe"),
+      projectPath: join(dir, "Sample QA"),
+      port: 9222,
+      version: "0.0.2.4",
+    },
+  });
+  // Publish only a synthetic stopped record, never a host start.
+  await new SuiteRecords(folder).save({
+    plan,
+    startedAt: "2026-12-29T02:00:00Z",
+    finishedAt: "2026-12-29T02:00:01Z",
+    stopRequested: true,
+    steps: [
+      {
+        stepId: plan.input.suite.steps[0].stepId,
+        state: "not-run",
+        reason: "派发前已停止",
+      },
+    ],
+  });
+  const reader = new PluginHost({
+    pluginsDirectory: join(dir, "no-plugins"),
+    dataDirectory,
+    outputDirectory: join(dir, "unused"),
+    nodePath: process.execPath,
+  });
+  t.after(() => reader.shutdown());
+  const api = automationHandlers(() => reader);
+  let denied = false;
+  await p.exposeFunction("historyOffline", () => {
+    if (denied) throw Error("无法读取记录目录");
+    return api.listSuiteHistory();
+  });
+  await p.evaluate(
+    (report) => {
+      localStorage.noPlugins = localStorage.withHistory = "1";
+      // Keep a readable detail in the fixture, even when a later list excludes it.
+      localStorage.fixtureRuns = JSON.stringify({ [report.runId]: report });
+    },
+    await api.suiteDetail(runId),
+  );
+  const reopen = async () => {
+    await p.reload();
+    await button("PinK 运行记录").click();
+  };
+  await reopen();
+  await button("创建复验").waitFor();
+  assert.equal(await warning.count(), 0);
+  assert.equal(await records.count(), 1);
+  await historyView(p, "history-clean");
+
+  const good = join(folder, runId + ".json");
+  const bytes = await readFile(good);
+  const bad = crypto.randomUUID() + ".json";
+  await writeFile(join(folder, bad), "{");
+  const { issues } = await api.listSuiteHistory();
+  assert.equal(issues.length, 1);
+  await reopen();
+  await warning.getByText(bad, { exact: true }).waitFor();
+  await warning.getByText(issues[0].reason, { exact: true }).waitFor();
+  assert.match(await warning.innerText(), /原件未改动.*勿重复提交/);
+  assert.equal(await warning.getByRole("button").count(), 0);
+  await p.locator(".ps-overview").getByText("派发前已停止").waitFor();
+  assert.equal(await records.count(), 1);
+  assert.equal(await button("停止整轮").count(), 0);
+  await button("创建复验").waitFor();
+  await historyView(p, "history-mixed");
+  await p.setViewportSize({ width: 960, height: 680 });
+  await historyView(p, "history-compact");
+  assert.deepEqual(await readFile(good), bytes);
+  assert.equal(await readFile(join(folder, bad), "utf8"), "{");
+  assert.deepEqual(await p.evaluate(() => [...new Set(window.lookups)]), [
+    runId,
+  ]);
+
+  // The old bridge exposes only normal rows. Never fall back to it on error.
+  await p.evaluate(() => delete window.qa.listSuiteHistory);
+  await button("刷新记录").click();
+  await warning.waitFor({ state: "detached" });
+  assert.equal(await records.count(), 1);
+  await button("创建复验").click();
+  await button("取消").click();
+  denied = true;
+  await reopen();
+  await p
+    .locator(".ps-sidebar [role=alert]")
+    .filter({ hasText: "无法读取记录目录" })
+    .waitFor();
+  assert.equal(await records.count(), 0);
+  assert.equal(await p.getByText("暂无运行记录").count(), 0);
+  assert.equal(await button("创建复验").count(), 0);
+  denied = false;
+  await button("刷新记录").click();
+  await button("创建复验").waitFor();
+
+  const title = p.getByLabel("集合名称");
+  await repeatHistoryStep(p);
+  await title.fill("旧草稿");
+  await button("PinK 运行记录").click();
+  await repeatHistoryStep(p);
+  await button("替换复验草稿").click();
+  assert.equal(await title.inputValue(), plan.input.suite.title + " · 复验");
+  await title.fill("保留这份草稿");
+  await button("PinK 运行记录").click();
+  await holdRefreshWhileReplacing(p);
+  // A failed directory refresh keeps the last view but retires both dialogs.
+  denied = true;
+  await p.evaluate(() => window.finishRefresh());
+  await p
+    .locator(".ps-sidebar [role=alert]")
+    .filter({ hasText: "下方保留上次读取的结果" })
+    .waitFor();
+  await historyView(p, "history-directory-unavailable");
+  assert.equal(await p.locator("dialog[open]").count(), 0);
+  assert.equal(await button("创建复验").count(), 0);
+  assert.equal(await records.count(), 1);
+  await p.locator(".ps-overview").getByText("派发前已停止").waitFor();
+
+  // The same run must be checked again. Do not resurrect a previous choice.
+  const reads = await p.evaluate(() => window.lookups.length);
+  denied = false;
+  await button("刷新记录").click();
+  await p.locator(".ps-sidebar [role=alert]").waitFor({ state: "detached" });
+  await button("创建复验").waitFor();
+  assert.deepEqual(await p.evaluate((n) => window.lookups.slice(n), reads), [
+    runId,
+  ]);
+  assert.equal(await p.locator("dialog[open]").count(), 0);
+  await historyView(p, "history-directory-recovered");
+  await button("测试集合").click();
+  await button("复验草稿").click();
+  assert.equal(await title.inputValue(), "保留这份草稿");
+  await button("PinK 运行记录").click();
+  await holdRefreshWhileReplacing(p);
+  await writeFile(good, "{");
+  await p.evaluate(() => window.finishRefresh());
+  await p.locator("dialog[open]").first().waitFor({ state: "detached" });
+  await warning.getByText(runId + ".json", { exact: true }).waitFor();
+  assert.equal(await records.count(), 0);
+  assert.equal(await p.getByText("暂无运行记录").count(), 0);
+  assert.equal(await p.locator(".ps-live,.ps-plan").count(), 0);
+  assert.equal(await button("创建复验").count(), 0);
+  assert.deepEqual(await p.evaluate(() => [window.starts, window.stops]), [
+    [],
+    [],
+  ]);
+  await historyView(p, "history-unreadable");
+  await button("测试集合").click();
+  await button("复验草稿").click();
+  assert.equal(await title.inputValue(), "保留这份草稿");
+  assert.deepEqual(errors, []);
+});
+
+test("PinK history · a same-window report loses its file, a failed write retains its diagnosis", async (t) => {
+  const { page: p, errors } = await fixture(t);
+  const button = (name) => p.getByRole("button", { name, exact: true });
+  const click = (name) => button(name).click();
+  await p.evaluate(() => {
+    window.qa.listSuiteHistory = async () =>
+      window.showRows
+        ? { rows: await window.qa.listSuiteRuns(), issues: [] }
+        : {
+            rows: [],
+            issues: [
+              { fileName: "other.json", reason: "文件名或记录格式无效" },
+            ],
+          };
+  });
+  await previewHistoryEditor(p);
+  await click("确认并执行");
+  await button("停止整轮").waitFor();
+  await p.evaluate(() => window.finishOffline());
+  // An unrelated bad file cannot hide the just-finished, verified report.
+  await p.getByText(/本轮未列入可读记录/).waitFor();
+  await p.getByText("other.json", { exact: true }).waitFor();
+  await p.locator(".ps-overview").getByText("原判通过").waitFor();
+  assert.equal(await button("创建复验").count(), 0);
+  await p.evaluate(() => (window.showRows = true));
+  await click("刷新记录");
+  await repeatHistoryStep(p);
+  const title = p.getByLabel("集合名称");
+  await title.fill("上次复验");
+  await click("PinK 运行记录");
+  await holdRefreshWhileReplacing(p);
+  await p.evaluate(() => {
+    localStorage.fixtureRuns = "{}";
+    window.finishRefresh();
+  });
+  await p.getByText("未找到原轮", { exact: true }).waitFor();
+  assert.equal(
+    await p
+      .locator("dialog[open], .ps-item, .ps-history-issues, .ps-plan")
+      .count(),
+    0,
+  );
+  assert.equal(await button("创建复验").count(), 0);
+  await click("测试集合");
+  await click("复验草稿");
+  assert.equal(await title.inputValue(), "上次复验");
+
+  // The host can still return its in-memory terminal diagnostic when no
+  // readable archive exists. A later, mismatched detail must not replace it.
+  await p.evaluate(() => {
+    window.showRows = false;
+    window.diagnosticReads = 0;
+    const read = window.qa.suiteDetail;
+    window.qa.suiteDetail = async (id) => {
+      if (window.showRows && ++window.diagnosticReads > 3)
+        throw Error("不应重复认领已收到终报诊断的旧行");
+      const report = await read(id);
+      if (window.mismatch) report.plan.confirmation.digest = "f".repeat(64);
+      return {
+        ...report,
+        steps: report.steps.map((s) => ({ ...s, state: "unknown" })),
+        finishedAt: new Date().toISOString(),
+        outcome: "unknown",
+        canStop: false,
+        canRepeat: false,
+        repeatBlockedReason: "原轮记录异常，收尾待核对",
+        error: "整轮终报写入失败，请核对原任务：离线样本",
+      };
+    };
+  });
+  await click("PinK 编辑器");
+  await click("预览整轮");
+  await click("确认并执行");
+  await p.getByText("other.json", { exact: true }).waitFor();
+  await p.getByText(/只读 · 原轮记录异常/).waitFor();
+  await p
+    .locator(".ps-plan")
+    .getByText(/整轮终报写入失败/)
+    .waitFor();
+  assert.equal(await button("停止整轮").count(), 0);
+  assert.equal(await button("创建复验").count(), 0);
+  await historyView(p, "history-write-error");
+  // The archive's last successful write may also be a valid unfinished row.
+  await p.evaluate(() => (window.showRows = true));
+  await click("刷新记录");
+  await p.locator(".ps-sidebar .ps-item").waitFor();
+  await p.getByText(/只读 · 原轮记录异常/).waitFor();
+  assert.equal(await p.evaluate(() => window.diagnosticReads), 1);
+  assert.equal(await p.locator(".ps-live").count(), 0);
+  assert.equal(await button("创建复验").count(), 0);
+  await p.evaluate(() => {
+    window.showRows = false;
+    window.mismatch = true;
+  });
+  await click("刷新记录");
+  await p.getByText(/轮次身份或步骤与确认计划不一致/).waitFor();
+  assert.equal(await p.locator(".ps-plan").count(), 0);
+  await p.evaluate(() => (window.mismatch = false));
+  await click("刷新记录");
+  await p.getByText(/只读 · 原轮记录异常/).waitFor();
+  assert.equal(await p.evaluate(() => window.starts.length), 2);
+  assert.deepEqual(errors, []);
+});
+
+test("PinK history · pending lookup and active stop stay with the original request", async (t) => {
+  const { page: p, errors } = await fixture(t);
+  const button = (name) => p.getByRole("button", { name, exact: true });
+  const click = (name) => button(name).click();
+  await previewHistoryEditor(p);
+  await p.evaluate(
+    () => (localStorage.hideReceipt = localStorage.withHistory = "1"),
+  );
+  await click("确认并执行");
+  await button("核对原请求").waitFor();
+  const original = await p.evaluate(() => window.starts[0]);
+  const other = crypto.randomUUID() + ".json";
+  const history = {
+    rows: [],
+    issues: [original + ".json", other].map((fileName) => ({
+      fileName,
+      reason: "整轮记录校验不一致",
+    })),
+  };
+  await p.exposeFunction("historyOffline", () => history);
+  await p.reload();
+  await click("PinK 运行记录");
+  await p.getByText(other, { exact: true }).waitFor();
+  await p.getByText(/原请求待核对，未重新发起/).waitFor();
+  assert.equal(await button("停止整轮").count(), 0);
+  assert.equal(await button("创建复验").count(), 0);
+  await historyView(p, "history-pending");
+  await click("测试集合");
+  await p.locator(".ps-add").first().waitFor();
+  assert.equal(await p.locator(".ps-add").count(), 2);
+  await p
+    .getByRole("navigation", { name: "业务工作区" })
+    .getByRole("button", { name: "PinK 编辑器", exact: true })
+    .click();
+  await click("预览整轮");
+  await button("确认并执行").waitFor();
+  await p.getByText("等待当前轮次结束", { exact: true }).waitFor();
+  assert.ok(await button("确认并执行").isDisabled());
+  assert.deepEqual(await p.evaluate(() => [...new Set(window.lookups)]), [
+    original,
+  ]);
+  await click("返回调整");
+
+  history.issues.shift();
+  history.rows.push({
+    runId: original,
+    title: "原任务",
+    startedAt: "2026-12-29T02:00:00Z",
+    stopRequested: false,
+  });
+  await p.evaluate(() => delete localStorage.hideReceipt);
+  await click("核对原请求");
+  await button("停止整轮").waitFor();
+  await click("PinK 运行记录");
+  await p.getByText("原任务", { exact: true }).waitFor();
+  await p.getByText(other, { exact: true }).waitFor();
+  assert.deepEqual(await p.evaluate(() => window.starts), []);
+  // Rediscover the active row on reload, with no new start.
+  await p.reload();
+  await button("停止整轮").waitFor();
+  assert.deepEqual(await p.evaluate(() => [...new Set(window.lookups)]), [
+    original,
+  ]);
+  await click("Creator 构建");
+  // The next list read follows the stop receipt.
+  Object.assign(history.rows[0], {
+    finishedAt: "2026-12-29T02:00:04Z",
+    stopRequested: true,
+  });
+  await click("停止整轮");
+  await p.locator(".ps-live").waitFor({ state: "detached" });
+  assert.deepEqual(await p.evaluate(() => window.stops), [original]);
+  assert.deepEqual(errors, []);
+});
+
+test("PinK history · dev bridge distinguishes an old method enum from list failures", async (t) => {
+  // Use the actual RPC parser with the pre-history method set. No dev server
+  // or service is started. Every request is fulfilled inside this browser.
+  const { rpcSchema } = await import("../src/development/http.ts");
+  const legacy = rpcSchema.extend({
+    method: rpcSchema.shape.method.exclude(["listSuiteHistory"]),
+  });
+  const missing = legacy.safeParse({ method: "listSuiteHistory", args: [] })
+    .error.message;
+  const dir = await mkdtemp(join(tmpdir(), "history-web-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { output } = await build({
+    root,
+    configFile: false,
+    cacheDir: dir,
+    logLevel: "error",
+    define: { "import.meta.env.DEV": "true" },
+    build: {
+      write: false,
+      rolldownOptions: { input: join(root, "src/renderer/browserBridge.ts") },
+    },
+  });
+  const browser = await chromium.launch({
+    headless: true,
+    executablePath: process.env.PINK_UI_BROWSER,
+  });
+  t.after(() => browser.close());
+  const p = await browser.newPage();
+  const calls = [];
+  const rows = [
+    {
+      runId: crypto.randomUUID(),
+      title: "旧记录",
+      startedAt: "2026-12-29T02:00:00Z",
+      stopRequested: false,
+    },
+  ];
+  const modern = {
+    rows,
+    issues: [{ fileName: "bad.json", reason: "无法读取记录" }],
+  };
+  let status = 400,
+    failure = missing,
+    oldFailure;
+  await p.route("**/*", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/")
+      return route.fulfill({
+        contentType: "text/html",
+        body: "<!doctype html>",
+      });
+    if (path === "/__qa_dev__/status")
+      return route.fulfill({
+        json: { kind: "qa-workbench-web-dev-status", connected: true },
+      });
+    if (path !== "/__qa_dev__/rpc") return route.abort();
+    const { method } = route.request().postDataJSON();
+    calls.push(method);
+    const error = method === "listSuiteHistory" ? failure : oldFailure;
+    if (error) return route.fulfill({ status, json: { ok: false, error } });
+    return route.fulfill({
+      json: { ok: true, value: method === "listSuiteRuns" ? rows : modern },
+    });
+  });
+  await p.goto("https://history.invalid/");
+  await p.addScriptTag({
+    type: "module",
+    content: output.find((f) => f.isEntry).code,
+  });
+  await p.waitForFunction(() => !!window.qa);
+  await p.evaluate(() => window.qa.bootstrap());
+  assert.deepEqual(calls.splice(0), ["plugins"]);
+  const read = () =>
+    p.evaluate(() => window.qa.listSuiteHistory().catch((e) => e.message));
+  assert.deepEqual(await read(), { rows, issues: [] });
+  assert.deepEqual(calls.splice(0), ["listSuiteHistory", "listSuiteRuns"]);
+  oldFailure = "旧目录也不可读";
+  assert.equal(await read(), oldFailure);
+  assert.deepEqual(calls.splice(0), ["listSuiteHistory", "listSuiteRuns"]);
+  oldFailure = undefined;
+  const [issue] = JSON.parse(missing);
+  for ([status, failure] of [
+    [400, "记录目录读取失败"],
+    [400, "未开放该操作"],
+    [400, JSON.stringify([{ ...issue, path: ["args"] }])],
+    [
+      400,
+      JSON.stringify([
+        { ...issue, values: [...issue.values, "listSuiteHistory"] },
+      ]),
+    ],
+    [503, missing],
+  ]) {
+    assert.equal(await read(), failure);
+    assert.deepEqual(calls.splice(0), ["listSuiteHistory"]);
+  }
+  failure = undefined;
+  assert.deepEqual(await read(), modern);
+  assert.deepEqual(calls, ["listSuiteHistory"]);
+});
 
 test("PinK suite · stop during observation errors and settle a refused start", async (t) => {
   const { page: p, inputs, errors } = await fixture(t);

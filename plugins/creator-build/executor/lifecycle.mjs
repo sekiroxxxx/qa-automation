@@ -2,6 +2,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { canonicalAppPath, normalizePathKey, pathsSeparate } from '../shared/platform-paths.mjs';
+import { ProjectOwnership } from './project-ownership.mjs';
 import { loginInstructions } from '../connectors/launcher/observed-controls.mjs';
 
 const sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
@@ -100,11 +101,17 @@ export function windowEffect(row) {
         (audit?.buildSubmitted === false || (row.historical && source?.pid && source?.startedAt));
 }
 
+function interruptedProject(row) {
+    if (row.source?.launchMode === 'direct' && row.source.stage === 'starting' && !row.audit) return true;
+    return row.audit?.missingReport || (row.historical && row.operation?.projectClaims &&
+        row.source?.stage === 'submission' && !row.audit);
+}
+
 // A snapshot describes facts, never a transferable handle or a close permission.
 function describe(row) {
     const { id, session, reason, audit, detail, source, historical, operation } = row;
     const stage = audit?.configurationPending ? 'configuration' : audit?.stage ?? source?.stage ?? operation?.stage ?? 'unknown';
-    const local = windowEffect(row) || localConfiguration(audit);
+    const local = windowEffect(row) || localConfiguration(audit) || interruptedProject(row);
     return { ...source, operationId: id, stage, reason, detail, historical,
         requestId: source?.requestId ?? operation?.requestId, probe: audit?.probe,
         version: session?.version ?? audit?.identity?.creatorVersion ?? source?.version,
@@ -121,7 +128,7 @@ function describe(row) {
             : stage === 'close' ? '原窗口退出尚未确认，请核对原进程'
             : stage === 'submission' ? '按原请求核对原生任务和联动任务，切勿重复提交'
             : local ? '请检查原窗口，恢复原页面或保存并关闭后重新核验' : '核对原请求、窗口和任务状态',
-        actions: historical || ['dashboard','register','project-create'].includes(audit?.stage) || audit && session ? ['recheck'] : [] };
+        actions: historical || audit?.missingReport || ['dashboard','register','project-create'].includes(audit?.stage) || audit && session ? ['recheck'] : [] };
 }
 
 export class Lifecycle {
@@ -130,9 +137,11 @@ export class Lifecycle {
     sources = new WeakMap();
     #attempted = new Set();
     #recorded = new WeakSet();
+    #submitting = new WeakSet();
     constructor(dataDirectory) {
+        this.directory = dataDirectory && join(dataDirectory, 'creator-lifecycle');
+        this.projects = new ProjectOwnership(this.directory, pathKey);
         if (!dataDirectory) return;
-        this.directory = join(dataDirectory, 'creator-lifecycle');
         mkdirSync(this.directory, { recursive: true, mode: 0o700 });
         for (const name of readdirSync(this.directory).filter(name => name.endsWith('.json'))) {
             let operation;
@@ -144,13 +153,16 @@ export class Lifecycle {
                 this.hold('现场凭据损坏，请人工核对 ' + name);
                 continue;
             }
-            if (operation.status === 'settled') continue;
-            for (const fact of this.unresolved(operation)) {
+            // The process may have exited between saving a settlement and
+            // removing its pointer. Only the original receipt can release it.
+            const pending = operation.status === 'settled' ? [] : this.unresolved(operation);
+            this.projects.clear(operation, pending);
+            for (const fact of pending) {
                 const { requestId, targetItemId, taskId, creatorPath, projectPath, dashboardPath, version,
-                    pid, stage, dispatch, directoryIdentity, startedAt, launchId } = fact;
+                    pid, stage, dispatch, directoryIdentity, startedAt, launchId, launchMode } = fact;
                 const id = fact.operationId;
                 const source = { requestId, targetItemId, taskId, creatorPath, projectPath, dashboardPath, version,
-                    pid, stage, dispatch, directoryIdentity, startedAt, launchId };
+                    pid, stage, dispatch, directoryIdentity, startedAt, launchId, launchMode };
                 this.holds.set(id, { id, reason: fact.reason || '历史操作未完成，请核对 ' + operation.operationId,
                     historical: true, source, operation, audit: fact.audit ?? (stage === 'configuration' ? {
                         stage, configurationPending: true, buildSubmitted: false, pendingWrite: fact.pendingWrite,
@@ -204,10 +216,19 @@ export class Lifecycle {
     checkpoint(operation) {
         // An independent later target must not replace an earlier unresolved
         // effect in the same task, even if the host exits before finish().
+        this.projects.record(operation);
         const prior = this.facts(operation);
         this.write(prior.length ? { ...operation, pending: [...prior, operation] } : operation,
             !this.#recorded.has(operation));
         this.#recorded.add(operation);
+        this.projects.pin(operation);
+    }
+    enterProject(path) { return this.projects.enter(this.current, path); }
+    async leaveProject() {
+        if (!this.current) return;
+        this.preserveSubmission(this.current);
+        this.projects.clear(this.current, this.facts(this.current));
+        await this.projects.leave(this.current);
     }
     // Serial owner spans all windows in a task. Native build receipts and
     // project-creation records remain the authoritative per-effect records.
@@ -217,24 +238,42 @@ export class Lifecycle {
         if (this.#attempted.has(operationId) || this.read(operationId))
             throw new Error('该请求已登记，请按原号核对');
         this.#attempted.add(operationId);
-        if (source.kind === 'cleanup') this.checkpoint(operation);
         this.current = operation;
         try {
+            if (source.kind === 'cleanup') {
+                await this.enterProject(source.projectPath);
+                this.checkpoint(operation);
+            }
             const result = await action();
             if (source.kind === 'session' && result) operation.receipt = { status: result.status, reason: result.reason };
             return result;
         } catch (error) {
-            if (source.kind === 'cleanup') this.hold(error.message, undefined, undefined, source);
+            if (source.kind === 'cleanup' && error.closeIssued !== false) this.hold(error.message, undefined, undefined, source);
             throw error;
         } finally {
-            this.current = undefined;
-            this.finish(operation);
+            try { this.finish(operation); }
+            finally {
+                await this.projects.leave(operation);
+                this.current = undefined;
+            }
         }
     }
+    // A thrown caller or an ordinary disconnect is not a negative receipt.
+    // Usually release() already supplied the richer live recheck evidence.
+    preserveSubmission(operation) {
+        if (!this.#submitting.delete(operation)) return;
+        if (this.facts(operation).some(row => row.submissionPath === operation.submissionPath &&
+            row.stage === 'submission')) return;
+        const { requestId, taskId, targetItemId, version, projectPath, pid, startedAt, directoryIdentity, dispatch } = operation;
+        this.hold('原生提交结果待核对，请按原请求核实，切勿重发', { stage: 'submission', missingReport: true }, undefined,
+            { stage: 'submission', requestId, taskId, targetItemId, version, projectPath, pid, startedAt, directoryIdentity, dispatch }, operation);
+    }
     finish(operation) {
+        this.preserveSubmission(operation);
         const pending = this.facts(operation);
         if (!pending.length && !this.#recorded.has(operation) && !operation.receipt) return;
         try {
+            this.projects.clear(operation, pending);
             // Never accumulate completed per-read snapshots. Only remove a
             // checkpoint claimed by this run. Business receipts stay intact.
             if (!pending.length && !operation.receipt) {
@@ -254,18 +293,26 @@ export class Lifecycle {
     }
     stage(stage, source) {
         if (!this.current) return;
-        if (stage === 'connection') {
+        if (stage === 'submission-verified') {
+            this.#submitting.delete(this.current);
+            return;
+        }
+        if (stage === 'observation') this.#submitting.delete(this.current);
+        if (stage === 'connection' || stage === 'starting' && !source?.pid) {
             for (const field of ['dispatch','submissionPath','pid','startedAt','directoryIdentity','launchId','pendingWrite']) delete this.current[field];
         }
         if (stage === 'builder-opening') this.current.dispatch = 'open-issued';
         if (['CREATOR_PROJECT_NOT_READY', 'BUILDER_EXTENSION_NOT_READY'].includes(stage)) this.current.dispatch = 'not-opened';
         if (['observation','configuration','configuration-check'].includes(stage)) this.current.dispatch = 'not-submitted';
         Object.assign(this.current, source, { stage });
-        if (['starting', 'builder-opening', 'configuration', 'submission', 'close', 'handoff'].includes(stage))
+        if (['starting', 'builder-opening', 'configuration', 'submission', 'close', 'handoff'].includes(stage)) {
             this.checkpoint(this.current);
-        else if (this.#recorded.has(this.current) && ['connected','observation'].includes(stage)) {
+            if (stage === 'submission') this.#submitting.add(this.current);
+        } else if (this.#recorded.has(this.current) && ['connected','observation'].includes(stage)) {
             const pending = this.facts(this.current);
-            this.write(pending.length ? { ...this.current, pending } : { operationId: this.current.operationId, status: 'settled' });
+            this.write(pending.length ? { ...this.current, pending } : {
+                operationId: this.current.operationId, status: 'settled', projectClaims: this.current.projectClaims });
+            this.projects.clear(this.current, pending);
         }
     }
     action(input) {
@@ -282,8 +329,9 @@ export class Lifecycle {
         const source = { ...this.sources.get(session), stage: 'close' };
         const operation = { ...source, operationId: randomUUID(), controller: process.pid,
             status: 'running', started: Date.now(), kind: 'cleanup' };
-        this.checkpoint(operation);
+        await this.projects.enter(operation, session.project);
         try {
+            this.checkpoint(operation);
             const result = await session.close({ requireSafe: true });
             if (result?.state !== 'closed') throw new Error('原 Creator 尚未确认退出');
             return result;
@@ -292,13 +340,15 @@ export class Lifecycle {
                 this.hold(error.message, { stage: 'close', buildSubmitted: false }, session, source, operation);
             throw error;
         } finally {
-            this.finish(operation);
+            try { this.finish(operation); }
+            finally { await this.projects.leave(operation); }
         }
     }
-    disposition(session, stage, action) {
+    async disposition(session, stage, action) {
         const facts = this.sources.get(session) ?? {};
         const { requestId, taskId, ...target } = facts;
         if (this.current) {
+            await this.enterProject(session.project);
             this.stage(stage, target);
             return action();
         }
@@ -349,12 +399,25 @@ export class Lifecycle {
                 try { rmSync(tmp, { force: true }); } catch {}
                 throw error;
             }
+            // Re-read after acknowledging this exact fact. A stale reader
+            // must not release a later checkpoint of the same operation.
+            const current = this.read(operation.operationId);
+            if (current?.controller === operation.controller && current.started === operation.started)
+                this.projects.clear(operation, current.pending ?? []);
+        } else if (row.audit?.stage === 'submission' && row.operation?.submissionPath === row.submissionPath) {
+            this.#submitting.delete(row.operation);
         }
         this.holds.delete(row.id);
         this.touch(row.session?.project ?? row.source?.projectPath, row.source?.dashboardPath);
         if (row.operation && row.operation !== this.current && !row.historical) this.finish(row.operation);
     }
     conflicts(row, targets, operation) {
+        // The extra interrupted-request guard covers only its own project.
+        // Existing shared configuration and live queue holds keep their scope.
+        if (interruptedProject(row)) {
+            if (operation === 'query') return false;
+            return !targets.length || targets.some(target => !separate(target.projectPath, row.source.projectPath));
+        }
         if (['dashboard','register','project-create'].includes(row.audit?.stage) && targets.length && operation !== 'create' &&
             targets.every(target => target.launchMode === 'direct' && separate(target.projectPath, row.source?.projectPath)))
             return false;

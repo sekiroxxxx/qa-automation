@@ -101,6 +101,12 @@ export type SuiteSummary = {
   finishedAt?: string;
   stopRequested: boolean;
 };
+// Only directory metadata and a diagnostic. An unreadable file is not a run.
+export type SuiteHistoryIssue = { fileName: string; reason: string };
+export type SuiteHistory = {
+  rows: SuiteSummary[];
+  issues: SuiteHistoryIssue[];
+};
 export type SuiteReport = Omit<SuiteRun, "steps"> & {
   runId: string;
   canStop: boolean;
@@ -125,6 +131,7 @@ export interface SuiteBridge {
   previewSuite(input: SuiteInput): Promise<SuitePlan>;
   startSuite(confirmation: SuiteConfirmation): Promise<{ runId: string }>;
   listSuiteRuns(): Promise<SuiteSummary[]>;
+  listSuiteHistory(): Promise<SuiteHistory>;
   suiteDetail(runId: string): Promise<SuiteReport>;
   stopSuite(runId: string, hostId: string): Promise<void>;
 }

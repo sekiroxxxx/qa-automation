@@ -190,6 +190,29 @@
 .ps-sidebar .ps-help {
   margin: 0;
 }
+.ps-sidebar .ps-history-issues {
+  margin: 0;
+  padding: 12px;
+  font-size: 13px;
+}
+.ps-history-issues p {
+  margin: 6px 0;
+}
+.ps-history-issues > bdi {
+  display: inline-block;
+}
+.ps-history-issues ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 22vh;
+  overflow: auto;
+}
+.ps-history-issues li {
+  border-top: 1px solid var(--line);
+  margin-top: 6px;
+  padding-top: 6px;
+}
 .ps-sidebar small,
 .ps-open small,
 .ps-asset small,

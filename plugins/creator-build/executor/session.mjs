@@ -332,10 +332,12 @@ export class CreatorSessions {
             } catch (error) { pending.detail = error.message; }
             return;
         }
-        if (pending?.historical) {
+        const endedHere = !pending?.historical && pending?.audit?.missingReport &&
+            pending.operation !== this.lifecycle.current;
+        if (pending?.historical || endedHere) {
             try {
                 const current = this.lifecycle.read(pending.operation.operationId);
-                const result = await checkHistorical(pending, current, this.outputDirectory, this.processList);
+                const result = await checkHistorical(pending, current, this.outputDirectory, this.processList, endedHere);
                 if (result === 'safe') this.lifecycle.resolve(pending);
                 else pending.scope = result;
             } catch (error) { pending.scope = undefined; pending.detail = error.message; }
@@ -639,6 +641,7 @@ export class CreatorSessions {
                 if (status.creationReceiptId) creation.creationReceiptId = status.creationReceiptId;
                 onStatus?.({ ...creation, ...status });
             } });
+        await this.lifecycle.leaveProject();
         // Transfer the verified handle to this queue, retaining the original process identity for close.
         const scoped = status => ({ ...creation, ...status, taskId, versionItemId });
         const { key, buildDashboard } = this;
@@ -696,6 +699,7 @@ export class CreatorSessions {
         const usage = this.registry.dispatchFor(taskId, targetItemId, target);
         const source = { launchMode: target.launchMode, version: target.version, projectPath: target.projectPath, creatorPath: target.creatorPath,
             dashboardPath: target.dashboardPath, targetItemId, taskId, ...(requestId && { requestId }) };
+        await this.lifecycle.leaveProject();
         this.lifecycle.stage('connection', source);
         if (this.session && this.protected(this.session)) {
             // Never hand off or close an unrelated protected handle on a target switch.
@@ -764,6 +768,7 @@ export class CreatorSessions {
         if (['handed-off', 'unbound', 'closed'].includes(this.session?.status().state)) this.forgetHandle(this.session, true);
         if (this.session) {
             if (this.shutdownRetries.has(this.session)) throw new Error('上次退出未完成，请先核对原窗口');
+            await this.lifecycle.enterProject(target.projectPath);
             remember(this.session);
             onStatus?.({ taskId, versionItemId: targetItemId, requestedVersion: target.version,
                 projectPath: target.projectPath, state: 'connecting' });
@@ -804,6 +809,8 @@ export class CreatorSessions {
                     this.buildDashboard = await this.dashboardFor(target.dashboardPath, 'execute', [target], signal);
                     if (usage && !connectionOnly) this.keepDashboard = true;
                     assertNotStopped();
+                    await this.lifecycle.enterProject(target.projectPath);
+                    assertNotStopped();
                     input.launchId = randomUUID();
                     this.lifecycle.stage('starting', { ...source, launchId: input.launchId });
                     if (receipt) this.session = await this.buildDashboard.openCreatedProject(input, receipt);
@@ -812,7 +819,24 @@ export class CreatorSessions {
                 } else {
                     this.buildDashboard = undefined;
                     assertNotStopped();
-                    this.lifecycle.stage('starting', source);
+                    await this.lifecycle.enterProject(target.projectPath);
+                    assertNotStopped();
+                    input.onDirectLaunch = pid => {
+                        if (pid !== undefined) source.pid = pid;
+                        this.lifecycle.stage('starting', source);
+                    };
+                    input.onOwned = owned => {
+                        if (retainWindow) remember(owned);
+                        // Product identity is known before the potentially long
+                        // editor connection. Record it for exit-only recovery.
+                        try {
+                            Object.assign(source, { pid: owned.status().pid, startedAt: owned.startedAt,
+                                directoryIdentity: owned.directoryIdentity });
+                            this.lifecycle.stage('starting', source);
+                        } catch (error) {
+                            throw Object.assign(error, { outcome: 'unknown', session: owned });
+                        }
+                    };
                     this.session = await this.startCreator(input);
                 }
                 if (connectionOnly) {
@@ -835,7 +859,8 @@ export class CreatorSessions {
                     if (preparing && error.session?.status().state === 'closed') this.forgetHandle(error.session);
                     if (error.dashboardOperation)
                         this.lifecycle.hold(error.message, error.dashboardOperation, undefined, source);
-                    else if (error.outcome === 'unknown') this.lifecycle.hold(error.message, undefined, error.session, source);
+                    else if (error.outcome === 'unknown') this.lifecycle.hold(error.message, undefined, error.session,
+                        target.launchMode === 'direct' ? { ...source, stage: 'starting' } : source);
                 }
                 throw error;
             }
