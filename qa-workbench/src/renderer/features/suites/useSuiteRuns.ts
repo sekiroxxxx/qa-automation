@@ -2,9 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import {
   suiteStartRejection,
+  type SuiteHistory,
   type SuitePlan,
   type SuiteReport,
-  type SuiteSummary,
 } from "../../../shared/suite";
 import {
   readStoredDraft,
@@ -28,7 +28,7 @@ async function remember(ref: Lookup | null) {
   if (error) throw Error(error);
   await awaitDraftWrite(key);
 }
-async function detail(id: string, expected?: Watch) {
+async function detail(id: string, expected?: Pick<Watch, "digest" | "hostId">) {
   if (!window.qa.suiteDetail) throw Error("请使用带有整轮任务接口的桌面宿主。");
   const report = await window.qa.suiteDetail(id);
   // A failed read leaves the last verified identity intact. Any contradictory
@@ -52,8 +52,14 @@ async function detail(id: string, expected?: Watch) {
   throw new DetailMismatch("轮次身份或步骤与确认计划不一致，请核对原请求。");
 }
 export function useSuiteRuns() {
-  const [rows, setRows] = useState<SuiteSummary[]>([]);
-  const [listError, setListError] = useState("");
+  const [{ rows, issues }, setHistory] = useState<SuiteHistory>({
+    rows: [],
+    issues: [],
+  });
+  const [{ listError, listRecovery }, setListStatus] = useState({
+    listError: "",
+    listRecovery: 0,
+  });
   const [loading, setLoading] = useState(true);
   const [current, setCurrent] = useState<string>();
   const [last, setLast] = useState<SuiteReport>();
@@ -72,30 +78,41 @@ export function useSuiteRuns() {
   const refresh = useCallback(() => setTick((n) => n + 1), []);
   const lock = useRef(false);
   const active = useRef<Watch | undefined>(pending);
+  // A failed final write can leave an older unfinished row on disk. Once the
+  // host has verified that run's terminal error, do not auto-watch it again.
+  const terminalErrors = useRef(new Set<string>());
   const generation = useRef(0);
   const list = useCallback(async () => {
-    if (!window.qa.listSuiteRuns) {
-      setListError("当前宿主未提供 PinK 运行记录。");
-      setLoading(false);
-      return;
-    }
     const n = ++generation.current;
     try {
-      const next = await window.qa.listSuiteRuns();
+      let next: SuiteHistory;
+      if (window.qa.listSuiteHistory) next = await window.qa.listSuiteHistory();
+      else if (window.qa.listSuiteRuns)
+        next = { rows: await window.qa.listSuiteRuns(), issues: [] };
+      else throw Error("当前宿主未提供 PinK 运行记录。");
       if (n !== generation.current) return;
-      setRows(next);
-      setListError("");
+      setHistory(next);
+      // Keep the cached view through a directory failure. Only its first
+      // successful recovery requires a fresh detail and new repeat choices.
+      setListStatus((prev) =>
+        prev.listError ? { listError: "", listRecovery: n } : prev,
+      );
       if (!active.current && !lock.current) {
         // A previous process may have left an unfinished row. Only a live
         // detail from this host can offer a stop command.
-        const row = next.find((r) => !r.finishedAt);
+        const row = next.rows.find(
+          (r) => !r.finishedAt && !terminalErrors.current.has(r.runId),
+        );
         if (row) {
           active.current = { runId: row.runId };
           setCurrent(row.runId);
         }
       }
     } catch (e) {
-      if (n === generation.current) setListError(problem(e));
+      if (n === generation.current) {
+        const listError = problem(e) || "无法读取运行记录。";
+        setListStatus((prev) => ({ ...prev, listError }));
+      }
     } finally {
       if (n === generation.current) setLoading(false);
     }
@@ -142,6 +159,7 @@ export function useSuiteRuns() {
           void list();
         }
         if (r.finishedAt || r.outcome !== "running") {
+          if (r.finishedAt && r.error) terminalErrors.current.add(id);
           active.current = undefined;
           setCurrent(undefined);
           if (r.finishedAt) void list();
@@ -252,8 +270,10 @@ export function useSuiteRuns() {
   }
   return {
     rows,
+    issues,
     list,
     listError,
+    listRecovery,
     refusal,
     cleanupWarning,
     loading,
@@ -273,12 +293,17 @@ export function useSuiteRuns() {
 }
 export type Runs = ReturnType<typeof useSuiteRuns>;
 
-export function useReport(id: string, runs: Runs) {
+export function useReport(id: string, runs: Runs, listed: boolean) {
   const [result, setResult] = useState<SuiteReport>();
   const [error, setError] = useState("");
   const [tick, setTick] = useState(0);
   const tracked = id === runs.watching;
   const refused = id === runs.refusal?.id ? runs.refusal.reason : undefined;
+  const expected =
+    id === runs.last?.runId ? runs.last.plan.confirmation : undefined;
+  // Recheck an unlisted direct lookup on each successful refresh. Only the
+  // host can distinguish a missing file from an in-memory write diagnostic.
+  const unlistedSnapshot = listed ? undefined : runs.rows;
   const localWarning =
     id === runs.cleanupWarning?.id ? runs.cleanupWarning.reason : undefined;
   useEffect(() => {
@@ -286,7 +311,7 @@ export function useReport(id: string, runs: Runs) {
     let live = true;
     setError("");
     setResult(undefined);
-    void detail(id).then(
+    void detail(id, expected).then(
       (r) => {
         if (live) setResult(r);
       },
@@ -297,18 +322,25 @@ export function useReport(id: string, runs: Runs) {
     return () => {
       live = false;
     };
-  }, [id, tick, tracked, refused]);
+  }, [id, tick, tracked, refused, expected, unlistedSnapshot]);
   const report = tracked
     ? runs.report
     : result?.runId === id
       ? result
       : undefined;
+  const archiveProblem = runs.listError
+    ? "请先刷新运行记录，重新核对原报告。"
+    : !listed
+      ? "本轮未列入可读记录，请刷新记录核对。"
+      : undefined;
+  const repeatBlockedReason =
+    report && !tracked ? (repeatBlock(report) ?? archiveProblem) : undefined;
   return {
     report,
     error: refused ?? (tracked ? runs.notice : error || localWarning),
     refused,
     refresh: tracked ? runs.refresh : () => setTick((n) => n + 1),
-    repeatBlockedReason: report && !tracked ? repeatBlock(report) : undefined,
-    canRepeat: !!report && !tracked && !error && !repeatBlock(report),
+    repeatBlockedReason,
+    canRepeat: listed && !!report && !tracked && !error && !repeatBlockedReason,
   };
 }

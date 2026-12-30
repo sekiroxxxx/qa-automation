@@ -127,7 +127,9 @@ async function main() {
     async function execute(run, cases) {
         const requestId = randomUUID(), previewId = randomUUID();
         const directory = join(outputDirectory, taskId);
-        sessions.lifecycle.stage('execution', { requestId });
+        // A later prepare has no --cases. Recovery must consult this run's
+        // original evidence, never a new caller's choice of cases directory.
+        sessions.lifecycle.stage('execution', { requestId, outputDirectory });
         const items = cases.cases.map(({ platform }, i) => ({
             id: 'item-' + i, instanceId: 'row-' + i, caseId: platform.categoryId + '.' + platform.platformId,
             target: platform.platformId,
@@ -173,9 +175,11 @@ async function main() {
                     };
                     await writeFile(values.cases, JSON.stringify(report, null, 2) + '\n', { flag: 'wx' });
                     cleanup = 'disconnect';
+                    await sessions.lifecycle.leaveProject();
                     const decision = await waitForExecution(values.cases, abort.signal, preparedCases, target);
                     if (!decision || abort.signal.aborted) report = { ...report, status: 'stopped' };
                     else {
+                        await sessions.lifecycle.enterProject(target.projectPath);
                         await session.connect();
                         report = await execute(decision.execute, decision.edited);
                         const selected = new Set(decision.edited.cases.map(row => row.platform.platformId));

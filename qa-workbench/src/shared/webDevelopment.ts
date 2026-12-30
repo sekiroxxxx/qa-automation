@@ -3,6 +3,7 @@ export const webHostMethods = [
   "previewSuite",
   "startSuite",
   "listSuiteRuns",
+  "listSuiteHistory",
   "suiteDetail",
   "stopSuite",
   "pickPath",

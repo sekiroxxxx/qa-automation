@@ -5,6 +5,7 @@ import {
   type ProjectSelection,
 } from "../shared/projectSelection";
 import type { DesktopBridge, Reply } from "../shared/bridge";
+import type { SuiteHistory } from "../shared/suite";
 import { webHostMethods, type WebHostMethod } from "../shared/webDevelopment";
 import { routeFileSchema, type Attachment } from "../shared/model";
 import {
@@ -21,22 +22,60 @@ export const browserMode =
   !window.qa || Reflect.get(window.qa, browserBridgeMarker) === true;
 export let hasHostAccess = !browserMode;
 export let localServiceMode = false;
+
+// Older gateways and hosts reject the method enum before dispatch and send
+// its structured Zod issues in error.message. Do not match translated prose.
+function legacyHistoryOnly(error: string) {
+  try {
+    const issues: unknown = JSON.parse(error);
+    if (!Array.isArray(issues) || issues.length !== 1) return false;
+    const [issue] = issues;
+    return (
+      issue?.code === "invalid_value" &&
+      Array.isArray(issue.path) &&
+      issue.path.length === 1 &&
+      issue.path[0] === "method" &&
+      Array.isArray(issue.values) &&
+      issue.values.every((value: unknown) => typeof value === "string") &&
+      issue.values.includes("listSuiteRuns") &&
+      !issue.values.includes("listSuiteHistory")
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function hostCall<T>(
   method: WebHostMethod,
   args: unknown[] = [],
 ): Promise<T> {
   let reply: Reply<T>;
+  let status: number;
   try {
     const response = await fetch("/__qa_dev__/rpc", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ method, args }),
     });
+    status = response.status;
     reply = await response.json();
   } catch {
     throw new Error(
       "本机联调服务无法连接。记录和草稿仍保留，请恢复服务后刷新页面。",
     );
+  }
+  if (
+    method === "listSuiteHistory" &&
+    args.length === 0 &&
+    status === 400 &&
+    reply.ok === false &&
+    legacyHistoryOnly(reply.error)
+  ) {
+    const history: SuiteHistory = {
+      rows: await hostCall("listSuiteRuns"),
+      issues: [],
+    };
+    return history as T;
   }
   if (!reply.ok) throw new Error(reply.error);
   return reply.value;

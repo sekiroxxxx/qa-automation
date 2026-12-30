@@ -1,16 +1,24 @@
-import { readdir } from "node:fs/promises";
+import { lstat, readdir } from "node:fs/promises";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { TaskRef } from "@qa/automation-contracts";
 import { samePath } from "../../shared/platformPaths.js";
 import {
   suiteRunSchema,
+  type SuiteHistory,
   type SuiteRun,
   type SuiteStepPlan,
   type SuiteReport,
   type SuiteProgress,
 } from "../../shared/suite.js";
-import { atomicWrite, json, publishImmutable, readJson } from "../files.js";
+import {
+  atomicWrite,
+  json,
+  JsonFileSizeError,
+  publishImmutable,
+  readJson,
+} from "../files.js";
 import { digest, startRef } from "./start-ledger.js";
 import type { PluginHost } from "./index.js";
 
@@ -21,6 +29,16 @@ export class SuiteNotPublished extends Error {
   ) {
     super("整轮初始记录未发布", { cause });
   }
+}
+
+export class InvalidSuiteRecord extends Error {}
+
+function historyReason(error: unknown) {
+  if (error instanceof InvalidSuiteRecord) return error.message;
+  if (error instanceof SyntaxError) return "记录不是完整有效的 JSON";
+  if (error instanceof z.ZodError) return "文件名或记录格式无效";
+  if (error instanceof JsonFileSizeError) return "记录超过读取大小限制";
+  return "无法读取记录，请检查文件是否存在及读取权限";
 }
 
 // The request UUID is known before dispatch. A lost acknowledgement never
@@ -42,36 +60,100 @@ export class SuiteRecords {
     );
   }
   async read(id: string) {
-    const { run, checksum } = z
-      .object({ run: suiteRunSchema, checksum: z.string() })
-      .parse(await readJson(this.path(id)));
+    const file = this.path(id);
+    if (!(await lstat(file)).isFile())
+      throw new InvalidSuiteRecord("归档不是普通文件");
+    try {
+      return this.decode(id, await readJson(file));
+    } catch (error) {
+      // Only errors interpreting the selected archive can carry its contents.
+      // Keep filesystem errors (including a missing original) distinct.
+      if (
+        error instanceof SyntaxError ||
+        error instanceof z.ZodError ||
+        error instanceof JsonFileSizeError
+      )
+        throw new InvalidSuiteRecord(historyReason(error));
+      throw error;
+    }
+  }
+  private decode(id: string, value: unknown) {
+    const { run: stored, checksum } = z
+      .object({ run: z.unknown(), checksum: z.string() })
+      .parse(value);
+    // Check the persisted shape before parsing can discard an unexpected key.
+    if (!stored || digest(stored) !== checksum)
+      throw new InvalidSuiteRecord("整轮记录校验不一致");
+    const run = suiteRunSchema.parse(stored);
     const { input, steps, confirmation } = run.plan;
     if (
+      !isDeepStrictEqual(run, stored) ||
       input.requestId !== id ||
       confirmation.requestId !== id ||
+      confirmation.draftId !== input.draftId ||
+      confirmation.inputRev !== input.inputRev ||
       steps.length !== input.suite.steps.length ||
       steps.length !== run.steps.length ||
-      steps.some(
-        (step, i) =>
-          step.request.suite?.runId !== id ||
-          step.request.suite.stepId !== input.suite.steps[i].stepId ||
-          step.request.suite.stepId !== run.steps[i].stepId,
-      ) ||
-      digest({ input, steps }) !== confirmation.digest ||
-      digest(run) !== checksum
+      steps.some(({ request, preview }, i) => {
+        const step = input.suite.steps[i];
+        const progress = run.steps[i];
+        const link = progress.continuation;
+        const previous = run.steps[i - 1];
+        // A skipped step need not have acquired the previous instance.
+        if (link) {
+          if (
+            link.fromStepId !== step.followStepId ||
+            link.fromStepId !== previous?.stepId ||
+            link.fromTaskId !== previous.taskRef?.taskId ||
+            !isDeepStrictEqual(link.instance, previous.handoff?.instance)
+          )
+            return true;
+        } else if (step.followStepId && progress.taskRef) return true;
+        return (
+          request.suite?.runId !== id ||
+          request.suite.stepId !== step.stepId ||
+          request.suite.followStepId !== step.followStepId ||
+          progress.stepId !== step.stepId ||
+          (progress.state === "finished" && !progress.taskRef) ||
+          request.target.executable !== input.environment.executable ||
+          request.target.projectPath !== input.environment.projectPath ||
+          request.target.port !== input.environment.port ||
+          !isDeepStrictEqual(request.collection, step.collection) ||
+          request.chainId !== step.collection.chainId ||
+          preview.pluginId !== step.collection.pluginId ||
+          preview.chainId !== step.collection.chainId ||
+          preview.requestId !== request.requestId ||
+          (progress.taskRef && progress.taskRef.pluginId !== preview.pluginId)
+        );
+      }) ||
+      digest({ input, steps }) !== confirmation.digest
     )
-      throw Error("整轮记录身份或校验不一致");
+      throw new InvalidSuiteRecord("整轮记录身份或校验不一致");
     return run;
   }
   async list() {
-    const entries = await readdir(this.root).catch((error) => {
-      if (error.code === "ENOENT") return [];
+    return (await this.history()).rows;
+  }
+  async history(): Promise<SuiteHistory> {
+    const entries = await readdir(this.root).catch(async (error) => {
+      if (error.code !== "ENOENT") throw error;
+      // A missing first-run directory is empty. A broken directory link isn't.
+      const directory = await lstat(this.root).catch((cause) => {
+        if (cause.code !== "ENOENT") throw cause;
+      });
+      if (!directory) return [];
       throw error;
     });
-    const rows = [];
-    for (const file of entries) {
-      if (!file.endsWith(".json")) continue;
-      const run = await this.read(file.slice(0, -5));
+    const { rows, issues }: SuiteHistory = { rows: [], issues: [] };
+    for (const fileName of entries) {
+      if (!fileName.endsWith(".json")) continue;
+      let run: SuiteRun;
+      try {
+        run = await this.read(fileName.slice(0, -5));
+      } catch (error) {
+        issues.push({ fileName, reason: historyReason(error) });
+        continue;
+      }
       const {
         startedAt,
         finishedAt,
@@ -86,7 +168,8 @@ export class SuiteRecords {
         stopRequested,
       });
     }
-    return rows.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+    rows.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+    return { rows, issues };
   }
 }
 

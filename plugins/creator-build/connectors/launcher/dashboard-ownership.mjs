@@ -10,11 +10,11 @@ import { LaunchError } from './common.mjs';
 
 function refuse(reason) { throw new LaunchError('dashboard-identity', reason); }
 
-export async function acquireDashboardLock(hash, { platform = process.platform } = {}) {
+export async function acquireDashboardLock(hash, { platform = process.platform, project = false } = {}) {
   const server = createServer(socket => socket.destroy());
   const options = platform === 'win32'
-    ? { path: `\\\\.\\pipe\\qa-automation-dashboard-${hash.slice(0, 32)}`, exclusive: true }
-    : { host: '127.0.0.1', port: 30000 + parseInt(hash.slice(0, 8), 16) % 16000, exclusive: true };
+    ? { path: `\\\\.\\pipe\\qa-automation-${project ? 'project' : 'dashboard'}-${hash.slice(0, 32)}`, exclusive: true }
+    : { host: '127.0.0.1', port: (project ? 13000 : 30000) + parseInt(hash.slice(0, 8), 16) % 16000, exclusive: true };
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(options, resolve);

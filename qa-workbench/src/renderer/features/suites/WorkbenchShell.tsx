@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import type { PluginCatalog } from "../../../shared/bridge";
-import { Dialog, DialogTaskAction } from "../../components/Dialog";
+import { DialogTaskAction } from "../../components/Dialog";
 import { readStoredDraft, writeStoredDraft } from "../../draftStore";
 import { StudioIcon } from "../automation/StudioIcon";
 import { SuiteDesk } from "./SuiteDesk";
@@ -39,7 +39,6 @@ export function WorkbenchShell({
   const [revision, reload] = useState(0);
   const [id, setId] = useState<string>();
   const [error, fail] = useState("");
-  const [replacement, setReplacement] = useState<Draft>();
   const runs = useSuiteRuns();
   const active = runs.report;
   const current =
@@ -81,12 +80,7 @@ export function WorkbenchShell({
     setId(runId);
     go("history");
   }
-  function create(draft: Draft, force = false) {
-    if (hasRepeat && !force) {
-      setReplacement(draft);
-      return;
-    }
-    setReplacement(undefined);
+  function create(draft: Draft) {
     const error = writeStoredDraft(storageKey("repeat"), draft);
     if (error) fail(error);
     else navigate("repeat");
@@ -212,6 +206,7 @@ export function WorkbenchShell({
         {page === "history" && (
           <SuiteHistory
             runs={runs}
+            hasRepeat={hasRepeat}
             id={id ?? runs.rows[0]?.runId}
             open={showRun}
             back={() => navigate(origin)}
@@ -239,22 +234,6 @@ export function WorkbenchShell({
           ) : (
             <p role="status">正在读取 PinK 执行器目录…</p>
           ))}
-        {replacement && (
-          <Dialog
-            title="替换已有的复验草稿？"
-            onClose={() => setReplacement(undefined)}
-            footer={
-              <>
-                <button onClick={() => setReplacement(undefined)}>取消</button>
-                <button onClick={() => create(replacement, true)}>
-                  替换复验草稿
-                </button>
-              </>
-            }
-          >
-            <p>只替换上次的复验草稿。主集合、已保存修订与原报告均保留。</p>
-          </Dialog>
-        )}
       </div>
     </DialogTaskAction.Provider>
   );

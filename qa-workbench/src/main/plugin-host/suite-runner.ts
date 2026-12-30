@@ -277,6 +277,9 @@ export class SuiteRunner {
   list() {
     return this.records.list();
   }
+  history() {
+    return this.records.history();
+  }
   async detail(id: string) {
     const run =
       this.failedWrite?.plan.input.requestId === id

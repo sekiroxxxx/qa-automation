@@ -32,6 +32,10 @@ function result(record) {
 
 export function projectCreationActions({ dataDirectory, sessions, exclusive }) {
     const active = new Map();
+    const projects = sessions.lifecycle?.projects;
+    // Creation already has its own immutable request and Dashboard proof.
+    const creation = record => ({ operationId: 'create-' + record.request.requestId,
+        requestId: record.request.requestId, projectPath: record.canonical.projectPath, projectClaims: record.projectClaims });
     const directory = () => join(dataDirectory, 'project-creations');
     const filename = id => id + '.json';
     async function read(requestId) {
@@ -72,6 +76,8 @@ export function projectCreationActions({ dataDirectory, sessions, exclusive }) {
                 if (!validId(record.request.requestId) || filename(record.request.requestId) !== name) throw new Error();
                 if (['creating','unknown'].includes(record.status))
                     protect(record, '历史建项待核对，请核对原目标路径和 Dashboard 登记');
+                else if (record.projectClaims && ['created','stopped','blocked'].includes(record.status))
+                    projects?.clear(creation(record), []);
             } catch { sessions.lifecycle.hold('建项凭据无法读取，请核对 ' + name); }
         }
     }
@@ -98,6 +104,7 @@ export function projectCreationActions({ dataDirectory, sessions, exclusive }) {
                 record.reason = result.reason || '已确认未建项';
             } else return record;
             await writeJson(directory(), filename(id), record);
+            projects?.clear(creation(record), []);
             return record;
         },
         async listTemplates(input) {
@@ -146,7 +153,7 @@ export function projectCreationActions({ dataDirectory, sessions, exclusive }) {
                     active.delete(requestId);
                     return replay(await read(requestId), request);
                 }
-                let invoked = false, returned = false;
+                let invoked = false, returned = false, claim;
                 try {
                     assertProjectCreationAllowed(signal);
                     const canonicalPath = join(await realpath(parentDirectory), projectName);
@@ -157,6 +164,16 @@ export function projectCreationActions({ dataDirectory, sessions, exclusive }) {
                     const dashboard = await sessions.dashboardFor(selectedDashboard, 'create', canonicalPath, signal);
                     assertProjectCreationAllowed(signal);
                     sessions.registry?.assertCreationAvailable?.(canonicalPath, requestId, targetItemId, alreadyExclusive);
+                    claim = creation(record);
+                    await projects?.enter(claim, canonicalPath);
+                    assertProjectCreationAllowed(signal);
+                    projects?.record(claim);
+                    if (claim.projectClaims) {
+                        record.projectClaims = claim.projectClaims;
+                        await writeJson(directory(), filename(requestId), record);
+                        assertProjectCreationAllowed(signal);
+                        projects.pin(claim);
+                    }
                     invoked = true;
                     const receipt = await dashboard.createProjectFromTemplate({
                         ...target, ...record.canonical, requestId, template, ...(signal && { signal }),
@@ -178,10 +195,13 @@ export function projectCreationActions({ dataDirectory, sessions, exclusive }) {
                 if (record.status === 'unknown') protect(record, '工程创建结果不明，请核对 ' + expectedProjectPath + ' 和 Dashboard 登记');
                 try {
                     await writeJson(directory(), filename(requestId), record);
+                    if (claim && record.status !== 'unknown') projects?.clear(claim, []);
                 } catch (error) {
                     const reason = '建项结果未能保存，请核对原目标：' + error.message;
                     protect(record, '工程创建未能保存回执，请核对 ' + expectedProjectPath + ' 和 Dashboard 登记');
                     return result({ request, expectedProjectPath, status: 'unknown', reason });
+                } finally {
+                    if (claim) await projects?.leave(claim);
                 }
                 return result(record);
             };
