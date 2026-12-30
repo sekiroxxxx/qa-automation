@@ -1,4 +1,4 @@
-@layer base, automation, controls, creator;
+@layer base, automation, controls, creator, suites;
 @import "./tokens.css" layer(base);
 @import "../features/automation/automation.css" layer(automation);
 @import "../features/automation/buildVersionTargets.css" layer(automation);

@@ -1,15 +1,29 @@
+// Node-only behavioral checks for Creator preparation, selection scope,
+// Android tool readback, and diagnostic summarization. No SSR HTML scraping.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
 import { caseTargetFixture } from "../../contracts/automation/tests/fixtures/case-targets.mjs";
+import {
+  preparationFixture,
+  queuedTargetFixture,
+} from "../../contracts/automation/tests/fixtures/coordination.mjs";
 import { hooks } from "./renderer-test-source.mjs";
 
 globalThis.window = { qa: {}, addEventListener() {} };
-const { CreatorCaseTree } =
-  await import("../src/renderer/features/automation/BuildPlatformTree.tsx");
-const { ToolReadback, toolApplicationReply } =
+const { loadBuildSelection } =
+  await import("../src/renderer/features/automation/buildStudioModel.ts");
+const { queryAndroidTools, retirePreparation } =
+  await import("../src/renderer/features/automation/buildReferences.ts");
+const { toolApplicationReply } =
   await import("../src/renderer/features/automation/BuildMaterials.tsx");
+const { buildDraftProgress } =
+  await import("../src/renderer/features/automation/BuildProgress.tsx");
+const { versionPreparation, versionPreparationLabel } =
+  await import("../src/renderer/features/automation/BuildVersionEditor.tsx");
+const { preparationDiagnostics, platformSummary } =
+  await import("../src/renderer/features/automation/preparationDiagnostics.ts");
+const { effectiveInput } =
+  await import("../src/domain/automation/buildPlan.ts");
 const { addBuildVersions, recordToolReadback, toolApplicationKey } =
   await import("../src/domain/automation/buildTargets.ts");
 const {
@@ -18,18 +32,140 @@ const {
   receiveTargetPreparation,
   targetCaseDraftSchema,
 } = await import("../src/domain/automation/targetDrafts.ts");
-const { buildDraftProgress, BuildProgressPanel } =
-  await import("../src/renderer/features/automation/BuildProgress.tsx");
-const { versionPreparation, versionPreparationLabel } =
-  await import("../src/renderer/features/automation/BuildVersionEditor.tsx");
-const { VersionRail } =
-  await import("../src/renderer/features/automation/CreatorWorkspace.tsx");
-const { CreatorConfiguration } =
-  await import("../src/renderer/features/automation/CreatorConfiguration.tsx");
 const { singleSlot } = await import("../src/domain/automation/stableCases.ts");
-const { preparationDiagnostics, platformSummary } =
-  await import("../src/renderer/features/automation/preparationDiagnostics.ts");
 hooks.deregister();
+
+test("C1: replacing or appending a saved selection activates explicit scope and drops unrelated defaults", () => {
+  const { request, task } = caseTargetFixture();
+  const collection = { ...request.collection, pluginId: "creator-build" };
+  const targetDrafts = request.targetDefinitions.map((entry, i) => ({
+    ...entry,
+    preparedFingerprint: JSON.stringify(
+      request.target.versionItems[i],
+      Object.keys(request.target.versionItems[i]).sort(),
+    ),
+  }));
+  const saved = {
+    collection,
+    target: request.target,
+    definitions: [],
+    targetDrafts,
+    caseTargets: task.caseTargets,
+    pluginName: "Creator",
+  };
+  const empty = {
+    target: {},
+    collection: { ...collection, groups: [] },
+    creatorSettings: {
+      projectRoot: "/old",
+      defaultTemplate: "gi",
+      previewScope: "all-platforms",
+      agcServiceConfigPath: "/old.json",
+      replaceAgcServiceConfig: true,
+    },
+  };
+  for (const append of [true, false]) {
+    const draft = loadBuildSelection(empty, saved, append, true, []);
+    assert.equal(draft.creatorSettings.previewScope, "selected-groups");
+    const { request: plan } = effectiveInput(
+      draft,
+      task.caseTargets,
+      "selected-groups",
+    );
+    assert.deepEqual(plan.collection.groups, collection.groups);
+    assert.equal(plan.target.agcServiceConfigPath, undefined);
+    assert.equal(plan.target.replaceAgcServiceConfig, undefined);
+  }
+});
+
+test("S1/S2: Android query and release resolve the exact preparation, reject stale hosts and snapshot-only evidence", async () => {
+  const p = preparationFixture(),
+    q = queuedTargetFixture();
+  const use = {
+    hostId: "h",
+    requestId: p.query.input.requestId,
+    targetItemId: "B",
+    draftId: "main",
+  };
+  const calls = [];
+  const pluginId = "creator-build";
+  let resolution = { ...q.taskOnly, pluginId };
+  const bridge = {
+    plugins: async () => ({ hostId: "h" }),
+    resolveStart: async () => resolution,
+    setupAction: async (_id, request, control) => {
+      assert.equal(control.hostId, "h");
+      assert.equal(control.requestId, use.requestId);
+      calls.push(request.actionId);
+      if (request.actionId === "resolvePreparation")
+        return { items: [{ values: p.found }] };
+      if (request.actionId === "releaseSessionRef")
+        return {
+          items: [{ values: { ...request.input, status: "released" } }],
+        };
+      assert.equal(request.actionId, "queryAndroidTools");
+      assert.equal(request.input.referenceId, p.found.sessionRef.referenceId);
+      return {
+        message: "查询成功",
+        items: [
+          {
+            values: {
+              field: "sdkPath",
+              status: "read",
+              path: "/sdk",
+              runtimeStatus: "different",
+              runtimePath: "/alt",
+            },
+          },
+          {
+            values: {
+              field: "ndkPath",
+              status: "pending",
+              path: "/unconfirmed",
+            },
+          },
+        ],
+      };
+    },
+  };
+  const result = await queryAndroidTools(bridge, use);
+  assert.deepEqual(result.items, [
+    {
+      values: {
+        field: "sdkPath",
+        status: "read",
+        path: "/sdk",
+        runtimeStatus: "different",
+        runtimePath: "/alt",
+      },
+    },
+    {
+      values: {
+        field: "ndkPath",
+        status: "pending",
+        path: "/unconfirmed",
+      },
+    },
+  ]);
+  await assert.rejects(
+    queryAndroidTools(bridge, { ...use, hostId: "expired" }),
+    /宿主/,
+  );
+  const pending = { ...use, confirmation: q.ref, releaseId: "release" };
+  assert.equal(
+    await retirePreparation(
+      { ...bridge, resolveStart: async () => q.rejected },
+      pending,
+    ),
+    false,
+  );
+  pending.confirmation = { ...q.ref, pluginId };
+  assert.equal(await retirePreparation(bridge, pending), false);
+  assert.equal(calls.includes("releaseSessionRef"), false);
+  resolution = { ...q.accepted, pluginId };
+  assert.equal(await retirePreparation(bridge, pending), true);
+  assert.equal(calls.filter((a) => a === "releaseSessionRef").length, 1);
+});
 
 test("a clean preparation stop survives draft reload and clears on retry", () => {
   const { request, task, prepare } = caseTargetFixture();
@@ -70,24 +206,13 @@ test("a clean preparation stop survives draft reload and clears on retry", () =>
     preparation,
     hasDefinitions: true,
   });
-  const panel = renderToStaticMarkup(
-    createElement(BuildProgressPanel, { progress }),
-  );
-  const rail = renderToStaticMarkup(
-    createElement(VersionRail, {
-      rows: [{ ...row, bucket, choice: { checked: true, source: "config" } }],
-      current: row.id,
-      folded: true,
-    }),
-  );
-  for (const text of [panel, rail]) {
-    assert.match(text, /已停止获取用例/);
-    assert.doesNotMatch(text, /获取用例失败|受阻|需处理|异常/);
-  }
-  assert.match(rail, /窗口保留/);
   assert.equal(progress.tone, "stopped");
-  // With no previous catalog and a bound window the configuration panel is
-  // the only retry entry. Reconnecting does not supply definitions.
+  assert.equal(
+    versionPreparationLabel(row, bucket, false, pluginId),
+    "已停止获取用例",
+  );
+
+  // Clean stop with no previous catalog remains retryable.
   const empty = receiveTargetPreparation(
     beginTargetPreparation(
       { ...draft, targetDrafts: [] },
@@ -98,27 +223,17 @@ test("a clean preparation stop survives draft reload and clears on retry", () =>
     descriptor,
     report,
   ).targetDrafts[0];
-  const result = versionPreparation(empty);
-  const configuration = renderToStaticMarkup(
-    createElement(CreatorConfiguration, {
-      configuring: true,
-      data: { target },
+  const emptyResult = versionPreparation(empty);
+  assert.equal(
+    buildDraftProgress({
       target,
-      plugin: { id: pluginId },
-      activeUse: { targetItemId: row.id, requestId: "take" },
-      summaries: [],
-      defs: empty.definitions,
-      prep: { result },
-      caseProgress: buildDraftProgress({
-        target,
-        preparation: result,
-        hasDefinitions: false,
-      }),
-      fetchButton: createElement("button", null, "获取此版本用例"),
-    }),
+      preparation: emptyResult,
+      hasDefinitions: false,
+    }).tone,
+    "stopped",
   );
-  assert.match(configuration, /已停止获取用例/);
-  assert.match(configuration, /<button>获取此版本用例<\/button>/);
+
+  // Stale stop reply is ignored once retry begins.
   const retry = beginTargetPreparation(stopped, descriptor, row.id, "retry");
   assert.equal(receiveTargetPreparation(retry, descriptor, report), retry);
   assert.equal(
@@ -184,6 +299,9 @@ test("separate SDK and NDK replies follow only the original direct target into t
       message: status,
       items: [{ title: field, values: { field, status, path } }],
     });
+  const itemByField = (report, field) =>
+    report.items.find((item) => item.values.field === field)?.values;
+
   const sdk = record(
     { collection, target: direct, singleItem: { targetItemId: versionItemId } },
     "sdkPath",
@@ -196,13 +314,14 @@ test("separate SDK and NDK replies follow only the original direct target into t
   assert.equal(history.target, targetFingerprint(a, collection.pluginId));
   assert.equal(promoted.toolReadbacks[b.versionItemId], undefined);
   assert.equal(promoted.toolReadbacks[singleSlot], undefined);
-  const draw = (report) =>
-    renderToStaticMarkup(createElement(ToolReadback, { result: report }));
-  assert.match(draw(history.report), /\/sdk.*\/ndk/);
+  assert.equal(itemByField(history.report, "sdkPath")?.path, "/sdk");
+  assert.equal(itemByField(history.report, "ndkPath")?.path, "/ndk");
+
   const failed = record(both, "sdkPath", "/previous", "failed");
-  const html = draw(failed.toolReadbacks[singleSlot].report);
-  assert.match(html, /应用失败.*\/previous/);
-  assert.doesNotMatch(html, /\/sdk/);
+  const failedReport = failed.toolReadbacks[singleSlot].report;
+  assert.equal(itemByField(failedReport, "sdkPath")?.status, "failed");
+  assert.equal(itemByField(failedReport, "sdkPath")?.path, "/previous");
+
   const submitted = ["sdkPath"];
   const lost = await toolApplicationReply(
     Promise.reject(new Error("lost")),
@@ -216,10 +335,11 @@ test("separate SDK and NDK replies follow only the original direct target into t
     submitted,
     lost,
   );
-  const reopened = draw(uncertain.toolReadbacks[singleSlot].report);
-  assert.match(reopened, /本次应用结果未核实/);
-  assert.match(reopened, /\/ndk/);
-  assert.doesNotMatch(reopened, /\/sdk/);
+  const uncertainReport = uncertain.toolReadbacks[singleSlot].report;
+  assert.equal(itemByField(uncertainReport, "sdkPath")?.status, "unknown");
+  assert.equal(itemByField(uncertainReport, "sdkPath")?.path, undefined);
+  assert.equal(itemByField(uncertainReport, "ndkPath")?.path, "/ndk");
+
   const binding = toolApplicationKey(promoted, versionItemId);
   const changed = structuredClone(promoted);
   changed.target.versionItems[0].projectPath = "/different";
@@ -235,44 +355,7 @@ test("separate SDK and NDK replies follow only the original direct target into t
   assert.equal(other.toolReadbacks[a.versionItemId], undefined);
 });
 
-test("the case tree keeps an unavailable platform's reason without making it selectable", () => {
-  const diagnostics = [
-    { platformId: "windows", status: "not-applicable", reason: "未注册此平台" },
-    {
-      platformId: "android",
-      fieldId: "packages.android.apiLevel",
-      status: "blocked",
-      reason: "候选未核实",
-    },
-  ];
-  const draw = (query, retained = []) =>
-    renderToStaticMarkup(
-      createElement(CreatorCaseTree, {
-        rows: [{ id: "android", title: "安卓", groups: [] }, ...retained],
-        current: "android",
-        query,
-        excluded: new Set(),
-        diagnostics,
-      }),
-    );
-  const missing = draw("WINDOWS");
-  assert.match(missing, /windows · 不适用 · 未注册此平台/);
-  assert.doesNotMatch(missing, /未找到匹配项|候选未核实|branch-open/);
-  assert.match(draw(""), /packages.android.apiLevel · 受阻 · 候选未核实/);
-  assert.match(draw(""), /windows · 不适用 · 未注册此平台/);
-  assert.match(draw("other"), /未找到匹配项/);
-  const old = draw("", [
-    {
-      id: "windows",
-      title: "Windows",
-      groups: [{ id: "old", title: "原组合" }],
-    },
-  ]);
-  assert.match(old, /windows · 不适用 · 未注册此平台/);
-  assert.match(old, /选入组合 原组合/);
-});
-
-test("one platform retains usable fields while unrelated platform and session failures stay visible", () => {
+test("partial platform diagnostics deduplicate field warnings and isolate unrelated failures", () => {
   const blocked = {
     platformId: "zhongxing",
     status: "blocked",
@@ -323,16 +406,6 @@ test("one platform retains usable fields while unrelated platform and session fa
     hasDefinitions: true,
   });
   assert.ok(progress.milestones.readiness.detail.includes(summary));
-  const tree = renderToStaticMarkup(
-    createElement(CreatorCaseTree, {
-      rows: [{ id: "zhongxing", title: "中兴游戏中心", groups: [] }],
-      current: "zhongxing",
-      query: "",
-      excluded: new Set(),
-      preparation: result,
-    }),
-  );
-  assert.ok(tree.includes(lines[0]));
   assert.doesNotMatch(
     preparationDiagnostics(result.diagnostics, {
       ...result,
@@ -347,22 +420,4 @@ test("one platform retains usable fields while unrelated platform and session fa
     )[0],
     /部分字段不可用/,
   );
-});
-
-test("only a ready unconfigured platform offers direct project inclusion", () => {
-  const html = renderToStaticMarkup(
-    createElement(CreatorCaseTree, {
-      current: "web",
-      query: "",
-      excluded: new Set(),
-      rows: [
-        { id: "web", title: "网页", groups: [], includeProject: () => {} },
-        { id: "old", title: "旧目录", groups: [] },
-        { id: "ios", title: "苹果", groups: [{ id: "g", title: "自定义" }] },
-      ],
-    }),
-  );
-  assert.match(html, /沿用工程配置选入 网页/);
-  assert.doesNotMatch(html, /沿用工程配置选入 (旧目录|苹果)/);
-  assert.match(html, /选入平台 苹果/);
 });

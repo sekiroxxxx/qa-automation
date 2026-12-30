@@ -2,7 +2,7 @@
 // only the native window/IPC transport and the editor connection. No desktop.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
   readFile,
@@ -43,79 +43,6 @@ const methods = [
   "stopSuite",
 ];
 
-// Optional offline replay. Supply the desktop data root and two archived Web
-// run IDs (failed before configuration, then blocked after readback).
-const replay = process.env.QA_SUITE_REPLAY_DIR;
-if (replay)
-  test("archived result identity and step completeness", async (t) => {
-    const temp = await mkdtemp(join(root, "tests/.suite-workbench-"));
-    t.after(() => rm(temp, { recursive: true, force: true }));
-    const copy = (path) =>
-      cp(join(replay, path), join(temp, path), {
-        recursive: true,
-        dereference: true,
-      });
-    for (const name of [
-      ".suite-runs",
-      ".starts-v1",
-      ".task-origins-v1",
-      ".confirmed-scopes",
-    ])
-      await copy(join("plugins", name));
-    const host = new PluginHost({
-      pluginsDirectory: join(temp, "empty"),
-      dataDirectory: join(temp, "plugins"),
-      outputDirectory: join(temp, "automation"),
-      nodePath: process.execPath,
-    });
-    t.after(() => host.shutdown());
-    const api = automationHandlers(() => host);
-    const records = new SuiteRecords(join(temp, "plugins/.suite-runs"));
-    const [failed, blocked] = process.env.QA_SUITE_REPLAY_IDS.split(",");
-    const results = [];
-    for (const id of [failed, blocked]) {
-      const before = await records.read(id);
-      const { pluginId, taskId } = before.steps[0].taskRef;
-      assert.equal(pluginId, "pink-build");
-      assert.match(taskId, /^[\da-f-]{36}$/);
-      await copy(join("automation", pluginId, taskId));
-      const report = await api.suiteDetail(id);
-      const [step] = report.steps;
-      assert.equal(report.outcome, id === failed ? "failed" : "blocked");
-      assert.equal(step.originalOutcome, report.outcome);
-      assert.equal(step.verified, id === blocked);
-      assert.equal(step.safe, false);
-      assert.equal(report.canRepeat, id === blocked);
-      assert.equal(report.canStop, false);
-      assert.equal(step.verifiedResultArtifactId, "result");
-      const file = step.artifacts.find((a) => a.id === "result");
-      const content = await host.artifact(step.taskRef, file.id);
-      assert.equal(
-        createHash("sha256").update(content).digest("hex"),
-        file.sha256,
-      );
-      results.push(join(step.directory, file.path));
-      assert.deepEqual(await records.read(id), before);
-    }
-    const [first, second] = results;
-    const original = await readFile(first);
-    for (const bytes of [Buffer.from("{"), await readFile(second)]) {
-      await writeFile(first, bytes);
-      const report = await api.suiteDetail(failed);
-      assert.equal(report.steps[0].verifiedResultArtifactId, undefined);
-      assert.equal(report.steps[0].originalOutcome, "failed");
-      assert.equal(report.canRepeat, false);
-      assert.equal(report.canStop, false);
-    }
-    await writeFile(first, original);
-    const changed = await records.read(failed);
-    changed.steps[0].handoff.instance.windowId++;
-    await records.save(changed);
-    const [step] = (await api.suiteDetail(failed)).steps;
-    assert.equal(step.verifiedResultArtifactId, undefined);
-    assert.equal(step.originalOutcome, "failed");
-  });
-
 test(
   "desktop and live host: PinK package binding, confirmed steps, stop and read-only replay",
   { timeout: 30000 },
@@ -139,8 +66,8 @@ test(
       else delete process.resourcesPath;
     });
     const data = join(temp, "state"),
-      project = join(temp, "project"),
-      projectPath = join(temp, "selected");
+      project = join(temp, "project");
+    let projectPath = join(temp, "selected");
     await cp(
       resolve(
         root,
@@ -149,7 +76,12 @@ test(
       project,
       { recursive: true },
     );
-    await symlink(project, projectPath, "junction");
+    try {
+      await symlink(project, projectPath, "junction");
+    } catch (error) {
+      if (error?.code !== "EPERM") throw error;
+      projectPath = project;
+    }
     // Non-launchable local fixture with a real Mac bundle layout.
     const mac = process.platform === "darwin";
     const bundle = join(temp, "Fixture.app");

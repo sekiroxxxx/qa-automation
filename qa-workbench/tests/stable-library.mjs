@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { cp, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -82,32 +82,14 @@ test("static libraries use the caller's catalog, never an imported scope or a pr
   assert.equal(imported.collection.cases[0].parameters.value, false);
 });
 
-// Compile outside either product's build directory. No app, project or user state.
+// Load directly from the built pink-build plugin. No symlink or temp rebuild required.
+const pinkPluginDir = join(import.meta.dirname, "../../plugins/pink-build");
 async function pinkCatalog(root) {
-  const plugin = join(import.meta.dirname, "../../plugins/pink-build");
-  for (const name of [
-    "package.json",
-    "qa-plugin.json",
-    "builtin-cases/schema.json",
-    "builtin-cases/presentation.json",
-  ])
-    await cp(join(plugin, name), join(root, name));
-  await symlink(
-    join(plugin, "node_modules"),
-    join(root, "node_modules"),
-    process.platform === "win32" ? "junction" : "dir",
-  );
-  execFileSync(process.execPath, [
-    join(import.meta.dirname, "../node_modules/typescript/bin/tsc"),
-    "--project",
-    plugin,
-    "--noCheck",
-    "--outDir",
-    join(root, "dist"),
-  ]);
-  const { createPlugin } = await import(
-    pathToFileURL(join(root, "dist/plugin/index.js"))
-  );
+  const entry = join(pinkPluginDir, "dist/plugin/index.js");
+  if (!existsSync(entry)) {
+    throw new Error("请先运行 npm --prefix plugins/pink-build run build");
+  }
+  const { createPlugin } = await import(pathToFileURL(entry).href);
   const instance = await createPlugin({
     nodePath: process.execPath,
     dataDirectory: root,
@@ -333,10 +315,10 @@ test("real PinK fields and Creator snapshots survive an independent library roun
     [false, true],
   );
   const { compileExecutionGroups } = await import(
-    pathToFileURL(join(root, "dist/plugin/execution-groups.js"))
+    pathToFileURL(join(pinkPluginDir, "dist/plugin/execution-groups.js")).href
   );
   const catalog = JSON.parse(
-    await readFile(join(root, "builtin-cases/schema.json"), "utf8"),
+    await readFile(join(pinkPluginDir, "builtin-cases/schema.json"), "utf8"),
   );
   const compiled = compileExecutionGroups(
     pinned,

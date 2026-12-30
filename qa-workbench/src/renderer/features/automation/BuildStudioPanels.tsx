@@ -6,19 +6,10 @@ import type {
   CollectionMember,
   ParameterSchema,
 } from "@qa/automation-contracts";
-import type {
-  BuildChain,
-  BuildTarget,
-  BuildOrigins,
-  BuildUnit,
-} from "./buildStudioModel";
+import type { BuildChain, BuildTarget, BuildUnit } from "./buildStudioModel";
 import { Dialog } from "../../components/Dialog";
 import { SchemaInput, initialParameter } from "../structured/SchemaInput";
-import {
-  memberValues,
-  parameterValue,
-  SelectedValues,
-} from "./CollectionSnapshot";
+import { parameterValue } from "./CollectionSnapshot";
 export function BuildValue({
   label,
   schema,
@@ -184,125 +175,6 @@ export function BuildFieldTable({
           })}
         </details>
       )
-    );
-  });
-}
-
-export function BuildUnitList({
-  units,
-  defs,
-  origins,
-  excluded,
-  preview,
-  select,
-  exclude,
-  move,
-  remove,
-}: {
-  units: BuildUnit[];
-  defs: CaseDefinition[];
-  origins: BuildOrigins;
-  excluded: Set<string>;
-  preview: boolean;
-  select: (u: BuildUnit) => void;
-  exclude: (ids: string[], off: boolean) => void;
-  move: (id: string) => void;
-  remove?: (unit: BuildUnit) => void;
-}) {
-  return units.map((u, i) => {
-    const off = excluded.has(u.id);
-    return (
-      <section className={"studio-unit" + (off ? " excluded" : "")} key={u.id}>
-        <div className="studio-unit-line">
-          <span className="studio-index">{i + 1}</span>
-          <div>
-            <button className="text-button" onClick={() => select(u)}>
-              {u.title}
-            </button>
-            <small>
-              {u.members
-                .map((m) =>
-                  memberValues(
-                    defs.find((d) => d.id === m.caseId),
-                    m.parameters,
-                  ),
-                )
-                .join(" · ") || "尚未选入字段"}
-            </small>
-          </div>
-          <input
-            aria-label={"本轮选入第 " + (i + 1) + " 组 " + u.title}
-            type="checkbox"
-            disabled={preview}
-            checked={!off}
-            onChange={() => exclude([u.id], !off)}
-          />
-        </div>
-        <details className="studio-unit-detail">
-          <summary
-            aria-label={"第 " + (i + 1) + " 组详情与操作"}
-            title="组合详情与操作"
-          >
-            •••
-          </summary>
-          {u.members.map((m) => {
-            const d = defs.find((d) => d.id === m.caseId),
-              origin = origins[m.instanceId];
-            return (
-              <div className="studio-unit-member" key={m.instanceId}>
-                <small>
-                  {origin ? "来自 " + origin.label : "本轮临时"} ·{" "}
-                  {d?.title ?? m.caseId}
-                </small>
-                <SelectedValues
-                  member={m}
-                  definition={d}
-                  keys={Object.keys(m.parameters)}
-                />
-                <SelectedValues
-                  member={m}
-                  definition={d}
-                  keys={Object.keys(m.parameters)}
-                />
-                {origin &&
-                  [
-                    ...new Set([
-                      ...Object.keys(origin.parameters),
-                      ...Object.keys(m.parameters),
-                    ]),
-                  ]
-                    .filter(
-                      (k) =>
-                        JSON.stringify(origin.parameters[k]) !==
-                        JSON.stringify(m.parameters[k]),
-                    )
-                    .map((k) => (
-                      <small key={k}>
-                        保存值{" "}
-                        {Object.hasOwn(origin.parameters, k)
-                          ? memberValues(d, { [k]: origin.parameters[k] })
-                          : "未选"}{" "}
-                        → 本轮{" "}
-                        {Object.hasOwn(m.parameters, k)
-                          ? memberValues(d, { [k]: m.parameters[k] })
-                          : "未选"}
-                      </small>
-                    ))}
-              </div>
-            );
-          })}
-          {remove && (
-            <button className="text-button" onClick={() => remove(u)}>
-              从集合移除
-            </button>
-          )}
-          {i > 0 && !preview && (
-            <button className="text-button" onClick={() => move(u.id)}>
-              上移此组
-            </button>
-          )}
-        </details>
-      </section>
     );
   });
 }
