@@ -16,6 +16,9 @@
 3. **保留可复核的结果。** 参考[执行与收尾](cases/duplicate-name-selection/index.mjs)。输入前复核目标与材料。按原检查 ID 记录差异、受阻、未执行和未知。证据中的任务号、实例号、计划、检查、状态及使用权交接须与返回值一致。确认已发操作的结果后才恢复，恢复和释放分别记录，未决不重发。
 4. **让交付物也能加载。** 把新增运行文件逐项放进 [package.json 的 files](package.json)。编辑器依赖同级 `pink-build/dist/connectors/`。场景、集合与使用说明另交。先核清旧任务，更新后重启宿主，核对实际插件路径和代码摘要；源码能加载不能证明随包齐全。
 5. **固定输入。** 从[单跑](cases/duplicate-name-selection/fixtures/editor.json)复制一份集合 v1，换新集合 ID，保留 `pink-editor / editor`。为每个成员写入 `caseId`、`caseRevision`、唯一 `instanceId` 和参数。业务规则变化时更新用例修订，在新集合中显式选用，保留旧集合与历史。链路修订、用例修订、集合修订和稳定库修订各自记录。
+6. **对齐材料。** 换场景时同步更新各集合对应步骤的 `materialIds`，例如 `["assets/new.scene", "assets/new.scene.meta"]`。两项须与登记函数 `materials(plan)` 返回的材料 ID 逐字一致，使用工程相对路径。若提示“预览范围、提交次数或材料不完整”，先检查是否还引用旧场景。核对导入后副本的场景根 ID 与元数据 UUID，再将两份文件的 SHA-256 与预览 `materials` 逐项比对。材料变化后重新预览。
+
+交接时另附基础工程、场景及元数据、正反例与组合文件、启动和复验说明、相对路径摘要清单，注明源码提交、用例修订和对应包的构建号。按[材料目录约定](../../qa-workbench/scripts/RUNTIME.md#取得-pink-同名节点用例材料)提供新用例自己的入口和清单。组包不会自动收集这些材料。
 
 按[同名节点说明](cases/duplicate-name-selection/README.md)对照正反例、错误修订和组合。工作台新建编辑器步骤有多例时需手选。旧草稿不自动变成新例，先保留草稿，再导入目标集合核对。只收到集合的同事需重新绑定本机环境。若不同步骤使用不同工程，按 [CLI 说明](../../qa-workbench/examples/README.md)用 `--step-environments` 按步骤 ID 指定完整环境，不能跨工程续接。
 

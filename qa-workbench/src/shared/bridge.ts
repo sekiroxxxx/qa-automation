@@ -33,6 +33,7 @@ import type { ProjectSelection } from "./projectSelection.js";
 import type { LaunchRequest, LaunchResult } from "./launch.js";
 import type {
   SettingsInput,
+  EnvironmentSettings,
   WorkbenchSettings,
   SettingsDirectory,
 } from "./settings.js";
@@ -88,7 +89,11 @@ export interface DesktopBridge extends Partial<SuiteBridge> {
   importRecord(record: AutomationRecord): Promise<void>;
   readArtifact(ref: TaskRef, artifactId: string): Promise<string>;
   openTaskDirectory(ref: TaskRef): Promise<void>;
-  getSettings(): Promise<WorkbenchSettings>;
+  getSettings(): Promise<EnvironmentSettings>;
+  useBundledEnvironment?(confirmation: {
+    confirmed: true;
+    settings: EnvironmentSettings;
+  }): Promise<void>;
   saveSettings(settings: SettingsInput): Promise<WorkbenchSettings>;
   openSettingsDirectory(kind: SettingsDirectory): Promise<void>;
   exportBackup(): Promise<string | null>;

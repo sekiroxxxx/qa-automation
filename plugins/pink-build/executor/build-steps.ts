@@ -94,11 +94,20 @@ interface Submission {
   attempted: boolean;
   submittedAt?: number;
   task?: Task;
+  receipt?: Pick<Task, "id" | "platform" | "outputName" | "createdAt">;
   capture: BuildCapture;
   verification: BuildVerification;
   terminal?: Task;
   queuedBehindOwned?: boolean;
   collectionAttempted?: boolean;
+}
+
+function assertOwnedTask(submission: Submission, task: Task) {
+  const receipt = submission.receipt;
+  if (!receipt || task.parentTaskId || task.id !== receipt.id ||
+      task.platform !== receipt.platform || task.outputName !== receipt.outputName ||
+      task.createdAt !== receipt.createdAt)
+    throw new ConfigurationOperationError("task", "原生任务来源与入队回执不一致", "stop");
 }
 
 function assertMappedTaskParameters(
@@ -214,14 +223,20 @@ export async function runBuildSteps(
     attempted = false,
     submitted = false,
     uncertain = false;
+  const outsideTask = (build: BuildStepsPort) => build.source.tasks().find((task) =>
+    !owned.has(task.id) && !(task.parentTaskId && owned.has(task.parentTaskId)) &&
+    (!build.baselineIds.has(task.id) || !isTerminal(task)),
+  );
   const checkTasks = () => {
     if (!env.build) return;
+    let foreign: Task | undefined;
     try {
       env.build.source.assertHealthy();
       for (const [id, submission] of ownedSubmissions) {
         if (submission.terminal) continue;
         const task = observedBuildTask(env.build.source, id);
-        submission.task = task;
+        // Checking whether another input is safe must not publish a new reading.
+        assertOwnedTask(submission, task);
         const timeout = taskTimeout(
           task,
           submission.submittedAt!,
@@ -232,16 +247,18 @@ export async function runBuildSteps(
         if (timeout)
           throw new Error(`任务 ${id} ${timeout === "startup-wait" ? "启动等待" : "构建观察"}超时`);
       }
-      for (const task of env.build.source.tasks()) {
-        const ours = owned.has(task.id) || (!!task.parentTaskId && owned.has(task.parentTaskId));
-        if (!ours && (!env.build.baselineIds.has(task.id) || !isTerminal(task)))
-          throw new Error(`出现未关联或本轮之外的活动任务：${task.id}`);
-      }
+      foreign = outsideTask(env.build);
     } catch (cause) {
       throw new ConfigurationOperationError("task", "任务范围不可信，停止后续提交", "stop", {
         cause,
       });
     }
+    // A foreign entry does not invalidate our verified receipt. Uncollected
+    // tasks and outstanding restoration still prevent settlement independently.
+    if (foreign) throw new ConfigurationOperationError(
+      owned.size ? "context" : "task", "出现本轮之外的任务，停止后续操作", "stop",
+      { cause: new Error(`出现未关联或本轮之外的活动任务：${foreign.id}`) },
+    );
   };
   const results = new Map(
     document.cases.map((c) => {
@@ -476,7 +493,7 @@ export async function runBuildSteps(
       result.tasks = [...submissions].map(([reference, s]) => ({
         reference,
         attempted: s.attempted,
-        taskId: s.task?.id,
+        taskId: s.receipt?.id,
         state: s.task?.state,
         progress: s.task?.progress,
         submittedAt: s.submittedAt,
@@ -562,18 +579,29 @@ export async function runBuildSteps(
           .catch(() => ({ unavailable: "现场采集失败，继续既定收尾" }));
     };
     const collect = async (reference: string, submission: Submission) => {
-      if (!submission.task || submission.terminal) return submission.terminal;
+      if (!submission.receipt || submission.terminal) return submission.terminal;
       submission.collectionAttempted = true;
       const build = env.build!;
       let lastObservation = "";
       const value = await waitBuild({
         ...build,
-        verify: () => env.session.verify(),
-        taskId: submission.task.id,
+        verify: env.verifyTaskSource ?? (() => env.session.verify()),
+        taskId: submission.receipt.id,
         submittedAt: submission.submittedAt!,
         onObservation: async (task) => {
-          submission.task = task;
-          if (!unsafeContext) checkTasks();
+          assertOwnedTask(submission, task);
+          // A competing task vetoes further UI actions, not reads of this receipt.
+          // Latch the conflict even if it disappears before our terminal snapshot.
+          if (!unsafeContext && outsideTask(build)) {
+            unsafeContext = true;
+            result.stopReason ??= {
+              code: "context", disposition: "stop",
+              reason: "发现本轮以外的任务，仅收集已关联任务，停止后续操作",
+            };
+          }
+          // Only waitBuild can confirm a terminal state after its timeout checks.
+          if (isTerminal(task)) return;
+          submission.task = { ...task };
           const state = JSON.stringify(
             [...ownedSubmissions].map(([id, s]) => [id, s.task?.state, s.task?.progress]),
           );
@@ -583,9 +611,10 @@ export async function runBuildSteps(
           }
         },
       });
-      submission.terminal = value.task;
-      submission.task = value.task;
-      return (finished.set(reference, { reference, task: value.task }), value.task);
+      const terminal = { ...value.task };
+      submission.terminal = submission.task = terminal;
+      finished.set(reference, { reference, task: terminal });
+      return terminal;
     };
     const execute = async (step: BuildStep, out: ConfigurationStepResult, cleanup: boolean) => {
       out.startedAt = new Date().toISOString();
@@ -598,8 +627,11 @@ export async function runBuildSteps(
       try {
         if (!cleanup) checkExecutionStop(env.stopSignal);
         await publish();
-        await env.session.verify();
-        checkTasks();
+        // collect verifies the original source on every poll, including cleanup.
+        if (step.op !== "build.wait") {
+          await env.session.verify();
+          checkTasks();
+        }
         switch (step.op) {
           case "builder.open":
             if (!c.target || !env.builderUi)
@@ -1114,6 +1146,7 @@ export async function runBuildSteps(
             };
             submissions.set(step.id, submission);
             const verify = async () => {
+              checkExecutionStop(env.stopSignal);
               await env.verifySource?.();
               await inputs?.verify();
               await env.session.verify();
@@ -1127,6 +1160,7 @@ export async function runBuildSteps(
                   "stop",
                 );
               checkTasks();
+              checkExecutionStop(env.stopSignal);
             };
             const accepted = await submitBuild({
               source: env.build!.source,
@@ -1134,7 +1168,12 @@ export async function runBuildSteps(
               platform: requirePlatform(),
               outputName: submission.capture.configuration.outputName,
               verify,
-              click: (onDispatch) => env.build!.click(operations, verify, onDispatch),
+              click: (onDispatch) => env.build!.click(operations, verify, (at) => {
+                // Builder calls this synchronously after hit testing, immediately
+                // before mouse.click. Keep the cleanup signal for receipts.
+                checkExecutionStop(env.stopSignal);
+                onDispatch(at);
+              }),
               signal: env.build!.signal,
               onAttempt: (at) => {
                 attempted = true;
@@ -1144,7 +1183,9 @@ export async function runBuildSteps(
               },
             });
             // Retain ownership before parameter assertions so failed cases still collect this task.
-            submission.task = accepted.task;
+            const { id, platform, outputName, createdAt } = accepted.task;
+            submission.receipt = { id, platform, outputName, createdAt };
+            if (!isTerminal(accepted.task)) submission.task = { ...accepted.task };
             submission.queuedBehindOwned =
               accepted.task.state === "waiting" &&
               [...owned].some((id) => {
@@ -1504,7 +1545,7 @@ export async function runBuildSteps(
           result.steps[i],
           new ConfigurationOperationError(
             "context",
-            "同组其他用例已使会话或提交范围不安全；仅收集已关联任务，停止配置操作",
+            result.stopReason?.reason ?? "同组其他用例已使会话或提交范围不安全；仅收集已关联任务，停止配置操作",
             "stop",
           ),
         );
@@ -1523,10 +1564,10 @@ export async function runBuildSteps(
       await failure(out, env.stopSignal.reason);
     }
     // A queued-parameter failure also yields its known task to the group barrier.
-    if (!deferred && [...submissions.values()].some((s) => s.task && !s.terminal)) yield;
+    if (!deferred && [...submissions.values()].some((s) => s.receipt && !s.terminal)) yield;
     // A failed assertion never abandons an already-owned task. Uncertain submissions are not retried.
     for (const [reference, submission] of submissions) {
-      if (!submission.task || submission.terminal || submission.collectionAttempted) continue;
+      if (!submission.receipt || submission.terminal || submission.collectionAttempted) continue;
       let cleanupId = reference + ".collect";
       while (result.steps.some((s) => s.stepId === cleanupId)) cleanupId += "X";
       const out: ConfigurationStepResult = {
@@ -1567,7 +1608,7 @@ export async function runBuildSteps(
     const taskData = [...submissions].map(([reference, s]) => ({
       reference,
       attempted: s.attempted,
-      taskId: s.task?.id,
+      taskId: s.receipt?.id,
       state: s.task?.state,
       progress: s.task?.progress,
       message: s.task?.message,
@@ -1576,7 +1617,7 @@ export async function runBuildSteps(
     }));
     result.tasks = taskData;
     const unresolved = [...submissions.values()].some(
-      (s) => s.attempted && (!s.task || !s.terminal),
+      (s) => s.attempted && !s.terminal,
     );
     uncertain ||= unresolved;
     if (unresolved) result.stopFollowingCases = true;

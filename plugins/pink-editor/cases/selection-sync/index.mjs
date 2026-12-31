@@ -6,7 +6,7 @@ import { beforeSession } from "../../../pink-build/dist/connectors/step.js";
 import { PinkInstallationError } from "../../../pink-build/dist/connectors/pink-installation.js";
 import { scenePanels } from "../../shared/scene-panels.mjs";
 import { openSceneSelection } from "../../shared/scene-selection.mjs";
-import { planSelection, readInstallation, sceneFiles } from "./fixture.mjs";
+import { currentHashes, planSelection, readInstallation, sceneFiles } from "./fixture.mjs";
 
 export { planSelection };
 
@@ -33,6 +33,18 @@ export async function runSelection(
 
   let session, selection, trace, last, attempt, noSession;
   let lostBeforeInput = false;
+  function verifyMaterials() {
+    let hashes;
+    try {
+      hashes = currentHashes(target.projectPath);
+    } catch {
+      // Missing or unreadable files cannot authorize an input either.
+    }
+    if (!isDeepStrictEqual(hashes, plan.hashes)) {
+      report.materialMismatch = { phase: report.restore ? "restore" : report.phase, actual: hashes ?? null };
+      throw Error("场景或元数据已变化或无法核对，未发出本次点击，请重新预览");
+    }
+  }
   try {
     await mkdir(join(outputDirectory, "selection"), { recursive: true });
     signal?.throwIfAborted();
@@ -59,6 +71,7 @@ export async function runSelection(
     if (mode !== "attached") throw Error("本用例仅允许接入已有窗口");
     report.phase = "initial";
     signal?.throwIfAborted();
+    verifyMaterials();
     await bounded(session.verify(true), "核对初始窗口");
     const panels = dependencies ? dependencies.panels : scenePanels(session);
     trace = tracePanels(panels);
@@ -83,7 +96,7 @@ export async function runSelection(
       };
       report.actions.push(action);
       try {
-        const view = await click(session, selection, trace, action, signal);
+        const view = await click(session, selection, trace, action, signal, verifyMaterials);
         record(report.phase + ".name", view.inspector.name);
         record(report.phase + ".position-y", view.inspector.position.y);
       } catch (error) {
@@ -126,7 +139,7 @@ export async function runSelection(
           report.restore = { before: current, from: current.nodeId, to: report.initial.nodeId, input: "not-sent" };
           if (!selected(current, last.to)) throw Error("现场已离开最后确认的选区，禁止覆盖");
           if (current.nodeId !== report.initial.nodeId)
-            await click(session, selection, trace, report.restore);
+            await click(session, selection, trace, report.restore, undefined, verifyMaterials);
           else report.restore.observation = current;
           await bounded(session.verify(true), "核对恢复后的窗口");
           record("restore-selection", true);
@@ -158,10 +171,11 @@ export async function runSelection(
 
   const cleanup = checks.find((c) => !c.id.startsWith("step-") &&
     (c.status === "failed" || c.status === "unknown"));
-  const status = cleanup ? "unknown" : signal?.aborted ? "stopped" :
+  const materialBlock = report.materialMismatch && !last && check("release").status === "passed";
+  const status = materialBlock ? "blocked" : cleanup ? "unknown" : signal?.aborted ? "stopped" :
     report.phase === "initial" || report.phase.startsWith("step-") ? "unknown" :
     report.error ? "blocked" : report.firstDifference ? "failed" : "passed";
-  const reason = cleanup ? cleanup.title + "未确认" : signal?.aborted ? "已停止" :
+  const reason = materialBlock ? report.error : cleanup ? cleanup.title + "未确认" : signal?.aborted ? "已停止" :
     report.error ?? (report.firstDifference && report.firstDifference.title + "不符");
   // settled describes the state before finish(). The release itself can still fail.
   const released = check("release").status === "passed";
@@ -170,7 +184,7 @@ export async function runSelection(
     ...(mode === "attached" && observed.executable && observed.projectPath && { instance: observed }),
     pending: !released || report.settled !== true,
     restoration: check("restore-selection").status === "passed" ? "restored" :
-      !last && released && check("files-unchanged").status === "passed" ? "unchanged" : "unknown",
+      !last && released && (materialBlock || check("files-unchanged").status === "passed") ? "unchanged" : "unknown",
     released,
     ...(cleanup && { reason: cleanup.reason ?? reason }),
   };

@@ -3,15 +3,20 @@ export const controlOwners = new WeakMap();
 export const loginInstructions = '请在 Creator 原窗口完成登录，待工程加载后重新获取用例。';
 
 // Runs in the renderer. Never read form values or send dialog text.
-export function visibleLoginPrompt() {
-  return [...document.querySelectorAll('dialog[open],[aria-modal=true],[role=dialog]')].some(dialog => {
+export function visibleLoginPrompt(detail) {
+  let expired = false;
+  const pending = [...document.querySelectorAll('dialog[open],[aria-modal=true],[role=dialog]')].some(dialog => {
     if (!dialog.getClientRects().length || !dialog.querySelectorAll) return false;
     const labels = [...dialog.querySelectorAll('h1,h2,h3,[role=heading],button,[role=button]')]
       .filter(el => el.getClientRects().length).map(el => el.innerText?.trim());
-    return labels.some(label => /^(?:请先登录|重新登录|登录已过期|登录失效|sign in again|login required)$/i.test(label)) ||
+    expired = labels.some(label =>
+      /^(?:您的)?登录(?:状态)?已过期(?:[，,]\s*请重新登录(?:\s*Cocos Creator)?)?\s*[。.]?$/.test(label) ||
+      /^Your login credentials have expired, please re-login Cocos Creator\.?$/i.test(label));
+    return expired || labels.some(label => /^(?:请先登录|重新登录|登录失效|sign in again|login required)$/i.test(label)) ||
       labels.some(label => /^(?:登\s*录|sign in|log in|login)$/i.test(label)) &&
       [...dialog.querySelectorAll('input[type=password]')].some(el => el.getClientRects().length);
   });
+  return expired && detail === 'expiry' ? 'expired' : pending;
 }
 
 export function observeDocument({ key, action, entries, childFrames }) {

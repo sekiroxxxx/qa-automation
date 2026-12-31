@@ -61,7 +61,7 @@ const safeExecution = report => !report.detachOnly && !report.preserveWindow && 
 // The executor resolves generated steps and evaluates the platform rules.
 // A CLI success must include one passing result for every required check.
 function completeCase(raw) {
-    const row = reconcileMd5Result(raw);
+    const row = reconcileWebResult(raw);
     const plan = row.verification?.checks;
     if (row.outcome !== 'passed' || row.configuration?.fieldIssues?.length ||
         !plan?.some(check => check.required && check.id === 'native-build') ||
@@ -83,12 +83,19 @@ function completeCase(raw) {
     });
 }
 
-function reconcileMd5Result(row) {
-    const id = verificationRules.webDesktopMd5Id;
-    if (!row.verification?.checks?.some(check => check.id === id)) return row;
+function reconcileWebResult(row) {
+    const id = row.verification?.checks?.find(check =>
+        check.id === verificationRules.webDesktopMd5Id || check.id === 'artifact.title')?.id;
+    if (!id) return row;
     const verified = verificationRules.evaluateReportedChecks(row.verification, row);
     const result = verified.find(check => check.id === id);
-    const view = { ...row, checks: [...(row.checks ?? []).filter(check => check.id !== id), result] };
+    // A stale passed row cannot override a missing title reading or an
+    // unrelated index.html. Never manufacture a missing passing check.
+    if (id === 'artifact.title' && result.status === 'passed') return row;
+    const corrections = verified.filter(check => check.id === id ||
+        (id === 'artifact.title' && check.id === 'artifact.index-html' && check.status !== 'passed'));
+    const unchanged = (row.checks ?? []).filter(check => !corrections.some(item => item.id === check.id));
+    const view = { ...row, checks: [...unchanged, ...corrections] };
     // Match the workbench's group verdict without changing native or session evidence.
     if (row.outcome === 'passed' && result.status !== 'passed') {
         const failure = verificationRules.requiredFailure(row.verification, verified);
@@ -259,7 +266,7 @@ async function main() {
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
     if (report.execution?.cases) {
-        report.execution = { ...report.execution, cases: report.execution.cases.map(reconcileMd5Result) };
+        report.execution = { ...report.execution, cases: report.execution.cases.map(reconcileWebResult) };
     }
     console.log(JSON.stringify(report, null, 2));
     process.exitCode = report.status === 'passed' ? 0 : ['partial', 'stopped'].includes(report.status) ? 2 : 1;

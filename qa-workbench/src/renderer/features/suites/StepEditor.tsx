@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useState, type ComponentProps } from "react";
 import {
   collectionMembers,
   type CollectionMember,
   type ExecutionGroup,
   type CaseDefinition,
+  type ParameterSchema,
 } from "@qa/automation-contracts";
 import { Segmented, SearchField } from "../../components/Controls";
 import { Dialog } from "../../components/Dialog";
@@ -180,6 +181,36 @@ export function EditorCases({
     </>
   );
 }
+// A reference names a material or scene. Keep its object shape even while
+// the user clears the name to type a replacement. Preview resolves the name.
+function referenceSchema(value: unknown): ParameterSchema | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const entries = Object.entries(value);
+  if (entries.length !== 1) return;
+  const [key, name] = entries[0];
+  if ((key !== "$material" && key !== "$scene") || typeof name !== "string")
+    return;
+  const title =
+    key === "$material" ? "材料引用（$material）" : "场景引用（$scene）";
+  return {
+    type: "object",
+    properties: { [key]: { type: "string", title, minLength: 1 } },
+    required: [key],
+    additionalProperties: false,
+  };
+}
+
+function PinkBuildValue(props: ComponentProps<typeof BuildValue>) {
+  if (props.schema.type === "array" && Array.isArray(props.value))
+    return <SchemaInput {...props} itemSchema={referenceSchema} />;
+  return (
+    <BuildValue
+      {...props}
+      schema={referenceSchema(props.value) ?? props.schema}
+    />
+  );
+}
+
 export function Builder({ step, business: { chain }, change }: EditorProps) {
   const { collection: c } = step;
   const groups = c.groups;
@@ -469,7 +500,7 @@ export function Builder({ step, business: { chain }, change }: EditorProps) {
               </label>
               {m ? (
                 <div>
-                  <BuildValue
+                  <PinkBuildValue
                     label={d.title + "取值"}
                     schema={field ?? d.parameters}
                     value={field ? m.parameters.value : m.parameters}

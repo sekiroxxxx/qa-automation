@@ -25,6 +25,7 @@ export const webHostMethods = [
   "readArtifact",
   "openTaskDirectory",
   "getSettings",
+  "useBundledEnvironment",
   "saveSettings",
   "openSettingsDirectory",
   "importRecord",

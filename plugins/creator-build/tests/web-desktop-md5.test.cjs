@@ -47,10 +47,11 @@ async function sample(t, spec) {
     if (spec.stale) writeFileSync(script, scriptBody);
     if (spec.staleCaseAlias) writeFileSync(upperAlias, scriptBody);
     if (spec.staleHtml) writeFileSync(entryPath, html(file));
+    const key = spec.name ? 'name' : 'md5Cache', target = spec.name ?? md5;
     const options = { platform: platform.platformId, buildPath: 'project://build', outputName: 'web-desktop',
-        md5Cache: md5, buildMode: 'normal', debug };
+        [key]: target, buildMode: 'normal', debug };
     const builder = createBuildSession(projectPath, { preferences: { get: async () => options } }, version);
-    const prepared = await builder.prepare({ platform, operations: [{ binding: { key: 'md5Cache' }, target: md5 }] }, [platform.platformId]);
+    const prepared = await builder.prepare({ platform, operations: [{ binding: { key }, target }] }, [platform.platformId]);
     const baseline = captureArtifacts(projectPath, prepared, version);
     if (spec.templateChanged) {
         mkdirSync(webTemplate, { recursive: true });
@@ -68,11 +69,11 @@ async function sample(t, spec) {
     const admission = builder.receipt(native, undefined, prepared);
     if (spec.wrongTask) admission.id = 'other-task';
     const task = builder.receipt({ ...native, state: 'success',
-        options: { ...options, outputName, debug: spec.changedDebug ?? debug } },
+        options: { ...options, outputName, debug: spec.noTerminalDebug ? undefined : spec.changedDebug ?? debug } },
     { builderPlatform: platform.platformId, state: 'success' }, prepared);
     const submission = { status: 'submitted', receipt: admission };
-    const configuration = { saved: { md5Cache: md5 } };
-    const selection = choice(md5);
+    const configuration = { saved: { [key]: target } };
+    const selection = spec.name ? { platform, steps: [{ purpose: 'name', target }] } : choice(md5);
     const verification = verificationFor(version, selection);
     const artifactCheck = checkBuildArtifact(projectPath, task, baseline, verification, admission);
     if (spec.wrongScriptTask) artifactCheck.webDesktopMd5.script.nativeTaskId = 'other-task';
@@ -285,3 +286,112 @@ test('CLI preserves the original non-passing outcome and pending ownership on MD
         else assert.equal(output.session.state, 'handed-off');
     }
 });
+
+async function compareWebResult(input, id, expectedStatus) {
+    const { applyVerification } = await import('../plugin/results.mjs');
+    const { row } = input;
+    assert.equal(row.task.state, 'success');
+    assert.equal(row.task.parametersMatch, true);
+    assert.equal(row.submission.receipt.parametersMatch, true);
+    const group = { status: 'passed', checks: [] };
+    applyVerification(group, row, row.verification);
+    const result = group.checks.find(check => check.id === id);
+    assert.equal(result.status, expectedStatus);
+    assert.equal(group.status, expectedStatus);
+    const cli = runCli(input);
+    assert.equal(cli.status, expectedStatus === 'passed' ? 0 : 2, cli.stderr);
+    const output = JSON.parse(cli.stdout);
+    const [projected] = output.execution.cases;
+    assert.equal(output.session.state, 'handed-off');
+    assert.equal(projected.outcome, group.status);
+    assert.deepEqual(projected.checks.filter(check => check.id === id), [result]);
+    assert.equal(projected.task.state, 'success');
+    return result;
+}
+
+for (const version of ['3.8.7', '3.8.8']) {
+    test('Web evidence: ' + version + ' requires both debug readings even for a project entry', async t => {
+        for (const spec of [
+            { templateFile: 'index.ejs', noAdmissionDebug: true },
+            { templateFile: 'index.html', noTerminalDebug: true },
+            { templateFile: 'index.ejs', noAdmissionDebug: true, noTerminalDebug: true },
+            { templateFile: 'index.html', changedDebug: true },
+            { templateFile: 'index.ejs', debug: true, changedDebug: false },
+        ]) {
+            const input = await sample(t, { version, ...spec });
+            // Even an incorrect claim of success cannot hide a missing prerequisite.
+            input.row.outcome = input.report.status = 'passed';
+            const result = await compareWebResult(input, webDesktopMd5Id, 'failed');
+            assert.match(result.reason, /调试模式证据/);
+            assert.equal(result.actual, undefined);
+        }
+        for (const spec of [{ templateFile: 'index.ejs' }, { templateFile: 'index.html' }, { debug: true }]) {
+            const result = await compareWebResult(await sample(t, { version, ...spec }), webDesktopMd5Id, 'passed');
+            assert.match(result.actual, /不适用.*未核对/);
+            assert.match(result.reason, /项目替换入口|调试构建/);
+        }
+    });
+}
+
+test('Web evidence: 3.8.4 compares the document title and ignores inert markup', async t => {
+    const title = '<title>Cocos Creator | A &amp; B</title>';
+    const inactive = ['template', 'textarea', 'script', 'style', 'noscript', 'svg', 'iframe', 'xmp']
+        .map(tag => '<' + tag + '>' + title + '</' + tag + '>');
+    inactive.push('<template><template></template>' + title + '</template>', '<!--' + title + '-->',
+        '<div data-sample="' + title + '"></div>', '<svg data-source=asset/>' + title + '</svg>');
+    const verify = async (html, status) => compareWebResult(
+        await sample(t, { version: '3.8.4', name: 'A & B', html }), 'artifact.title', status);
+    for (const fragment of inactive) assert.match((await verify(fragment, 'failed')).reason, /数量为 0/);
+    const page = value => '<!DOCTYPE html><html><head><meta charset="utf-8">' + value +
+        '</head><body>' + inactive.join('') + '</body></html>';
+    assert.equal((await verify(page(title), 'passed')).actual, 'Cocos Creator | A & B');
+    assert.equal((await verify('<svg data-source="asset"/>' + title, 'passed')).actual, 'Cocos Creator | A & B');
+    assert.equal((await verify(page('<title>Wrong</title>'), 'failed')).actual, 'Wrong');
+    assert.match((await verify(page(title + title), 'failed')).reason, /数量为 2/);
+});
+
+test('Web title correction: 3.8.4 uses active titles and decodes the project name only once', async t => {
+    const title = '<title>Cocos Creator | Apple</title>';
+    const script = '<script><!--<script></script>' + title + '--></script>';
+    for (const [name, head, status, actual] of [
+        ['Apple', title, 'passed', 'Apple'],
+        ['Apple', script, 'failed', undefined],
+        ['Apple', script + title, 'passed', 'Apple'],
+        ['A&copy;B', '<title>Cocos Creator | A&copy;B</title>', 'failed', 'A©B'],
+        ['A©B', '<title>Cocos Creator | A&copy;B</title>', 'passed', 'A©B'],
+        ['A&copy;B', '<title>Cocos Creator | A&amp;copy;B</title>', 'passed', 'A&copy;B'],
+        ['A&trade;B', '<title>Cocos Creator | A&trade;B</title>', 'failed', undefined],
+    ]) {
+        const input = await sample(t, { version: '3.8.4', name,
+            html: '<!doctype html><html><head>' + head + '</head><body></body></html>' });
+        const result = await compareWebResult(input, 'artifact.title', status);
+        assert.equal(result.actual, actual === undefined ? undefined : 'Cocos Creator | ' + actual);
+        if (actual === undefined) assert.match(result.reason, /数量为 0|无法核实/);
+    }
+});
+
+for (const fault of ['wrong owner', 'lost reading']) {
+    test('Web title correction: 3.8.4 rejects a stale success with ' + fault, async t => {
+        const { applyVerification } = await import('../plugin/results.mjs');
+        const input = await sample(t, { version: '3.8.4', name: 'Apple',
+            html: '<!doctype html><html><head><title>Cocos Creator | Apple</title></head><body></body></html>' });
+        const { row } = input;
+        assert.equal(input.report.status, 'passed');
+        if (fault === 'wrong owner') row.artifactCheck.nativeTaskId = 'other-task';
+        else delete row.artifactCheck.readings;
+        const group = { status: 'passed', checks: [] };
+        applyVerification(group, row, row.verification);
+        assert.equal(group.status, fault === 'wrong owner' ? 'failed' : 'unknown');
+        const cli = runCli(input);
+        assert.equal(cli.status, 2, cli.stderr);
+        const output = JSON.parse(cli.stdout);
+        const [shown] = output.execution.cases;
+        assert.equal(output.status, 'partial');
+        assert.equal(shown.outcome, group.status);
+        assert.equal(shown.reason, group.reason);
+        assert.deepEqual(shown.checks, group.checks);
+        assert.equal(shown.task.state, 'success');
+        assert.deepEqual(shown.artifactCheck, row.artifactCheck);
+        assert.equal(output.session.state, 'handed-off');
+    });
+}

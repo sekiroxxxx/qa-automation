@@ -76,6 +76,8 @@ export interface ConfigurationStepsEnvironment {
     taskMayStillBeRunning: boolean;
   }): Promise<void>;
   verifySource?(): Promise<void>;
+  /** Read-only identity check for an already associated native task. */
+  verifyTaskSource?(): Promise<void>;
   session: ExecutionContext;
   /** Supplies an already verified UI adapter; no startup or build API is part of this executor. */
   openConfiguration(platform: string): Promise<ConfigurationOperations>;

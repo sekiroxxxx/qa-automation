@@ -42,6 +42,7 @@ async function fixture(t: TestContext) {
     windowId: 7,
     project,
     dirty: false,
+    quickInput: false,
     launches: 0,
     attachOnly: false,
     disconnected: 0,
@@ -69,7 +70,10 @@ async function fixture(t: TestContext) {
       events.set(name, handler);
     },
   };
-  const document = { querySelector: () => state.dirty, querySelectorAll: () => [] };
+  const document = {
+    querySelector: () => state.dirty,
+    querySelectorAll: () => state.quickInput ? [{ getClientRects: () => [{}], matches: () => false }] : [],
+  };
   const host = {
     async connectProcess(_options: unknown, _signal: AbortSignal, attachOnly: boolean) {
       state.attachOnly = attachOnly;
@@ -132,7 +136,46 @@ async function fixture(t: TestContext) {
       ],
       { encoding: "utf8" },
     );
-  return { acquire, state, other, contender, uses, events };
+  return { acquire, state, other, contender, uses, events, window };
+}
+
+for (const interference of ["search", "quick-input"]) {
+  test("task source stays readable without renewed control after " + interference, async (t) => {
+    const { acquire, state, events } = await fixture(t);
+    const owned = await acquire("submitted");
+    if (interference === "search") events.get("input")!({ isTrusted: true });
+    else state.quickInput = true;
+    await owned.verifyTaskSource();
+    state.quickInput = false;
+    await assert.rejects(verifyPageUse(owned.page));
+    await owned.verifyTaskSource();
+    await owned.finish(true);
+    await assert.rejects(owned.verifyTaskSource());
+    await assert.rejects(acquire("follow", state.project, {
+      fromTaskId: "submitted", fromStepId: "web", instance: {
+        pid: owned.pid, startedAt: owned.startedAt, windowId: state.windowId,
+        projectPath: state.project, executable: owned.identity.executable, port: 9222,
+      },
+    }), /释放记录/);
+    await (await acquire("fresh")).finish(true);
+  });
+}
+
+for (const change of ["process", "window", "project", "reload"]) {
+  test("task source cannot survive changed " + change, async (t) => {
+    const { acquire, state, events, other, window, uses } = await fixture(t);
+    const session = await acquire("submitted");
+    events.get("input")!({ isTrusted: true });
+    await assert.rejects(session.verify(true));
+    await session.verifyTaskSource();
+    if (change === "process") state.startedAt = "replacement";
+    if (change === "window") state.windowId++;
+    if (change === "project") state.project = other;
+    if (change === "reload") Reflect.deleteProperty(window, Symbol.for("pink-qa-" + uses[0]));
+    await assert.rejects(session.verifyTaskSource());
+    await assert.rejects(session.finish(false), { code: "PINK_USAGE_UNRESOLVED" });
+    await assert.rejects(acquire("other"), /正在使用/);
+  });
 }
 
 test("suite continuation verifies the released task and the live process/window", async (t) => {

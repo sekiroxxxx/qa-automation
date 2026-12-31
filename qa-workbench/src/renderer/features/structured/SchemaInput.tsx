@@ -170,6 +170,7 @@ function variantLabel(schema: ParameterSchema, labels: Record<string, string>) {
 }
 export function SchemaInput({
   schema,
+  itemSchema,
   fieldGroups,
   value,
   change,
@@ -179,6 +180,7 @@ export function SchemaInput({
   disabled = false,
 }: {
   schema: ParameterSchema;
+  itemSchema?: (item: unknown) => ParameterSchema | undefined;
   fieldGroups?: CaseDefinition["fieldGroups"];
   value: unknown;
   change: (value: unknown) => void;
@@ -458,7 +460,7 @@ export function SchemaInput({
         {items.map((item, index) => (
           <div className="parameter-entry" key={index}>
             <SchemaInput
-              schema={schema.items || { type: "string" }}
+              schema={itemSchema?.(item) ?? schema.items ?? { type: "string" }}
               value={item}
               change={(next) =>
                 change(items.map((old, i) => (i === index ? next : old)))

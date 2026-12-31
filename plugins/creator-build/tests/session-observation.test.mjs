@@ -4,7 +4,8 @@ import path from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { errors } from 'playwright-core';
 import { openBuilder } from '../executor/adapters/creator3/session.mjs';
-import { executeCases, prepareVersionBuild } from '../executor/index.mjs';
+import { executeCases, prepareCases, prepareVersionBuild } from '../executor/index.mjs';
+import { visibleLoginPrompt } from '../connectors/launcher/observed-controls.mjs';
 import { checkRecovery, executionEvidence } from '../executor/recovery.mjs';
 import { createPlugin } from '../plugin/index.mjs';
 import { CreatorSessions } from '../executor/session.mjs';
@@ -14,7 +15,7 @@ import { tmpdir } from 'node:os';
 
 // Simulate the interval between the first renderer scan and asset-db readiness.
 // The display query below executes the adapter's actual renderer function.
-function fixture() {
+function fixture(version = '3.8.8') {
     const events = [];
     const state = { visible: false, connected: true, closed: false };
     const locator = (visible, selector = '') => ({
@@ -53,7 +54,7 @@ function fixture() {
             if (!args && String(fn).includes('getPackages')) {
                 if (state.openOnDemand === 'renderer') state.closed = true;
                 if (state.openOnDemand === 'disconnect') state.connected = false;
-                return { modulePath: '/fixture/builder-api/creator.js', creatorVersion: '3.8.8', builderUiVersion: 'fixture' };
+                return { modulePath: '/fixture/builder-api/creator.js', creatorVersion: version, builderUiVersion: 'fixture' };
             }
             if (typeof args === 'string') return { platforms: [{ id: 'web', title: 'Web', categoryId: 'native' },
                 { id: 'windows', title: 'Windows', categoryId: 'native' }] };
@@ -77,7 +78,7 @@ function fixture() {
         mainFrame: () => root, setDefaultTimeout() {} };
     const browser = { isConnected: () => state.connected,
         contexts: () => [{ pages: () => state.visible ? [editor, panel] : [editor] }] };
-    return { state, events, session: { browser, page: editor, version: '3.8.8', project: '/fixture/GI',
+    return { state, events, session: { browser, page: editor, version, project: '/fixture/GI',
         status: () => ({ state: state.connected ? 'connected' : 'disconnected' }) } };
 }
 
@@ -568,3 +569,84 @@ for (const suffix of ['.js', '.ccc']) {
         assert.equal(disposed, 4);
     });
 }
+
+for (const expired of [true, false]) {
+    test('Creator readiness: ' + (expired ? 'explicit expired heading' : 'unclassified project timeout') +
+        ' stays read-only and allows an explicit re-read', async t => {
+        const project = await realpath(await mkdtemp(path.join(tmpdir(), 'creator-ready-')));
+        t.after(() => rm(project, { recursive: true, force: true }));
+        const { session, state, events } = fixture('3.8.7');
+        session.project = project;
+        session.status = () => ({ state: state.connected ? 'connected' : 'disconnected', processState: 'running',
+            actualVersion: session.version, projectPath: project, pid: 42 });
+        session.connect = () => { state.connected = true; return session; };
+        session.disconnect = () => { state.connected = false; return session.status(); };
+        const label = { getClientRects: () => [1], innerText: '登录已过期' };
+        const dialog = {
+            getClientRects: () => [1],
+            get innerText() { assert.fail('must not read dialog body'); },
+            querySelectorAll: selector => selector.includes('button') ? [label] : [],
+        };
+        let prompt = true;
+        // A native message box is outside the renderer. No DOM evidence there.
+        const document = { querySelectorAll: () => prompt && expired ? [dialog] : [] };
+        session.loginPending = detail => runInNewContext('(' + visibleLoginPrompt + ')(detail)', { document, detail });
+        assert.equal(runInNewContext('(' + visibleLoginPrompt + ')()', { document }), expired);
+        if (!expired) state.assetReady = { then(_, reject) {
+            reject(Object.assign(new Error('internal probe'), { code: 'LAUNCH_TIMEOUT' }));
+        } };
+        const sessions = new CreatorSessions({ direct: () => session });
+        const target = { version: session.version, projectPath: project, creatorPath: project, launchMode: 'direct' };
+        const plugin = createPlugin({ outputDirectory: project }, { sessions,
+            async prepare(current, options) {
+                assert.equal(current, session);
+                if (prompt) return prepareCases(current, options);
+                // After recovery use the same editor's real adapter, with a synthetic catalog.
+                const builder = await openBuilder(current, options);
+                const { catalog } = await builder.readCatalog(['web']);
+                return { status: 'passed', buildSubmitted: false, tasks: { unchanged: true, idle: true },
+                    identity: { creatorVersion: current.version, projectPath: project },
+                    cases: catalog.platforms.slice(0, 1).map(p => ({ platform: { categoryId: p.categoryId, platformId: p.id },
+                        title: p.title, steps: [], editableFields: [] })) };
+            },
+        });
+        const read = requestId => plugin.prepareCases({ chainId: 'build', target, targetItemId: 'A', requestId });
+        const result = await read('first');
+        assert.equal(result.status, 'failed');
+        assert.equal(result.dispatchHold, undefined);
+        const [{ status, reason }] = result.diagnostics;
+        assert.equal(status, 'blocked');
+        assert.match(reason, expired ? /登录已过期.*原窗口.*重新获取用例/ : /原窗口.*导入进度.*重新获取用例/);
+        if (!expired) {
+            assert.match(reason, /如提示登录过期.*CREATOR_PROJECT_NOT_READY/);
+            assert.doesNotMatch(reason, /登录已过期|internal probe/);
+        }
+        assert.deepEqual(events, expired ? [] : ['ready']);
+        assert.equal(state.connected, false);
+        prompt = false;
+        state.assetReady = undefined;
+        const retried = await read('second');
+        assert.equal(retried.status, 'ready', JSON.stringify(retried.diagnostics));
+        assert.equal(retried.definitions.length, 1);
+        assert.deepEqual(events, expired ? ['ready'] : ['ready', 'ready']);
+    });
+}
+
+test('Creator readiness: only an explicit visible expiry label carries the expiry reason', () => {
+    const label = { getClientRects: () => [1] };
+    const dialog = { getClientRects: () => [1], querySelectorAll: s => s.includes('heading') ? [label] : [] };
+    const document = { querySelectorAll: () => [dialog] };
+    const classify = () => runInNewContext('(' + visibleLoginPrompt + ')("expiry")', { document });
+    for (const text of ['您的登录状态已过期，请重新登录 Cocos Creator 。',
+        'Your login credentials have expired, please re-login Cocos Creator.']) {
+        label.innerText = text;
+        assert.equal(classify(), 'expired');
+    }
+    label.innerText = '重新登录';
+    assert.equal(classify(), true);
+    label.innerText = 'Cancel';
+    assert.equal(classify(), false);
+    label.innerText = '登录已过期';
+    label.getClientRects = () => [];
+    assert.equal(classify(), false);
+});

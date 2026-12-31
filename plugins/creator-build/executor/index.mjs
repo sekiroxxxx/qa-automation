@@ -90,6 +90,9 @@ async function openReadyBuilder(session, signal, guard) {
         if (signal?.aborted) throw Object.assign(error, { outcome: 'stopped', stage: 'builder-startup' });
         // Before onPanelOpen every adapter step is a read, including discovery
         // of an already visible panel. Do not create a durable recovery job.
+        if (error.code === 'LAUNCH_TIMEOUT' && error.message === 'CREATOR_PROJECT_NOT_READY') {
+            error.message = 'Creator 工程尚未就绪。请检查原窗口的导入进度和待处理提示。如提示登录过期，请在原窗口重新登录。待工程加载完成后重新获取用例。（CREATOR_PROJECT_NOT_READY）';
+        }
         if (error.code === 'LAUNCH_TIMEOUT' || session.status().state !== 'connected')
             throw Object.assign(error, { outcome: 'blocked', stage: 'builder-startup', preserve: true, probe: stage });
         try { await assertBuilderIdle(session, signal); }

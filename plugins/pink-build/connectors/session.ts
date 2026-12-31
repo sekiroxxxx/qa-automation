@@ -262,7 +262,8 @@ function observeWorkbench({ id, action }: { id: string; action: "install" | "ver
     delete host[key];
     return;
   }
-  if (!host[key] || host[key].edited) return "原窗口已重载或检测到人工编辑";
+  if (!host[key]) throw new Error("原窗口已重载，工作台监听已失效");
+  if (host[key].edited) return "检测到人工编辑";
   if (document.querySelector(".tab.dirty, .editor-dirty, [data-dirty=true], [data-modified=true]"))
     return "PinK 存在未保存的修改";
   const visible = (node: Element | null) => Boolean(node?.getClientRects().length);
@@ -328,6 +329,7 @@ export async function startSession(
   };
   const use = await claimInstallation(options.pink, taskId);
   let browser: Browser | undefined;
+  let trackingOnly = false;
   let installing: Promise<unknown> | undefined;
   let removeWatch: (() => Promise<unknown>) | undefined;
   async function disconnect(settled: boolean, primary?: { stage: string; error: unknown }) {
@@ -353,7 +355,7 @@ export async function startSession(
       );
     if (settled)
       await use
-        .release(primary || failures.length ? "unused" : "settled")
+        .release(primary || failures.length || trackingOnly ? "unused" : "settled")
         .catch(record("释放使用权"));
     else if (!failures.length) return use.release("unresolved");
 
@@ -404,11 +406,11 @@ export async function startSession(
     signal.throwIfAborted();
     await use.bind(instance);
     let dialogBlocker: PinkDialogError | undefined;
-    const observe = async (action: "install" | "verify" | "remove") => {
+    const observe = async (action: "install" | "verify" | "remove", tracking = false) => {
       const issue = await page.evaluate(observeWorkbench, { id: use.useId, action });
       if (issue === "workspace-trust" || issue === "workbench-dialog") {
         dialogBlocker = new PinkDialogError(issue);
-        throw dialogBlocker;
+        if (!tracking) throw dialogBlocker;
       }
       return issue;
     };
@@ -426,24 +428,39 @@ export async function startSession(
     if (problem) throw new Error(problem + "，请人工处理后重新预览");
     let closing: Promise<void> | undefined;
     let invalid = false;
-    const verify = async (beforeInput = false) => {
+    let inputBlocked = false;
+    const inspect = async (beforeInput: boolean) => {
       if (closing || invalid) throw new Error("本轮 PinK 连接已释放或失效");
       try {
         if (beforeInput) await checkProcess();
         await use.verify();
         const current = await assertWindowIdentity(page, options.project, options.pink);
-        const problem = await observe("verify");
-        if (problem || current.windowId !== instance.windowId || closing || invalid)
-          throw new Error(problem || "原 PinK 窗口身份已变化");
-        return current;
+        const problem = await observe("verify", true);
+        if (current.windowId !== instance.windowId || closing || invalid)
+          throw new Error("原 PinK 窗口身份已变化");
+        if (problem) inputBlocked = true;
+        return { current, problem };
       } catch (error) {
         invalid = true;
         throw error;
       }
     };
+    const verify = async (beforeInput = false) => {
+      if (inputBlocked) throw new Error("本轮 PinK 连接已释放或失效");
+      const { current, problem } = await inspect(beforeInput);
+      if (inputBlocked) throw dialogBlocker ?? new Error(problem || "原窗口不再允许输入");
+      return current;
+    };
+    // Only an already associated native receipt can use this read path.
+    // Losing input authority is permanent and cannot issue a continuation.
+    const verifyTaskSource = async () => {
+      await inspect(true);
+      if (inputBlocked) trackingOnly = true;
+    };
     guards.set(page, () => verify(true));
     const verifyFinalWindow = async () => {
-      if (invalid) throw dialogBlocker ?? new Error("本轮 PinK 连接已失效");
+      if (invalid || (inputBlocked && !trackingOnly))
+        throw dialogBlocker ?? new Error("本轮 PinK 连接已失效");
       await connectionStep("收尾核对 PinK 进程", checkProcess, windowTimeout);
       const current = await connectionStep(
         "收尾核对 PinK 窗口",
@@ -452,7 +469,8 @@ export async function startSession(
       );
       if (
         current.windowId !== instance.windowId ||
-        (await connectionStep("收尾核对人工操作", () => observe("verify"), windowTimeout))
+        ((await connectionStep("收尾核对人工操作", () => observe("verify", trackingOnly), windowTimeout)) &&
+          !trackingOnly)
       )
         throw new Error("PinK 收尾时窗口或人工操作状态发生变化");
     };
@@ -473,6 +491,7 @@ export async function startSession(
       page,
       identity,
       verify,
+      verifyTaskSource,
       finish(settled: boolean) {
         return (closing ??= finish(settled));
       },

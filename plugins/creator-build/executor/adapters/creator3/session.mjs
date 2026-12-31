@@ -176,11 +176,14 @@ export async function openBuilder(session, { signal, onPanelOpen, onStage, exist
         if (!existingOnly && session.loginPending &&
             (stage === 'BUILDER_EXTENSION_NOT_READY' || stage === 'CREATOR_PROJECT_NOT_READY')) {
             requireLiveView();
-            const login = await session.loginPending();
+            const login = await session.loginPending('expiry');
             requireLiveView();
             if (signal?.aborted) throw Object.assign(new Error('RUN_STOP_REQUESTED'), { outcome: 'stopped' });
             if (Date.now() >= limit) throw Object.assign(new Error(stage), { code: 'LAUNCH_TIMEOUT' });
-            if (login) throw Object.assign(new Error(loginInstructions), { outcome: 'blocked', preserve: true });
+            if (login) {
+                const reason = login === 'expired' ? 'Creator 登录已过期。' + loginInstructions : loginInstructions;
+                throw Object.assign(new Error(reason), { outcome: 'blocked', preserve: true });
+            }
         }
         return check();
     }, stage, signal, until, onStage);

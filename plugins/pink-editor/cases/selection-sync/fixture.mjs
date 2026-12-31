@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 
@@ -10,6 +11,12 @@ export async function sceneFiles(project) {
   const file = join(project, asset);
   const [scene, meta] = await Promise.all([readFile(file), readFile(file + ".meta")]);
   return { scene, meta, hashes: { scene: hash(scene), meta: hash(meta) } };
+}
+
+// These two small fixture files must still match at the synchronous dispatch boundary.
+export function currentHashes(project) {
+  const file = join(project, asset);
+  return { scene: hash(readFileSync(file)), meta: hash(readFileSync(file + ".meta")) };
 }
 
 export async function readInstallation(executable) {

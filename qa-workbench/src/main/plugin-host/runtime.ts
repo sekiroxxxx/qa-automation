@@ -1,5 +1,5 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { realpath } from "node:fs/promises";
+import { constants, existsSync, readFileSync, realpathSync } from "node:fs";
+import { access, realpath } from "node:fs/promises";
 import {
   basename,
   dirname,
@@ -126,7 +126,7 @@ export function workbenchRuntime(appPath: string, packagedRoot?: string) {
   async function verifySelection(
     runtimeRoot: string,
     nodePath: string,
-    pluginIds: string[],
+    pluginIds?: string[],
   ) {
     if (!workbenchBuild)
       throw Error("运行目录缺少有效的 app/build-info.json，请核对配套目录");
@@ -144,6 +144,16 @@ export function workbenchRuntime(appPath: string, packagedRoot?: string) {
     pluginsDirectory,
     nodePath: staged || (packagedRoot && existsSync(node)) ? node : "",
     workbenchBuild,
+    // Only the staged layout has a verifier for the complete installation.
+    // Its paths come from this host, never from saved or environment overrides.
+    bundledEnvironment: staged && workbenchBuild
+      ? { pluginsDirectory, nodePath: node, buildId: workbenchBuild }
+      : undefined,
+    async verifyEnvironment() {
+      if (!staged) throw Error("此工作台未提供可核验的随包环境");
+      await verifySelection(root, node);
+      await access(node, constants.X_OK);
+    },
     verifySelection: staged ? verifySelection : undefined,
     async hostOptions({ pluginsDirectory: selected, nodePath }: SettingsInput) {
       if (!staged)
