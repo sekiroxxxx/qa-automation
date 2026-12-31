@@ -1,6 +1,7 @@
 // node --experimental-test-module-mocks tests/bundled-environment.mjs <trusted integrated resources>
 // Compiled host + preload. Replace only Electron transport/window, never launch the product.
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
   cp,
@@ -17,7 +18,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { queuedTargetFixture } from "../../contracts/automation/tests/fixtures/coordination.mjs";
-import { StartLedger } from "../dist-electron/main/plugin-host/start-ledger.js";
+import { StartLedger, startRef } from "../dist-electron/main/plugin-host/start-ledger.js";
 import { PluginHost } from "../dist-electron/main/plugin-host/index.js";
 import { treeDigest } from "../scripts/runtime-digest.mjs";
 import { verifyRuntimeFiles } from "../scripts/verify-runtime.mjs";
@@ -196,9 +197,116 @@ test("confirmed paired environment, next boot only", async (t) => {
     await failed.useBundledEnvironment({ confirmed: true, settings: old });
     assert.equal(JSON.parse(await read()).nodePath, node);
   }
+  const ledger = new StartLedger(join(data, "plugins"));
+  await t.test("a delayed PinK receipt survives recovery from the Creator error page", async () => {
+    // PinK is present but Creator isn't. The manual picker retains the current Node.
+    const pink = join(temp, "pink-only");
+    for (const id of ["pink-editor", "pink-build"])
+      await cp(join(plugins, id), join(pink, id), { recursive: true });
+    const manual = async (api, pluginsDirectory, override) => api.saveSettings({
+      pluginsDirectory,
+      nodePath: override ?? (await api.getSettings()).nodePath,
+      outputDirectory: output,
+    });
+    const paired = async (api) => api.useBundledEnvironment({
+      confirmed: true, settings: await api.getSettings(),
+    });
+    const executable = join(temp, "PinK.exe");
+    await writeFile(executable, "metadata only");
+    await mkdir(join(temp, "resources/app"), { recursive: true });
+    await writeFile(join(temp, "resources/app/product.json"),
+      JSON.stringify({ nameShort: "PinK", pinkVersion: "fixture", commit: "fixture" }));
+    const projectPath = join(temp, "project");
+    await cp(resolve(import.meta.dirname, "../../plugins/pink-build/fixtures/failure-continuation/project"),
+      projectPath, { recursive: true });
+    const suite = JSON.parse(await readFile(new URL("../examples/pink-editor-only.json", import.meta.url), "utf8"));
+    const pendingEditor = async (api) => {
+      const plan = await api.previewSuite({
+        requestId: randomUUID(), draftId: "editor", inputRev: 1, suite,
+        environment: { executable, projectPath, port: 9333, version: "fixture" },
+      });
+      assert.ok(plan.canStart);
+      const { request, preview, context, source, pluginVersion } = plan.steps[0];
+      // Persist the point just before acknowledgment. No plugin start is sent.
+      await ledger.begin({ request, preview, context }, pluginVersion, source.entry, output, true, source);
+      return startRef(preview);
+    };
+    const lateRefusal = async (api, ref) => {
+      const dir = join(data, "plugins", ref.pluginId, "starts");
+      await mkdir(dir, { recursive: true });
+      const receipt = { ...ref, status: "not-accepted", sealed: true, reason: "declined" };
+      await writeFile(join(dir, ref.previewId + ".json"), JSON.stringify(receipt), { flag: "wx" });
+      assert.deepEqual(await api.resolveStart(ref), receipt);
+      assert.deepEqual(await api.resolveStart(ref), receipt);
+    };
+
+    await write({ ...original, pluginsDirectory: pink, nodePath: node });
+    const ref = await pendingEditor(await boot());
+    const reopened = await boot();
+    const current = await reopened.plugins();
+    assert.ok(!current.sources["creator-build"]);
+    const saved = await read();
+    await assert.rejects(paired(reopened), /核对原请求/);
+    await assert.rejects(manual(reopened, plugins), /核对原请求/);
+    assert.equal(await read(), saved);
+    assert.deepEqual(await reopened.plugins(), current);
+    assert.deepEqual(await reopened.listPendingStarts(), [ref]);
+
+    // Simulate a machine whose old preference already points elsewhere.
+    await write({ ...original, pluginsDirectory: moved, nodePath: node });
+    const missing = await boot();
+    assert.equal((await missing.resolveStart(ref)).status, "unknown");
+    await manual(missing, pink);
+    assert.deepEqual(await missing.listPendingStarts(), [ref]);
+    await lateRefusal(missing, ref);
+    await manual(missing, plugins);
+    assert.ok((await missing.plugins()).sources["creator-build"].bundled);
+
+    // Conversely a bundled original with stale Node settings needs the paired restore.
+    const bundled = await pendingEditor(missing);
+    await write({ ...original, pluginsDirectory: plugins, nodePath: moved });
+    await paired(await boot());
+    const restored = await boot();
+    await lateRefusal(restored, bundled);
+    assert.deepEqual(await restored.listPendingStarts(), []);
+
+    // An empty override is an IPC input. The Creator picker sends the current path.
+    await write({ ...original, pluginsDirectory: pink });
+    const prior = await pendingEditor(await boot());
+    await write({ ...original, pluginsDirectory: moved });
+    const sameDefault = await boot();
+    const effective = await manual(sameDefault, pink, "");
+    assert.equal(JSON.parse(await read()).nodePath, "");
+    assert.equal(effective.nodePath, original.nodePath);
+    assert.deepEqual(await (await boot()).getSettings(), await sameDefault.getSettings());
+    await lateRefusal(sameDefault, prior);
+
+    const legacyNode = join(temp, "legacy-node");
+    await cp(node, legacyNode);
+    await write({ ...original, pluginsDirectory: pink, nodePath: legacyNode });
+    const stale = await pendingEditor(await boot());
+    await write({ ...original, pluginsDirectory: moved, nodePath: legacyNode });
+    const otherDefault = await boot();
+    const unchanged = await read();
+    await assert.rejects(manual(otherDefault, pink, ""), /核对原请求/);
+    assert.equal(await read(), unchanged);
+
+    // A missing Node cannot be silently replaced by a different runtime.
+    const offline = join(temp, "node-offline");
+    await rename(legacyNode, offline);
+    const invalid = await boot();
+    const oldSettings = await read();
+    await assert.rejects(manual(invalid, pink), /Node.js/);
+    await assert.rejects(paired(invalid), /核对原请求/);
+    assert.equal(await read(), oldSettings);
+    assert.deepEqual(await invalid.listPendingStarts(), [stale]);
+    await rename(offline, legacyNode);
+    await manual(invalid, pink);
+    assert.equal((await invalid.getSettings()).nodePath, legacyNode);
+    await lateRefusal(invalid, stale);
+  });
   await write(original);
   const { request, preview, ref } = queuedTargetFixture();
-  const ledger = new StartLedger(join(data, "plugins"));
   await ledger.begin({ request, preview }, "1", external, output, true);
   const pending = await boot();
   const starts = await pending.listPendingStarts();

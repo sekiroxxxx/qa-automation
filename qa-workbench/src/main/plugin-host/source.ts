@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile, readdir, realpath } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
+import type { PluginSource } from "../../shared/automationHost.js";
 import {
   normalizePathKey,
   sortRelativePaths,
@@ -87,11 +88,10 @@ export async function pluginSource(
   root: string,
   entry: string,
   bundledDirectory?: string,
+  expected?: PluginSource,
 ) {
+  if (expected && entry !== expected.entry) throw new Error(changed);
   const codeDigest = await fingerprint(root, entry);
-  const prior = loaded.get(entry);
-  if (prior && prior.codeDigest !== codeDigest) throw new Error(changed);
-  loaded.set(entry, { root, codeDigest });
   const bundled =
     bundledDirectory &&
     (await realpath(bundledDirectory).catch(() => undefined));
@@ -102,9 +102,19 @@ export async function pluginSource(
       ? normBundled
       : normBundled + sep
     : "";
-  return {
+  const source = {
     entry,
     codeDigest,
     bundled: Boolean(bundledPrefix) && normRoot.startsWith(bundledPrefix),
   };
+  // A rejected recovery directory must neither be imported nor poison the
+  // process's cache when the original files are put back in place.
+  const prior = loaded.get(entry);
+  if (
+    (prior && prior.codeDigest !== codeDigest) ||
+    (expected && (codeDigest !== expected.codeDigest || source.bundled !== expected.bundled))
+  )
+    throw new Error(changed);
+  loaded.set(entry, { root, codeDigest });
+  return source;
 }

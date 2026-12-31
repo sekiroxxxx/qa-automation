@@ -153,7 +153,10 @@ export class PluginHost {
     storage?.data(dataDirectory, ids);
     storage?.output(outputDirectory, ids);
   }
-  async load(selection?: string | string[] | { pluginIds: string[] }) {
+  async load(selection?: string | string[] | {
+    pluginIds: string[];
+    expectedSources?: ReadonlyMap<string, PluginSource>;
+  }) {
     const byId = typeof selection === "object" && !Array.isArray(selection);
     const onlyDirectory = byId ? undefined : selection;
     // CLI selects the required packages together. Desktop discovery checks
@@ -224,6 +227,7 @@ export class PluginHost {
           root,
           file,
           this.options.bundledDirectory,
+          byId ? selection.expectedSources?.get(id) : undefined,
         );
         const module = await import(pathToFileURL(file).href);
         if (typeof module.createPlugin !== "function")
@@ -1286,28 +1290,86 @@ export class PluginHost {
       }
     }
   }
+  // After a restart there need not be a live task in this host. Check the
+  // proposed environment against every outstanding original confirmation
+  // before publishing preferences. Never attempt to settle or dispatch here.
+  private async checkRecoverySources(
+    refs: StartRef[],
+    createTarget?: () => Promise<PluginHost>,
+  ) {
+    if (!refs.length) return;
+    const blocked = new Error(
+      "有任务尚未收尾，请恢复原执行器和输出位置，核对原请求后再切换，不要重新发起",
+    );
+    if (!createTarget) throw blocked;
+    const target = await createTarget();
+    const { outputDirectory, nodePath, workbenchBuild, verifyBundledPlugins } =
+      target.options;
+    // A manual picker retains Node. Only a verified bundle can restore its own.
+    if (nodePath !== this.options.nodePath && !verifyBundledPlugins)
+      throw blocked;
+    const expectedSources = new Map<string, PluginSource>();
+    const pending = [];
+    for (const ref of refs) {
+      const saved = await this.ledger.read(ref);
+      const source = saved?.pluginSource;
+      if (
+        !saved?.snapshot ||
+        !source ||
+        source.entry !== saved.entry ||
+        !samePath(saved.output, outputDirectory) ||
+        (source.workbenchBuild !== undefined &&
+          source.workbenchBuild !== workbenchBuild)
+      )
+        throw blocked;
+      const previous = expectedSources.get(ref.pluginId);
+      if (previous && !isDeepStrictEqual(previous, source)) throw blocked;
+      expectedSources.set(ref.pluginId, source);
+      pending.push({ ref, pluginVersion: saved.pluginVersion });
+    }
+    // Check only pinned plugins. Their actual descriptors also cover shared
+    // dependencies that aren't part of the entry directory's fingerprint.
+    try {
+      const { plugins } = await target.load({
+        pluginIds: [...expectedSources.keys()],
+        expectedSources,
+      });
+      for (const { ref, pluginVersion } of pending) {
+        const plugin = plugins.find((p) => p.id === ref.pluginId);
+        if (
+          plugin?.version !== pluginVersion ||
+          !plugin.chains.some((chain) => chain.id === ref.chainId)
+        )
+          throw blocked;
+      }
+    } finally {
+      await target.shutdown();
+    }
+  }
   async changeSettings<T>(
     apply: () => Promise<T>,
     timing: "reload" | "restart" = "reload",
+    createTarget?: () => Promise<PluginHost>,
   ) {
     this.ready();
     this.closing = true;
     try {
+      // Freeze admission before scanning. A failed first write can leave
+      // the only cancellation receipt in memory.
       if (timing === "restart") {
-        // Freeze admission before scanning. A failed first write can leave
-        // the only cancellation receipt in memory.
         if (
           this.suites.busy ||
           this.pendingStarts ||
           this.operations ||
           this.active.size ||
-          [...this.cancellations.values()].some((entry) => !entry.rejection) ||
-          (await this.listPendingStarts()).length
+          [...this.cancellations.values()].some((entry) => !entry.rejection)
         )
           throw Error("有任务尚未收尾，请先核对原请求，不要重新发起");
-        await this.suites.assertCanRestart();
       }
+      const refs = await this.listPendingStarts();
+      if (timing === "restart") await this.suites.assertCanRestart();
       await this.assertCanChangeSettings();
+      await this.checkRecoverySources(refs, createTarget);
       const next = await apply();
       if (timing === "reload") await this.shutdown();
       else this.closing = false;

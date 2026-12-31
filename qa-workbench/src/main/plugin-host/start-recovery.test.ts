@@ -802,6 +802,42 @@ test("settings changes reject active admissions and prevent new dispatch during 
   assert.equal(quiet.f.count, 0);
 });
 
+test("settings recovery needs every pending source, even when the old plugin is unavailable", async (t) => {
+  const { host, preview, options, f } = await fixture(t);
+  f.lost = true;
+  for (const id of ["first", "second"]) {
+    const plan = await preview(id, id);
+    await assert.rejects(plan.start(), /reply lost/);
+  }
+  await host.shutdown();
+  const unavailable = new PluginHost({ ...options, pluginsDirectory: join(options.pluginsDirectory, "missing") });
+  assert.equal((await unavailable.load()).plugins.length, 0);
+  const refs = await unavailable.listPendingStarts();
+  assert.equal(refs.length, 2);
+  const dir = join(options.dataDirectory, ".starts-v1");
+  const file = join(dir, (await readdir(dir)).filter((n) => n.endsWith(".json"))[1]);
+  const original = JSON.parse(await readFile(file, "utf8"));
+  const attempt = (overrides = {}) => unavailable.changeSettings(
+    async () => "saved", "reload", async () => new PluginHost({ ...options, ...overrides }),
+  );
+  await assert.rejects(attempt({ outputDirectory: join(options.outputDirectory, "other") }), /核对原请求/);
+  for (const mismatch of [
+    { pluginSource: undefined },
+    { pluginSource: { ...original.pluginSource, workbenchBuild: "previous" } },
+    { pluginSource: { ...original.pluginSource, codeDigest: "0".repeat(64) } },
+    { pluginVersion: "other" },
+  ]) {
+    await writeFile(file, JSON.stringify({ ...original, ...mismatch }));
+    await assert.rejects(attempt(), /核对原请求/);
+    unavailable.ready();
+  }
+  await writeFile(file, JSON.stringify(original));
+  assert.equal(await attempt(), "saved");
+  assert.deepEqual(await unavailable.listPendingStarts(), refs);
+  assert.equal(f.count, 2);
+  assert.equal(f.lookups, undefined);
+});
+
 test("an invalid edit and a reused live preview number invalidate stale permits", async (t) => {
   const { host, api, preview, f } = await fixture(t);
   const old = await preview("old");

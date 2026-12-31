@@ -53,6 +53,21 @@ function summarizeTasks(value, count) {
     return { count, sha256: createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex') };
 }
 
+function queueSummary(tasks, native, failedId) {
+    const api = tasks.slice().sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    let records = native.records;
+    if (failedId) {
+        // Creator 3 can finish reporting progress after both sources report
+        // failure. Never strip fields from options, other tasks or linked tasks.
+        const stable = ({ progress, detailMessage, ...rest }) => rest;
+        const index = api.findIndex(task => String(task.id) === failedId);
+        if (index < 0 || !Object.hasOwn(records, failedId)) return;
+        api[index] = stable(api[index]);
+        records = { ...records, [failedId]: stable(records[failedId]) };
+    }
+    return { api: summarizeTasks(api, api.length), native: summarizeTasks(records, native.count) };
+}
+
 // Schema constraints and field names are retained. Values that can come from
 // the project's saved configuration are never written to an observation.
 function publicSchema(node, sensitive = false) {
@@ -105,11 +120,29 @@ async function observeBuilder({ host, onStage, guardInteraction, builder, view, 
         } else if (!error.stopObservation || !baseline) report.tasks.readInterrupted = true;
         throw error;
     }
+    function sameScope(current) {
+        const identical = isDeepStrictEqual(baseline.summary, current.summary);
+        if (!failure || prepared) return identical;
+        if (!current.idle) return false;
+        const { id, summary, input } = failure;
+        if (identical && !Object.keys(input.expected).some(key => key.startsWith('packages.'))) return true;
+        if (!identical && !isDeepStrictEqual(summary, queueSummary(current.tasks, current.native, id))) return false;
+        // taskOptionsMap is outside both queue digests. Even an identical
+        // queue cannot replace a selected field previously read from it.
+        const api = current.tasks.find(task => String(task.id) === id);
+        const fields = new Set();
+        const receipt = build.receipt(current.native.taskRecords[id], api, input, false, true, fields);
+        return receipt.id === id && receipt.state === 'failed' && receipt.parametersMatch === true &&
+            failure.snapshotFields.every(key => fields.has(key));
+    }
     function assertUnchanged(current) {
-        if (!isDeepStrictEqual(baseline.summary, current.summary)) {
+        if (!sameScope(current)) {
             report.tasks.scopeChanged = true;
             throw new Error('OBSERVATION_TASKS_CHANGED');
         }
+        // A subsequent submission compares retained history against the
+        // latest verified snapshot, not an earlier progress update.
+        if (failure) baseline = current;
     }
     // A profile can be observed between truncate and write. Retry only reads
     // of native evidence, never a configuration change, journal call or click.
@@ -148,10 +181,8 @@ async function observeBuilder({ host, onStage, guardInteraction, builder, view, 
         const { tasks } = queue;
         const native = await readEvidence(() => readNative(tasks.length, { allowActive }), 'history').catch(failedRead);
         if (!allowActive && native.idle === false) failedRead(new Error('OBSERVATION_NATIVE_TASK_STATE_UNSAFE'));
-        return { tasks, native, idle: idle && native.idle !== false, taskIds: tasks.map(task => String(task.id)), summary: {
-            api: summarizeTasks(tasks.slice().sort((a, b) => String(a.id).localeCompare(String(b.id))), tasks.length),
-            native: summarizeTasks(native.records, native.count),
-        } };
+        return { tasks, native, idle: idle && native.idle !== false, taskIds: tasks.map(task => String(task.id)),
+            summary: queueSummary(tasks, native) };
     };
     // Guard the actual action, including cleanup, after any asynchronous
     // preflight. A lost permission is final for this observation.
@@ -168,7 +199,7 @@ async function observeBuilder({ host, onStage, guardInteraction, builder, view, 
             throw Object.assign(new Error('RUN_STOP_REQUESTED'), { code: 'RUN_STOP_REQUESTED', stopObservation: !build });
     }
     const schemas = new Map();
-    let baseline, prepared, resolved, observedPrimary, lastResolvedIndex = -1;
+    let baseline, prepared, resolved, observedPrimary, failure, lastResolvedIndex = -1;
     const completed = [];
     const observedIds = new Set();
     const newTasks = records => Object.keys(records).filter(id => !Object.prototype.hasOwnProperty.call(baseline.native.taskRecords, id));
@@ -211,7 +242,9 @@ async function observeBuilder({ host, onStage, guardInteraction, builder, view, 
         const tasksById = new Map(current.tasks.map(row => [String(row.id), row]));
         if (tasksById.size !== current.tasks.length) throw new Error('BUILD_TASK_QUERY_INVALID');
         const terminal = build.isNativeSettled || terminalBuild;
-        const receipts = records.map((record, index) => build.receipt(record, tasksById.get(record.id), prepared, index > 0, lastRead));
+        const snapshotFields = new Set();
+        const receipts = records.map((record, index) => build.receipt(record, tasksById.get(record.id), prepared,
+            index > 0, lastRead, index === 0 ? snapshotFields : undefined));
         const allTerminal = receipts.every(task => task.state !== 'running');
         const settled = allTerminal && current.idle;
         // A linked build can legitimately outlive its primary. Compare the two
@@ -228,13 +261,23 @@ async function observeBuilder({ host, onStage, guardInteraction, builder, view, 
             if (build.expectsLinked?.(records[0]) && records.length !== 2) throw new Error('BUILD_TASK_LINK_UNVERIFIED');
         }
         const [task, ...linkedTasks] = receipts;
-        return { task, linkedTasks, settled, reconciling };
+        return { task, linkedTasks, settled, reconciling, snapshotFields };
     }
     async function followBuild(taskId) {
         const current = await readTasks({ allowActive: true });
-        const { task, linkedTasks, settled, reconciling } = await readEvidence(last => checkBuild(current, taskId, last), 'task');
+        const { task, linkedTasks, settled, reconciling, snapshotFields } = await readEvidence(last => checkBuild(current, taskId, last), 'task');
         if (settled) {
             completed.push(task.id, ...linkedTasks.map(row => row.id));
+            failure = undefined;
+            if (identity.adapter === 'creator3' && task.state === 'failed' &&
+                task.id === prepared.confirmedId && task.parametersMatch === true &&
+                ['failure', 'failed'].includes(task.nativeState) && ['failure', 'failed'].includes(task.apiState)) {
+                const summary = queueSummary(current.tasks, current.native, task.id);
+                if (summary) {
+                    failure = { id: task.id, input: prepared, summary, snapshotFields: [...snapshotFields] };
+                    (report.tasks.failedReceipts ||= []).push({ id: task.id, observed: current.summary, scope: summary });
+                }
+            }
             baseline = current;
             prepared = undefined;
         }
@@ -403,6 +446,7 @@ async function observeBuilder({ host, onStage, guardInteraction, builder, view, 
                 const receipt = { caseId: prepared.caseId, platformId: prepared.platformId, id: primary.id,
                     linkedTaskIds: linked.map(task => task.id), parametersMatch: primary.parametersMatch };
                 if (await run.onReceipt?.(receipt) === false) throw new Error('BUILD_RECEIPT_UNCONFIRMED');
+                if (primary.parametersMatch === true) prepared.confirmedId = primary.id;
                 return;
             }
             if (prepared && method === 'follow-build') return followBuild(args[0]);
@@ -484,7 +528,7 @@ async function observeBuilder({ host, onStage, guardInteraction, builder, view, 
                 if (build) {
                     report.tasks.newNativeIds = [...completed, ...(prepared ? newTasks(current.native.taskRecords) : [])];
                     if (prepared) assertBuildScope(current);
-                    if (!prepared && (!current.idle || !isDeepStrictEqual(baseline.summary, current.summary)
+                    if (!prepared && (!current.idle || !sameScope(current)
                         || !isDeepStrictEqual(completed, report.execution?.cases.filter(row => row.submission?.status === 'submitted')
                             .flatMap(row => caseTasks(row).map(task => task.id)) || []))) throw new Error('BUILD_TASK_FINAL_AUDIT_FAILED');
                 } else if (!report.tasks.unchanged) report.status = 'failed';
@@ -511,8 +555,9 @@ async function observeBuilder({ host, onStage, guardInteraction, builder, view, 
             const current = await readTasks({ allowActive: true, queue });
             if (!prepared) {
                 const ids = rows.filter(row => row.submission?.status === 'submitted').flatMap(row => caseTasks(row).map(task => task.id));
-                return current.idle && isDeepStrictEqual(ids, completed) && isDeepStrictEqual(current.summary, baseline.summary)
+                return current.idle && isDeepStrictEqual(ids, completed) && sameScope(current)
                     && rows.every(row => row.submission?.status !== 'unknown' &&
+                        (row.submission?.status !== 'submitted' || row.submission.receipt?.id === row.task?.id) &&
                         (row.outcome !== 'unknown' || (row.submission?.receipt?.id === row.task?.id &&
                             completed.includes(row.task?.id) && caseTasks(row).every(task => ['success', 'failed'].includes(task.state)))));
             }

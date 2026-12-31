@@ -74,7 +74,7 @@ function createBuildSession(projectPath, builder, creatorVersion) {
             return { outputPath, platformId, runtimePlatformId: await runtimePlatformId(builder, platformId), expected,
                 ...(Object.keys(packageOwners).length && { packageOwners }) };
         },
-        receipt(native, apiTask, prepared, linked = false, lastRead = false) {
+        receipt(native, apiTask, prepared, linked = false, lastRead = false, snapshotFields) {
             if (linked) prepared = { platformId: 'openpaas', expected: {} };
             const options = native.options;
             if (native.type !== 'build' || native.stage !== 'build'
@@ -109,6 +109,7 @@ function createBuildSession(projectPath, builder, creatorVersion) {
                         const field = fields.join('.');
                         let stored = readFieldValue(snapshot, field);
                         if (stored === undefined && isSharedProvider(owner)) stored = readLegacyOpenPaasTimeout(snapshot, field);
+                        if (stored !== undefined) snapshotFields?.add(key);
                         if (value !== undefined && stored !== undefined && !isDeepStrictEqual(value, stored)) {
                             // Keep the conflicting value as evidence, whichever source supplied it.
                             if (isDeepStrictEqual(value, expected)) value = stored;

@@ -66,7 +66,9 @@ export class SettingsStore {
   async read(): Promise<WorkbenchSettings> {
     return this.effective(await this.stored());
   }
-  private effective(stored: z.infer<typeof storedSchema>): WorkbenchSettings {
+  // Reading, validating and preflighting a save must agree on the paths.
+  // An empty Node override is persisted as such, but uses this host's default.
+  effective(stored: z.infer<typeof storedSchema>): WorkbenchSettings {
     const defaults = this.defaultValues();
     const pluginsDirectory = stored.pluginsDirectory
       ? resolve(stored.pluginsDirectory)
@@ -112,17 +114,20 @@ export class SettingsStore {
         !isAbsolutePath(input.pluginsDirectory)
       )
         throw new Error("请选择完整的本机目录路径");
-      if (!(await stat(input.pluginsDirectory)).isDirectory())
+      const { pluginsDirectory, outputDirectory, nodePath } = this.effective(input);
+      if (!(await stat(pluginsDirectory)).isDirectory())
         throw new Error("插件位置不是目录");
-      if (
-        input.nodePath &&
-        (!isAbsolutePath(input.nodePath) ||
-          !(await stat(input.nodePath)).isFile())
-      )
-        throw new Error("请选择 Node.js 程序的完整路径");
+      if (nodePath) {
+        if (!isAbsolutePath(input.nodePath || nodePath))
+          throw new Error("请选择 Node.js 程序的完整路径");
+        const node = await stat(nodePath).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+        });
+        if (!node?.isFile())
+          throw new Error("Node.js 程序不可用，未修改设置。请先恢复原程序：" + nodePath);
+      }
       const stored = await this.stored(),
         previous = await this.read();
-      const outputDirectory = resolve(input.outputDirectory);
       this.storage?.userData(this.dataPath);
       this.storage?.output(outputDirectory);
       try {
@@ -138,7 +143,7 @@ export class SettingsStore {
         json({
           ...stored,
           ...input,
-          pluginsDirectory: resolve(input.pluginsDirectory),
+          pluginsDirectory,
           outputDirectory,
           outputDirectories: distinctDirectories([
             ...previous.outputDirectories,

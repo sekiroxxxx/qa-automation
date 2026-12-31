@@ -93,10 +93,10 @@ async function boot() {
   } catch (e) {
     settingsError = e instanceof Error ? e.message : String(e);
   }
-  const createHost = async () =>
+  const createHost = async (selected = preferences) =>
     new PluginHost({
-      ...preferences,
-      ...(await runtime.hostOptions(preferences)),
+      ...selected,
+      ...(await runtime.hostOptions(selected)),
       dataDirectory: join(store.root, "plugins"),
     });
   let host = await createHost();
@@ -245,7 +245,11 @@ async function boot() {
       } catch (error) {
         throw Error("随包环境核验失败，请恢复完整配套目录。" + String(error));
       }
-      await host.changeSettings(() => settings.saveEnvironment(preferences, target), "restart");
+      await host.changeSettings(
+        () => settings.saveEnvironment(preferences, target),
+        "restart",
+        () => createHost({ ...preferences, ...target }),
+      );
       restartRequired = true;
     }),
   );
@@ -253,7 +257,11 @@ async function boot() {
     mutations.run(async () => {
       if (restartRequired) throw Error("随包环境已保存，请先退出并重新打开工作台");
       const input = settingsInputSchema.parse(value);
-      preferences = await host.changeSettings(() => settings.save(input));
+      preferences = await host.changeSettings(
+        () => settings.save(input),
+        "reload",
+        () => createHost(settings.effective({ ...preferences, ...input })),
+      );
       settingsError = "";
       host = await createHost();
       await host.load();
