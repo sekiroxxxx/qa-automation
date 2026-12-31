@@ -656,6 +656,7 @@ export async function runConfigurationStepsFromStartup(
         await publish().catch(() => {}); // Keep recovery running; the publisher retains diagnostics.
       },
       session,
+      verifyTaskSource: connection.verifyTaskSource,
       verifySource: loaded.verifySource,
       evidenceKind: "runtime",
       preflight: executionPreflight,

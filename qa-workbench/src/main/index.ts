@@ -10,7 +10,7 @@ import {
 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { copyFile, mkdir, readFile, stat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -223,12 +223,35 @@ async function boot() {
   invoke("openTaskDirectory", (ref) =>
     openDirectory(host.runDirectory(taskRefSchema.parse(ref))),
   );
-  invoke("getSettings", async () => {
+  let restartRequired = false;
+  const environmentSettings = () => {
     if (settingsError) throw new Error(settingsError);
-    return preferences;
-  });
+    return {
+      ...preferences,
+      ...(runtime.bundledEnvironment && { bundledEnvironment: runtime.bundledEnvironment }),
+      ...(restartRequired && { restartRequired }),
+    };
+  };
+  invoke("getSettings", async () => environmentSettings());
+  invoke("useBundledEnvironment", (confirmation) =>
+    mutations.run(async () => {
+      const current = environmentSettings();
+      const target = runtime.bundledEnvironment;
+      if (!target) throw Error("此工作台未提供可核验的随包环境");
+      if (restartRequired || !isDeepStrictEqual(confirmation, { confirmed: true, settings: current }))
+        throw Error("请重新核对当前和随包路径后确认");
+      try {
+        await runtime.verifyEnvironment();
+      } catch (error) {
+        throw Error("随包环境核验失败，请恢复完整配套目录。" + String(error));
+      }
+      await host.changeSettings(() => settings.saveEnvironment(preferences, target), "restart");
+      restartRequired = true;
+    }),
+  );
   invoke("saveSettings", (value) =>
     mutations.run(async () => {
+      if (restartRequired) throw Error("随包环境已保存，请先退出并重新打开工作台");
       const input = settingsInputSchema.parse(value);
       preferences = await host.changeSettings(() => settings.save(input));
       settingsError = "";

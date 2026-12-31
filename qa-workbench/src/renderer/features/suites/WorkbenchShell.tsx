@@ -1,6 +1,8 @@
 import { useEffect, useState, type ReactNode } from "react";
 import type { PluginCatalog } from "../../../shared/bridge";
 import { DialogTaskAction } from "../../components/Dialog";
+import { ExecutionEnvironment, OpenEnvironment } from "../../components/ExecutionEnvironment";
+import { hasHostAccess } from "../../browserBridge";
 import { readStoredDraft, writeStoredDraft } from "../../draftStore";
 import { StudioIcon } from "../automation/StudioIcon";
 import { SuiteDesk } from "./SuiteDesk";
@@ -36,6 +38,8 @@ export function WorkbenchShell({
   library: Library;
 }) {
   const [page, go] = useState<Page>("creator");
+  const [environment, showEnvironment] = useState(false);
+  const openEnvironment = hasHostAccess ? () => showEnvironment(true) : undefined;
   const [origin, from] = useState<Scope>("suite");
   const [plugins, setPlugins] = useState<PluginCatalog>();
   const [revision, reload] = useState(0);
@@ -161,8 +165,20 @@ export function WorkbenchShell({
                 {title}
               </button>
             ))}
+            {openEnvironment && (
+              <button onClick={openEnvironment} aria-haspopup="dialog">
+                <StudioIcon name="environment" />
+                执行环境
+              </button>
+            )}
           </nav>
         </header>
+        {environment && (
+          <ExecutionEnvironment
+            onClose={() => showEnvironment(false)}
+            watching={!!runs.watching || runs.busy}
+          />
+        )}
         {runs.watching && (
           <div className="ps-live">
             <button
@@ -204,7 +220,9 @@ export function WorkbenchShell({
           </div>
         )}
         <div className="ps-creator" hidden={page !== "creator"}>
-          {children}
+          <OpenEnvironment.Provider value={openEnvironment}>
+            {children}
+          </OpenEnvironment.Provider>
         </div>
         {page === "history" && (
           <SuiteHistory

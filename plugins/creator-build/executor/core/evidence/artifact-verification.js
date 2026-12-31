@@ -25,13 +25,13 @@ function supportsWebDesktopMd5(version, platformId) {
 }
 
 function webDesktopMd5Scope({ templateBefore, templateAfter, debugAdmission, debugTerminal }) {
-    const debugConfirmed = typeof debugTerminal === 'boolean' && debugAdmission === debugTerminal;
-    if (debugConfirmed && debugTerminal) return { applicable: false, reason: '本任务的原生入队与终态均为调试构建' };
+    if (typeof debugTerminal !== 'boolean' || debugAdmission !== debugTerminal)
+        return { reason: '缺少一致的本任务调试模式证据' };
+    if (debugTerminal) return { applicable: false, reason: '本任务的原生入队与终态均为调试构建' };
     if (templateBefore === templateAfter && ['index.ejs', 'index.html'].includes(templateAfter))
         return { applicable: false, reason: '提交前和终态均存在项目替换入口 build-templates/web-desktop/' + templateAfter };
     if (templateBefore !== 'default' || templateAfter !== 'default')
         return { reason: '无法确认提交前后均使用默认 Web Desktop 模板' };
-    if (!debugConfirmed) return { reason: '缺少一致的本任务调试模式证据' };
     return { applicable: true };
 }
 
@@ -105,13 +105,73 @@ function verificationFor(version, { platform: { platformId }, steps }) {
     return { checks, ...(uncovered.length && { uncovered }) };
 }
 
+// Inside <!-- <script> ... the first </script> only leaves the double
+// escaped state. Never expose its following text to the title scanner.
+function afterScript(html, start) {
+    const markers = /<!--|-->|<\/?script(?=[\t\n\f\r />])/gi;
+    markers.lastIndex = start;
+    let escaped = false, doubleEscaped = false;
+    for (let marker; (marker = markers.exec(html));) {
+        const value = marker[0].toLowerCase();
+        if (value === '<!--') escaped = true;
+        else if (value === '-->') escaped = doubleEscaped = false;
+        else if (value === '<script') doubleEscaped = escaped;
+        else if (doubleEscaped) doubleEscaped = false;
+        else {
+            const close = /[\t\n\f\r ]*>/y;
+            close.lastIndex = markers.lastIndex;
+            if (close.test(html)) return close.lastIndex;
+            throw new Error('无法核实 HTML 标题所在的脚本边界');
+        }
+    }
+    return html.length;
+}
+
 function htmlTitle(html) {
-    const source = html.replace(/<!--[\s\S]*?-->|<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
-    const matches = [...source.matchAll(/<title\b[^>]*>([^<]*)<\/title\s*>/gi)];
-    if (matches.length !== 1) throw new Error('HTML 标题数量为 ' + matches.length);
-    const entities = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
-    return matches[0][1].trim().replace(/&(amp|lt|gt|quot|apos|#\d+|#x[\da-fA-F]+);/g, (_, key) =>
-        entities[key] ?? String.fromCodePoint(Number(key.slice(1).replace(/^x/, '0x'))));
+    // Only document titles count. Skip quoted attributes and raw text as
+    // units so markup inside them cannot open or close a template.
+    const tags = /<!--[\s\S]*?(?:-->|$)|<(\/?)([a-z][^\s/>]*)(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>/gi;
+    const titles = [], containers = [];
+    for (let token; (token = tags.exec(html));) {
+        if (!token[2]) continue;
+        const tag = token[2].toLowerCase();
+        if (['template', 'svg', 'math'].includes(tag)) {
+            if (token[1]) {
+                if (containers.at(-1) === tag) containers.pop();
+            } else {
+                // In <svg attr=value/> the slash belongs to the unquoted value.
+                const selfClosing = token[0].endsWith('/>') && !/=\s*[^\s"'>]*\/>$/.test(token[0]);
+                if (tag === 'template' || !selfClosing) containers.push(tag);
+            }
+            continue;
+        }
+        if (token[1]) continue;
+        if (tag === 'plaintext') break;
+        if (tag === 'script') {
+            tags.lastIndex = afterScript(html, tags.lastIndex);
+            continue;
+        }
+        if (!['title', 'textarea', 'style', 'noscript', 'iframe', 'noembed', 'noframes', 'xmp'].includes(tag)) continue;
+        const end = new RegExp('</' + tag + '\\s*>', 'ig');
+        end.lastIndex = tags.lastIndex;
+        const close = end.exec(html);
+        if (!close) break;
+        if (tag === 'title' && !containers.length) titles.push(html.slice(tags.lastIndex, close.index));
+        tags.lastIndex = end.lastIndex;
+    }
+    if (titles.length !== 1) throw new Error('HTML 标题数量为 ' + titles.length);
+    // Decode once: &amp;copy; denotes literal &copy;. Do not mistake an
+    // unsupported character reference for proof of a literal project name.
+    const entities = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", copy: '©' };
+    return titles[0].trim().replace(/&([a-z][a-z0-9]+|#\d+|#x[\da-f]+)(;?)/gi, (_, key, semicolon) => {
+        if (semicolon && Object.hasOwn(entities, key)) return entities[key];
+        if (semicolon && key.startsWith('#')) {
+            const point = Number(key.slice(1).replace(/^x/i, '0x'));
+            if (point > 0 && point <= 0x10ffff && !(point >= 0x80 && point <= 0x9f) &&
+                !(point >= 0xd800 && point <= 0xdfff)) return String.fromCodePoint(point);
+        }
+        throw new Error('无法核实 HTML 标题中的字符引用');
+    });
 }
 
 function gradleValue(text, key) {

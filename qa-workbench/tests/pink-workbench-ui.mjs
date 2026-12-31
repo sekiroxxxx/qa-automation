@@ -1835,6 +1835,138 @@ test(
   },
 );
 
+test(
+  "PinK build references · apply and revise in both workspaces",
+  { timeout: 30000 },
+  async (t) => {
+    const { p, click, button, visible, upload, download } =
+      await bindingFixture(t);
+    const { collection, options } = (await load("pink-web-only")).steps[0];
+    collection.title = "引用回显";
+    const { members } = collection.groups[0];
+    const ref = (key, value) => ({
+      instanceId: key,
+      caseId: "field." + key,
+      caseRevision: members[0].caseRevision,
+      parameters: { value },
+    });
+    members.push(
+      ref("buildPath", { $material: "buildOutput" }),
+      ref("startScene", { $scene: "primary" }),
+      ref("scenes", [
+        { $scene: "secondary" },
+        "plain",
+        { $material: "sceneInput" },
+      ]),
+      ref("name", "buildOutput"),
+    );
+    const field = (key) =>
+      p.locator(".ps-field").filter({ has: p.getByText(key, { exact: true }) });
+    const library = () =>
+      p.getByRole("button", { name: /^稳定用例库/ }).click();
+    const file = (n) => button("导出单条用例 引用回显 修订 " + n);
+    const applyFirst = async () => {
+      await p
+        .locator("dialog .ps-library-item")
+        .filter({ has: file(1) })
+        .locator(".ps-open")
+        .click();
+      await click("应用到当前步骤");
+      await p.getByRole("checkbox", { name: "只看已选" }).check();
+    };
+    const read = async (name) => {
+      await field("buildPath").scrollIntoViewIfNeeded();
+      await historyView(p, name);
+      const material = field("buildPath").getByRole("textbox");
+      const scene = field("startScene").getByRole("textbox");
+      assert.deepEqual(
+        [await material.inputValue(), await scene.inputValue()],
+        ["buildOutput", "primary"],
+      );
+      assert.match(
+        await field("buildPath").innerText(),
+        /材料引用.*\$material/,
+      );
+      assert.match(await field("startScene").innerText(), /场景引用.*\$scene/);
+      await field("startScene").scrollIntoViewIfNeeded();
+      await historyView(p, name + "-scene");
+      const list = field("scenes").getByRole("textbox");
+      assert.deepEqual(
+        await list.evaluateAll((nodes) => nodes.map((n) => n.value)),
+        ["secondary", "plain", "sceneInput"],
+      );
+      assert.equal(
+        await field("name").getByRole("textbox").inputValue(),
+        "buildOutput",
+      );
+      assert.doesNotMatch(await field("name").innerText(), /引用/);
+    };
+    const values = (c) =>
+      Object.fromEntries(
+        c.groups[0].members.map((m) => [m.caseId, m.parameters.value]),
+      );
+    const revise = async (n, text) => {
+      await field("name").getByRole("textbox").fill(text);
+      await library();
+      await click("保存为修订 " + n);
+      await library();
+      const result = await download(file(n));
+      assert.deepEqual(result.options, options);
+      assert.deepEqual(values(result.collection), {
+        ...values(collection),
+        "field.name": text,
+      });
+      assert.deepEqual(
+        values((await download(file(1))).collection),
+        values(collection),
+      );
+      await click("关闭弹窗");
+      return result;
+    };
+    await click("PinK 构建");
+    await library();
+    await upload("导入单条用例", {
+      kind: "pink-stable-case",
+      schemaVersion: 1,
+      collection,
+      options,
+    });
+    await visible("已导入「引用回显」");
+    await applyFirst();
+    await read("references-standalone");
+    const independent = await revise(2, "独立配置");
+    await click("加入测试集合");
+    await library();
+    await applyFirst();
+    await p.setViewportSize({ width: 960, height: 680 });
+    await read("references-suite");
+    const combined = await revise(3, "组合配置");
+    const scene = field("startScene").getByRole("textbox");
+    await scene.fill("");
+    await scene.fill("secondary");
+    await click("PinK 构建");
+    const suite = async () => (await download(button("导出集合"))).steps[0];
+    assert.deepEqual(
+      values((await suite()).collection),
+      values(independent.collection),
+    );
+    await click("测试集合");
+    const edited = await suite();
+    assert.deepEqual(values(edited.collection), {
+      ...values(collection),
+      "field.name": "组合配置",
+      "field.startScene": { $scene: "secondary" },
+    });
+    assert.equal(edited.source.revision, 3);
+    assert.equal(await p.evaluate(() => window.starts.length), 0);
+    if (process.env.PINK_UI_PROOF)
+      await writeFile(
+        join(process.env.PINK_UI_PROOF, "reference-values.json"),
+        JSON.stringify({ collection, independent, combined, edited }, null, 2),
+      );
+  },
+);
+
 async function previewHistoryEditor(p) {
   const click = (name) => p.getByRole("button", { name, exact: true }).click();
   await click("PinK 编辑器");

@@ -14,3 +14,9 @@ export type WorkbenchSettings = SettingsInput & {
   outputDirectories: string[];
 };
 export type SettingsDirectory = "output" | "plugins" | "data";
+export type EnvironmentSettings = WorkbenchSettings & {
+  bundledEnvironment?: Pick<SettingsInput, "pluginsDirectory" | "nodePath"> & {
+    buildId: string;
+  };
+  restartRequired?: boolean;
+};

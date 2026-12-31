@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useContext, useState } from "react";
+import { OpenEnvironment } from "../../components/ExecutionEnvironment";
 import type { PluginSource } from "../../../shared/automationHost";
 import { hasHostAccess } from "../../browserBridge";
 import type { SavedCollection } from "../../../domain/automation/collections";
@@ -24,6 +25,7 @@ export function ExecutorRecovery({
   openTask: (ref: TaskRef) => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const openEnvironment = useContext(OpenEnvironment);
   const [error, setError] = useState("");
   const [path, setPath] = useState("");
   const library = saved.filter(
@@ -67,7 +69,7 @@ export function ExecutorRecovery({
       <h1>无法加载 Creator 测试执行器</h1>
       <p>
         {hasHostAccess
-          ? "补齐插件文件后，重新加载当前目录。若插件已移动，请选择新的执行器目录。"
+          ? "补齐文件后可重新加载。若旧 Node 失效，请查看执行环境，核对能否切回随包环境。"
           : "请使用桌面版或连接本机服务。"}
       </p>
       {errors.length > 0 && <p role="alert">{errors[0]}</p>}
@@ -84,6 +86,11 @@ export function ExecutorRecovery({
             <button disabled={busy} onClick={() => void reload(true)}>
               选择执行器目录
             </button>
+            {openEnvironment && (
+              <button disabled={busy} onClick={openEnvironment} aria-haspopup="dialog">
+                查看执行环境
+              </button>
+            )}
           </>
         ) : (
           <button className="primary" onClick={() => window.location.reload()}>

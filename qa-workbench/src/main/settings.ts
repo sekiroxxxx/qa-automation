@@ -1,12 +1,14 @@
 import { constants } from "node:fs";
 import { access, mkdir, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { atomicWrite, json, readJson, Serial } from "./files.js";
 import type { StorageChecks } from "./plugin-host/runtime.js";
 import { isAbsolutePath, normalizePathKey } from "../shared/platformPaths.js";
 import {
   settingsInputSchema,
+  type SettingsInput,
   type WorkbenchSettings,
 } from "../shared/settings.js";
 
@@ -62,8 +64,10 @@ export class SettingsStore {
     };
   }
   async read(): Promise<WorkbenchSettings> {
-    const stored = await this.stored(),
-      defaults = this.defaultValues();
+    return this.effective(await this.stored());
+  }
+  private effective(stored: z.infer<typeof storedSchema>): WorkbenchSettings {
+    const defaults = this.defaultValues();
     const pluginsDirectory = stored.pluginsDirectory
       ? resolve(stored.pluginsDirectory)
       : defaults.pluginsDirectory;
@@ -84,6 +88,21 @@ export class SettingsStore {
         outputDirectory,
       ]),
     };
+  }
+  // Keep the current session, output roots and unrelated preferences intact.
+  async saveEnvironment(
+    current: WorkbenchSettings,
+    target: Pick<SettingsInput, "pluginsDirectory" | "nodePath">,
+  ) {
+    return this.serial.run(async () => {
+      const stored = await this.stored();
+      if (!isDeepStrictEqual(current, this.effective(stored)))
+        throw Error("原设置已变化，请重启工作台后重新核对");
+      this.storage?.userData(this.dataPath);
+      this.storage?.output(current.outputDirectory);
+      const { pluginsDirectory, nodePath } = target;
+      await atomicWrite(this.file, json({ ...stored, pluginsDirectory, nodePath }));
+    });
   }
   async save(value: unknown): Promise<WorkbenchSettings> {
     return this.serial.run(async () => {

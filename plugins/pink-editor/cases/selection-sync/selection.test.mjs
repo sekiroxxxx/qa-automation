@@ -49,6 +49,10 @@ async function sample(t, scenario, parameters = {}) {
     async connect(input) {
       attachments++;
       assert.equal(input.attachOnly, true);
+      if (scenario === "attach-scene") {
+        data.find((n) => n._id === camera.id)._lpos.y = 27;
+        await writeFile(file, JSON.stringify(data));
+      }
       if (scenario === "attach-cancel") {
         abort.abort();
         const cause = abort.signal.reason;
@@ -59,6 +63,10 @@ async function sample(t, scenario, parameters = {}) {
     observe: openSceneSelection,
     panels: {
       async sample(nodeId) {
+        if (nodeId && !switched && scenario === "locate-meta-" + clicks.length) {
+          switched = true;
+          await writeFile(file + ".meta", (await readFile(file + ".meta", "utf8")) + "\n");
+        }
         if (scenario === "late-read" && clicks.length > readsAfterClick) {
           readsAfterClick++;
           t.mock.timers.tick(11000);
@@ -88,10 +96,31 @@ async function sample(t, scenario, parameters = {}) {
     },
   });
   const report = JSON.parse(await readFile(join(root, result.evidence[0].path), "utf8"));
-  if (scenario !== "stale-plan" && scenario !== "attach-cancel")
+  if (!["stale-plan", "attach-cancel", "attach-scene"].includes(scenario))
     assert.equal(report.initial?.nodeId, camera.id, report.error);
   return { result, report, clicks, finishes, attachments };
 }
+
+test("selection materials stay pinned through attachment, location and restoration", async (t) => {
+  for (const scenario of ["attach-scene", "locate-meta-0", "locate-meta-1", "locate-meta-2", "locate-meta-3"]) {
+    const { result, report, clicks, finishes } = await sample(t, scenario);
+    const sent = scenario === "attach-scene" ? 0 : Number(scenario.at(-1));
+    assert.deepEqual(clicks, [light.name, camera.name, light.name].slice(0, sent));
+    assert.equal(report.materialMismatch.phase, scenario === "attach-scene" ? "initial" :
+      sent === 3 ? "restore" : "step-" + (sent + 1));
+    assert.notDeepEqual(report.materialMismatch.actual, report.plan.hashes);
+    assert.equal(result.checks.find(c => c.id === "files-unchanged").actual, false);
+    assert.equal(result.status, sent ? "unknown" : "blocked");
+    assert.deepEqual(finishes, [!sent]);
+    assert.equal(result.handoff.released, !sent);
+    assert.equal(result.handoff.pending, !!sent);
+    if (!sent) assert.match(result.reason, /重新预览/);
+  }
+  const clean = await sample(t, "unchanged");
+  assert.equal(clean.result.status, "passed");
+  assert.deepEqual(clean.clicks, [light.name, camera.name, light.name, camera.name]);
+  assert.deepEqual(clean.finishes, [true]);
+});
 
 test("only a wrong middle Y fails, without suppressing the final selection or recovery", async (t) => {
   const { result, report, clicks, finishes } = await sample(t, "negative", { middleExpectedY: 999 });

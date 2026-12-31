@@ -1248,13 +1248,31 @@ export class PluginHost {
       }
     }
   }
-  async changeSettings<T>(apply: () => Promise<T>) {
+  async changeSettings<T>(
+    apply: () => Promise<T>,
+    timing: "reload" | "restart" = "reload",
+  ) {
     this.ready();
     this.closing = true;
     try {
+      if (timing === "restart") {
+        // Freeze admission before scanning. A failed first write can leave
+        // the only cancellation receipt in memory.
+        if (
+          this.suites.busy ||
+          this.pendingStarts ||
+          this.operations ||
+          this.active.size ||
+          [...this.cancellations.values()].some((entry) => !entry.rejection) ||
+          (await this.listPendingStarts()).length
+        )
+          throw Error("有任务尚未收尾，请先核对原请求，不要重新发起");
+        await this.suites.assertCanRestart();
+      }
       await this.assertCanChangeSettings();
       const next = await apply();
-      await this.shutdown();
+      if (timing === "reload") await this.shutdown();
+      else this.closing = false;
       return next;
     } catch (error) {
       this.closing = false;
@@ -1592,7 +1610,7 @@ export class PluginHost {
       actions,
     };
   }
-  private async controllable(ref: TaskRef, raw?: unknown) {
+  private async controllable(ref: TaskRef, raw?: unknown, owner?: SuiteRunner) {
     this.ready();
     const key = ref.pluginId + ":" + ref.taskId;
     const snapshot = this.active.get(key);
@@ -1610,7 +1628,10 @@ export class PluginHost {
         throw new Error("操作使用了已失效的任务身份");
     }
     const detail = await this.detail(ref);
-    this.ready();
+    // Shutdown may have started during detail(). The same suite stop must
+    // still pass the live check here and the original permit check below.
+    if (!this.exiting || owner !== this.suites || !snapshot.request.suite)
+      this.ready();
     if (!detail.host?.canControl)
       throw new Error("当前执行状态未核实或已结束，不能操作");
     return detail;
@@ -1643,18 +1664,22 @@ export class PluginHost {
   }
   async stop(ref: TaskRef, control?: unknown, owner?: SuiteRunner) {
     ref = taskRefSchema.parse(ref);
-    const active = this.active.get(ref.pluginId + ":" + ref.taskId);
+    const key = ref.pluginId + ":" + ref.taskId;
+    const active = this.active.get(key);
     if (active?.request.suite && owner !== this.suites)
       throw Error("请通过整轮入口停止任务");
-    if (this.exiting && owner === this.suites && active?.request.suite) {
+    if (!this.exiting || !active?.request.suite)
+      await this.controllable(ref, control, owner);
+    if (active?.request.suite) {
       const permit = controlContextSchema.parse(control);
-      if (permit.hostId !== this.hostId || permit.requestId !== active.request.requestId ||
-          this.startedRequests.get(ref.pluginId + ":" + ref.taskId) !== permit.requestId)
-        throw Error("退出收尾凭据与当前任务不一致");
-      await this.plugin(ref.pluginId).stop(ref.taskId);
-      return;
+      if (
+        this.active.get(key) !== active ||
+        permit.hostId !== this.hostId ||
+        permit.requestId !== active.request.requestId ||
+        this.startedRequests.get(key) !== permit.requestId
+      )
+        throw Error("整轮停止凭据与当前任务不一致");
     }
-    await this.controllable(ref, control);
     this.operations++;
     try {
       await this.plugin(ref.pluginId).stop(ref.taskId);

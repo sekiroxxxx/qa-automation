@@ -143,7 +143,7 @@ export class SuiteRecords {
   async list() {
     return (await this.history()).rows;
   }
-  async history(): Promise<SuiteHistory> {
+  async history(onRun?: (run: SuiteRun) => void): Promise<SuiteHistory> {
     const entries = await readdir(this.root).catch(async (error) => {
       if (error.code !== "ENOENT") throw error;
       // A missing first-run directory is empty. A broken directory link isn't.
@@ -163,6 +163,7 @@ export class SuiteRecords {
         issues.push({ fileName, reason: historyReason(error) });
         continue;
       }
+      onRun?.(run);
       const {
         startedAt,
         finishedAt,

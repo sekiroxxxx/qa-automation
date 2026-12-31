@@ -14,6 +14,7 @@ import {
   type LoadedConfigurationSteps,
 } from "./configuration-steps-contract.js";
 import { CaseForm } from "./case-form.js";
+import { Builder } from "./builder.js";
 import { runConfigurationSteps } from "./configuration-steps.js";
 import { ExecutionContext, ConfigurationOperationError } from "./configuration-context.js";
 import { ConfigurationOperations, type ConfigurationPort } from "./configuration-operations.js";
@@ -1042,6 +1043,139 @@ test("pre-submit assertion failure restores without clicking; onFailure stop is 
     assert.equal(result.cases[1].outcome, policy === "continue" ? "passed" : "skipped");
     assert.equal(f.clicks(), policy === "continue" ? 1 : 0);
     assert.deepEqual(f.values, f.initial);
+  }
+});
+
+test("stop during build verification or hit testing vetoes the native click; after dispatch collect once", async () => {
+  for (const phase of ["verify", "hit", "sent"]) {
+    const f = fixture(), stop = new ExecutionStop(), doc = structuredClone(base);
+    doc.cases.push({ ...structuredClone(doc.cases[0]), caseId: "must-not-run" });
+    let mouseClicks = 0;
+    const builder: Builder = Object.assign(Object.create(Builder.prototype), {
+      signal: f.env.build.signal,
+      point: async () => ({ x: 1, y: 1 }),
+      page: {
+        locator: () => ({ boundingBox: async () => ({ x: 0, y: 0 }) }),
+        evaluate: async () => {
+          if (phase === "hit") stop.request("supervisor");
+          return true;
+        },
+        mouse: { click: async () => { mouseClicks++; } },
+      },
+    });
+    const click = f.env.build.click;
+    f.env.build.click = async (operations, verify, dispatch) => {
+      if (phase === "sent") return click(operations, verify, (at) => {
+        dispatch(at);
+        stop.request("supervisor"); // the task notification has not arrived yet
+      });
+      return builder.clickBuild(async () => {
+        if (phase === "verify") stop.request("supervisor");
+        await verify();
+      }, dispatch);
+    };
+    const result = await runConfigurationSteps(loaded(doc), { ...f.env, stopSignal: stop.signal });
+    assert.ok(stop.signal.aborted);
+    assert.equal(mouseClicks, 0);
+    assert.equal(result.buildSubmitted, phase === "sent");
+    assert.equal(result.cases[0].tasks?.[0].attempted, phase === "sent");
+    assert.equal(result.cases[0].tasks?.[0].collected, phase === "sent");
+    assert.equal(f.tasks.length, phase === "sent" ? 1 : 0);
+    assert.equal(result.cases[0].failure?.code, "interrupted");
+    assert.equal(result.cases[0].restoration, "passed");
+    assert.deepEqual(f.values, f.initial);
+    assert.equal(result.cases[1].outcome, "skipped");
+    assert.equal(stepsSettled(result), true);
+  }
+});
+
+test("a foreign queue entry stops input without replacing or dropping the accepted receipt", async () => {
+  for (const mode of ["clear", "foreign", "transient", "after-wait", "detached", "mismatch"]) {
+    const f = fixture(), doc = structuredClone(base), first = doc.cases[0];
+    first.steps = first.steps.filter(s => s.op !== "record");
+    first.finally = first.finally.filter(s => s.op !== "restore");
+    doc.cases.push({ ...structuredClone(first), caseId: "next" });
+    const click = f.env.build.click;
+    f.env.build.click = async (...args) => {
+      const at = await click(...args);
+      f.tasks.at(-1)!.state = "processing";
+      return at;
+    };
+    let polls = 0;
+    const addForeign = () => f.tasks.push({ ...f.tasks[0], id: "manual", platform: "android",
+      outputName: "other", state: mode === "transient" ? "success" : "processing" });
+    const result = await runConfigurationSteps(loaded(doc), {
+      ...f.env,
+      onProgress: async p => {
+        if (!p.buildSubmitted) return;
+        const task = p.cases[0].tasks?.[0];
+        if (!task?.collected) assert.notEqual(task?.state, "success");
+        if (!polls && mode === "detached") f.tasks[0] = { ...f.tasks[0], state: "success" };
+        if (mode === "after-wait" && task?.collected && f.tasks.length === 1) addForeign();
+      },
+      verifyTaskSource: async () => {
+        polls++;
+        if (mode === "detached") throw Error("workspace changed");
+        if (polls === 1 && (mode === "foreign" || mode === "transient")) addForeign();
+        if (mode === "transient" && polls === 1) return;
+        if (mode === "transient") f.tasks.pop();
+        const task = f.tasks.at(mode === "clear" ? -1 : 0)!;
+        if (mode === "mismatch") task.outputName = "other";
+        task.state = "success";
+      },
+    });
+    const row = result.cases[0], task = row.tasks![0];
+    const trusted = mode !== "detached" && mode !== "mismatch";
+    assert.equal(task.taskId, "task-1");
+    assert.equal(task.collected, trusted);
+    assert.equal(task.state, trusted ? "success" : "processing");
+    assert.equal(stepsSettled(result), trusted);
+    assert.equal(f.clicks(), mode === "clear" ? 2 : 1);
+    assert.deepEqual(result.cases.map(c => c.outcome),
+      mode === "clear" ? ["passed", "passed"] : ["stopped", "skipped"]);
+    if (mode !== "clear") assert.deepEqual(f.events.slice(f.events.indexOf("click")), ["click"]);
+    if (mode === "transient") assert.equal(polls, 2);
+  }
+});
+
+test("owned task collection survives lost input authority but not a changed source", async () => {
+  for (const mode of ["read-only", "identity", "observer", "receipt"]) {
+    const f = fixture(), doc = structuredClone(base), first = doc.cases[0];
+    first.steps = first.steps.filter((s) => s.op !== "record");
+    first.finally = first.finally.filter((s) => s.op !== "restore");
+    doc.cases.push({ ...structuredClone(first), caseId: "next" });
+    const click = f.env.build.click;
+    f.env.build.click = async (...args) => {
+      const at = await click(...args);
+      f.tasks[0].state = "processing";
+      f.env.session.verify = async () => {
+        throw new ConfigurationOperationError("context", "input blocked", "stop");
+      };
+      return at;
+    };
+    let polls = 0;
+    const result = await runConfigurationSteps(loaded(doc), {
+      ...f.env,
+      verifyTaskSource: async () => {
+        polls++;
+        if (mode === "identity") throw Error("window changed");
+        if (mode === "observer") f.env.build.source.assertHealthy = () => { throw Error("lost probe"); };
+        if (mode === "receipt") f.tasks[0].createdAt!++;
+        if (mode !== "read-only" || polls > 1) f.tasks[0].state = "success";
+      },
+    });
+    const receipt = result.cases[0].tasks![0];
+    assert.equal(receipt.taskId, "task-1");
+    assert.equal(receipt.collected, mode === "read-only");
+    assert.equal(stepsSettled(result), mode === "read-only");
+    assert.equal(f.clicks(), 1);
+    assert.equal(result.cases[1].outcome, "skipped");
+    if (mode === "read-only") {
+      assert.equal(polls, 2);
+      assert.equal(receipt.state, "success");
+      assert.equal(result.cases[0].steps.find(s => s.stepId === "finished")?.outcome, "passed");
+      assert.equal(result.cases[0].outcome, "stopped");
+    }
   }
 });
 

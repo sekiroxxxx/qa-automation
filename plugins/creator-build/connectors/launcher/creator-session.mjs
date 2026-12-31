@@ -390,9 +390,9 @@ export function creatorSession(host, owner, app, project, target, observer, temp
     get endpoint() { return state() === 'connected' ? connection.endpoint : undefined; },
     get browser() { return state() === 'connected' ? connection.browser : undefined; },
     get page() { return state() === 'connected' ? connection.page : undefined; },
-    loginPending() {
+    loginPending(detail) {
       assertCanControl();
-      return session.page.evaluate(visibleLoginPrompt);
+      return session.page.evaluate(visibleLoginPrompt, detail);
     },
     status: snapshot,
     connect({ timeoutMs, until = deadline(timeoutMs), signal } = {}) {

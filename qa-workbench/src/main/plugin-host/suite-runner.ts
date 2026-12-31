@@ -31,7 +31,11 @@ import {
   report,
 } from "./suite-record.js";
 
-type Live = { run: SuiteRun; done?: Promise<void>; stopSent?: boolean };
+type Live = {
+  run: SuiteRun;
+  done?: Promise<void>;
+  stopCurrent?: () => Promise<string | undefined>;
+};
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const now = () => new Date().toISOString();
 
@@ -280,24 +284,45 @@ export class SuiteRunner {
     });
   }
   async stop(runId: string, hostId: string) {
-    await this.queue.run(async () => {
-      const live = this.live;
-      if (
-        !live ||
-        live.run.plan.input.requestId !== runId ||
-        hostId !== this.host.hostId ||
-        live.run.finishedAt
-      )
-        throw Error("当前宿主无权停止这轮任务");
-      live.run.stopRequested = true;
-      await this.records.save(live.run);
-    });
+    const live = this.live;
+    if (
+      !live ||
+      live.run.plan.input.requestId !== runId ||
+      hostId !== this.host.hostId ||
+      live.run.finishedAt
+    )
+      throw Error("当前宿主无权停止这轮任务");
+    // Stop the admitted task now. Only the durable write belongs in the queue.
+    live.run.stopRequested = true;
+    const delivery = live.stopCurrent?.();
+    await this.queue.run(() => this.records.save(live.run));
+    const issue = await (delivery ?? live.stopCurrent?.());
+    if (issue) throw Error(issue);
   }
   list() {
     return this.records.list();
   }
   history() {
     return this.records.history();
+  }
+  async assertCanRestart() {
+    if (this.failedWrite) throw Error("整轮终报未保存，请先核对原请求");
+    // Only this host can lose live handoff state. Don't grant authority to
+    // historical reports or treat missing artifacts as pending operations.
+    await this.records.history((run) => {
+      if (
+        !run.finishedAt ||
+        (run.plan.confirmation.hostId === this.host.hostId &&
+          run.steps.some(
+            ({ taskRef, handoff }) =>
+              taskRef &&
+              (!handoff?.released ||
+                handoff.pending ||
+                handoff.restoration === "unknown"),
+          ))
+      )
+        throw Error("请先核对原请求并确认现场收尾：" + run.plan.input.requestId);
+    });
   }
   async detail(id: string) {
     const run =
@@ -365,7 +390,10 @@ export class SuiteRunner {
           await this.records.save(run);
           return true;
         });
-        if (!dispatch) break;
+        if (!dispatch || run.stopRequested || this.closing) {
+          row.state = "waiting";
+          break;
+        }
         try {
           const safe = await this.perform(live, step, row);
           if (!safe) hold = row.stepId + " 未确认可安全继续使用该现场";
@@ -419,26 +447,37 @@ export class SuiteRunner {
       }
       taskId = original.taskId;
     }
-    row.taskRef = { pluginId, taskId };
+    const ref = { pluginId, taskId };
+    row.taskRef = ref;
     row.state = "running";
-    await this.queue
-      .run(() => this.records.save(live.run))
-      .catch((error) => {
-        live.run.error = "任务引用保存失败：" + message(error);
-        live.run.stopRequested = true;
-      });
-    for (;;) {
-      if (live.run.stopRequested && !live.stopSent) {
-        live.stopSent = true;
-        try {
-          await this.host.stop(row.taskRef, control, this);
-        } catch (error) {
+    // The original acknowledgement (including resolveStart) supplies the
+    // only task ID we may stop. Share one delivery even during shutdown.
+    let stopping: Promise<string | undefined> | undefined;
+    live.stopCurrent = () =>
+      (stopping ??= this.host.stop(ref, control, this).then(
+        () => undefined,
+        (error) => {
           row.reason = "停止请求未确认：" + message(error);
-        }
+          return row.reason;
+        },
+      ));
+    try {
+      if (live.run.stopRequested) void live.stopCurrent();
+      await this.queue
+        .run(() => this.records.save(live.run))
+        .catch((error) => {
+          live.run.error = "任务引用保存失败：" + message(error);
+          live.run.stopRequested = true;
+          void live.stopCurrent?.();
+        });
+      for (;;) {
+        const detail = await this.host.detail(ref);
+        if (!detail.host?.canControl) break;
+        await delay(200);
       }
-      const detail = await this.host.detail(row.taskRef);
-      if (!detail.host?.canControl) break;
-      await delay(200);
+    } finally {
+      delete live.stopCurrent;
+      await stopping;
     }
     const checked = await checkStep(this.host, step, row, false);
     row.state = checked.verified ? "finished" : "unknown";
@@ -470,6 +509,7 @@ export class SuiteRunner {
     const active = await this.queue.run(async () => {
       if (this.live && !this.live.run.finishedAt) {
         this.live.run.stopRequested = true;
+        void this.live.stopCurrent?.();
         await this.records.save(this.live.run).catch((error) => {
           this.live!.run.error = "停止意图写入失败：" + message(error);
         });

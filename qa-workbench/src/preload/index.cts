@@ -36,6 +36,7 @@ const bridge: DesktopBridge = {
   openTaskDirectory: (ref) => call("openTaskDirectory", ref),
   importRecord: (record) => call("importRecord", record),
   getSettings: () => call("getSettings"),
+  useBundledEnvironment: (confirmation) => call("useBundledEnvironment", confirmation),
   saveSettings: (value) => call("saveSettings", value),
   openSettingsDirectory: (kind) => call("openSettingsDirectory", kind),
   exportBackup: () => call("exportBackup"),
