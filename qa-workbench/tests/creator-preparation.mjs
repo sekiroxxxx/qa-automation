@@ -2,6 +2,8 @@
 // Android tool readback, and diagnostic summarization. No SSR HTML scraping.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { caseTargetFixture } from "../../contracts/automation/tests/fixtures/case-targets.mjs";
 import {
   preparationFixture,
@@ -14,8 +16,10 @@ const { loadBuildSelection } =
   await import("../src/renderer/features/automation/buildStudioModel.ts");
 const { queryAndroidTools, retirePreparation } =
   await import("../src/renderer/features/automation/buildReferences.ts");
-const { toolApplicationReply } =
+const { ToolReadback, toolApplicationReply } =
   await import("../src/renderer/features/automation/BuildMaterials.tsx");
+const { BuildFieldTable } =
+  await import("../src/renderer/features/automation/BuildStudioPanels.tsx");
 const { buildDraftProgress } =
   await import("../src/renderer/features/automation/BuildProgress.tsx");
 const { versionPreparation, versionPreparationLabel } =
@@ -34,6 +38,34 @@ const {
 } = await import("../src/domain/automation/targetDrafts.ts");
 const { singleSlot } = await import("../src/domain/automation/stableCases.ts");
 hooks.deregister();
+
+const draw = (component, props) =>
+  renderToStaticMarkup(createElement(component, props));
+
+test("C2/C3: BuildFieldTable labels builder-required fields without writing member.parameters", () => {
+  const { request } = caseTargetFixture();
+  const definition = request.targetDefinitions[0].definitions[0];
+  const member = request.collection.groups[0].members[0];
+  const field = "packages.android.packageName";
+  definition.parameters.properties[field] = {
+    type: "string",
+    title: "应用 ID",
+    builderRequired: true,
+    pattern: "^[a-z.]+$",
+  };
+  const table = () =>
+    draw(BuildFieldTable, {
+      definition,
+      member,
+      term: "",
+      only: false,
+      updateParam: () => {},
+    });
+  assert.match(table(), /工程必填/);
+  assert.equal(Object.hasOwn(member.parameters, field), false);
+  member.parameters[field] = "bad-id";
+  assert.match(table(), /格式不符合/);
+});
 
 test("C1: replacing or appending a saved selection activates explicit scope and drops unrelated defaults", () => {
   const { request, task } = caseTargetFixture();
@@ -129,6 +161,14 @@ test("S1/S2: Android query and release resolve the exact preparation, reject sta
     },
   };
   const result = await queryAndroidTools(bridge, use);
+  const readbackHtml = draw(ToolReadback, {
+    result,
+    label: "本次查询",
+  });
+  assert.match(readbackHtml, /\/sdk/);
+  assert.match(readbackHtml, /\/alt/);
+  assert.match(readbackHtml, /写入待确认/);
+  assert.doesNotMatch(readbackHtml, /unconfirmed/);
   assert.deepEqual(result.items, [
     {
       values: {

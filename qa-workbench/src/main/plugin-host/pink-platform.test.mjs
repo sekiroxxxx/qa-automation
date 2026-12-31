@@ -1,7 +1,7 @@
 // Opt-in: build the PinK plugin and host first. Only the offline planner runs.
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { recordSchema } from "@qa/automation-contracts";
@@ -74,14 +74,26 @@ test("PinK offline plans survive host confirmation, projection and offline recon
   const originalHome = process.env.HOME;
   process.env.USERPROFILE = root;
   process.env.HOME = root;
-  t.after(() =>
-    rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }),
-  );
-  t.after(() => {
-    if (originalUserProfile === undefined) delete process.env.USERPROFILE;
-    else process.env.USERPROFILE = originalUserProfile;
-    if (originalHome === undefined) delete process.env.HOME;
-    else process.env.HOME = originalHome;
+  assert.equal(homedir(), root);
+  let host;
+  t.after(async () => {
+    try {
+      await host?.shutdown();
+    } finally {
+      try {
+        await rm(root, {
+          recursive: true,
+          force: true,
+          maxRetries: 5,
+          retryDelay: 100,
+        });
+      } finally {
+        if (originalUserProfile === undefined) delete process.env.USERPROFILE;
+        else process.env.USERPROFILE = originalUserProfile;
+        if (originalHome === undefined) delete process.env.HOME;
+        else process.env.HOME = originalHome;
+      }
+    }
   });
   const options = {
     dataDirectory: join(root, "data"),
@@ -112,8 +124,7 @@ test("PinK offline plans survive host confirmation, projection and offline recon
     JSON.stringify({ pinkVersion: "fixture", commit: "fixture" }),
   );
   await writeFile(join(root, "project/package.json"), "{}");
-  const host = new PluginHost(options);
-  t.after(() => host.shutdown());
+  host = new PluginHost(options);
   const { plugins, errors } = await host.load();
   assert.deepEqual(errors, []);
   const [plugin] = plugins;

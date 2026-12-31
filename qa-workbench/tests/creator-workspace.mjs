@@ -256,7 +256,7 @@ test("stable library, recovery and history hide personal and foreign rows while 
   };
   const library = draw(CreatorStudio, {
     parts: {
-      shell: { creatorWorkflow: true, page: "library", tab: "edit" },
+      shell: { creatorWorkflow: true, page: "library", tab: "edit", draft: {} },
       studioDirectory: { page: "library" },
       studioLibrary: {
         saved,
@@ -295,20 +295,78 @@ test("stable library, recovery and history hide personal and foreign rows while 
     collectionId: "same",
     title: "外部记录",
   };
+  const foreignSaved = [
+    {
+      ...stable,
+      collection: {
+        ...collection,
+        pluginId: "pink-build",
+        chainId: "build",
+        id: "same",
+      },
+    },
+    {
+      ...stable,
+      collection: { ...collection, pluginId, chainId: "connect", id: "same" },
+    },
+  ];
+  const localStable = { ...stable, collection: { ...collection, id: "same" } };
   for (const scope of [
     { pluginId: "pink-build", chainId: "build" },
     { pluginId, chainId: "connect" },
   ]) {
+    const emptyScoped = draw(RunHistory, {
+      ...scope,
+      saved: [localStable],
+      tasks: [foreignOther],
+      historyId: "same",
+      tasksLoading: false,
+    });
+    assert.match(emptyScoped, /当前范围还没有运行记录/);
+    assert.doesNotMatch(emptyScoped, /正在读取/);
     const own = { ...foreignOther, ...scope, title: "本业务记录" };
     const scopedHistory = draw(RunHistory, {
       ...scope,
-      saved: [stable],
+      saved: [localStable],
       tasks: [foreignOther, own],
       historyId: "same",
+      tasksLoading: false,
     });
     assert.match(scopedHistory, /本业务记录/);
     assert.doesNotMatch(scopedHistory, /外部记录/);
   }
+  const foreignOnlyCreator = draw(RunHistory, {
+    pluginId,
+    chainId,
+    saved: foreignSaved,
+    tasks: [{ ...task, pluginId, chainId }],
+    historyId: "same",
+    tasksLoading: false,
+  });
+  assert.match(foreignOnlyCreator, /还没有运行记录/);
+  assert.doesNotMatch(foreignOnlyCreator, /正在读取/);
+  assert.match(
+    draw(RunHistory, {
+      pluginId,
+      chainId,
+      saved: [localStable],
+      tasks: [],
+      historyId: "same",
+      tasksLoading: true,
+    }),
+    /正在读取/,
+  );
+  assert.match(
+    draw(RunHistory, {
+      pluginId,
+      chainId,
+      saved: [localStable],
+      tasks: [{ ...task, pluginId, chainId }],
+      historyId: "same",
+      tasksLoading: false,
+    }),
+    /正在读取/,
+  );
   const snapshot = draw(CollectionSnapshot, { collection, definitions: [] });
   assert.match(snapshot, /compress/);
   assert.doesNotMatch(snapshot, /<button|<input/);

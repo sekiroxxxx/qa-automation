@@ -523,7 +523,19 @@ async function checkLayout() {
     const dev = join(tmp, "src", "app");
     await mkdir(dev, { recursive: true });
     assert.equal(workbenchRuntime(dev).storage, undefined);
-    assert.equal(workbenchRuntime(app, root).storage, undefined);
+    const integrated = workbenchRuntime(app, root);
+    assert.ok(integrated.storage);
+    assert.throws(() => integrated.storage.userData(root), /QA_DATA_DIR/);
+    assert.throws(() => integrated.storage.output(root), /测试输出目录/);
+    const legacy = join(tmp, "legacy", "app");
+    await mkdir(legacy, { recursive: true });
+    await writeFile(
+      join(legacy, "build-info.json"),
+      JSON.stringify({ buildId: "trial" }),
+    );
+    const legacyRuntime = workbenchRuntime(legacy, join(tmp, "legacy"));
+    assert.equal(legacyRuntime.storage, undefined);
+    assert.equal(legacyRuntime.verifySelection, undefined);
     const recover = () => {
       const report = JSON.parse(runCli(data, ["--recover", runId], 1).stdout);
       assert.equal(report.canRepeat, false);

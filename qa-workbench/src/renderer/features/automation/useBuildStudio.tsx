@@ -1545,12 +1545,6 @@ export function useBuildStudio({
     fetchCases();
   }
   const term = query.trim().toLowerCase();
-  const fieldTerm =
-    platform?.title.toLowerCase().includes(term) ||
-    platform?.id.toLowerCase().includes(term) ||
-    active?.title.toLowerCase().includes(term)
-      ? ""
-      : term;
   const platformDefs = (id: string) =>
     dynamicCases
       ? defs.filter((d) => (scopeOf(d) ?? d.id) === id)
@@ -2305,34 +2299,12 @@ export function useBuildStudio({
       bucket,
       platform,
     },
-    // In the original field and group panels, "creator" means that the
-    // executor supplies definitions with revisions, independent of launch UI.
-    legacyFields: {
-      creatorWorkflow,
-      only,
-      platform,
-      active,
-      setOnly,
-      localUnits,
-      selectUnit,
-      open,
-      units,
-      add,
-      move,
-      creator: dynamicCases,
-      platformDef,
-      fieldTerm,
-      updateParam,
-      platformDefs,
-      matches,
-      writeMembers,
-      plugin,
-      chain,
-      version,
-      fetchCases,
-    },
     studioInspector: {
-      receiptHost: creatorBuild && chain.setupActions?.some(a => a.id === "queryPreparation") ? hostId : undefined,
+      receiptHost:
+        creatorBuild &&
+        chain.setupActions?.some((a) => a.id === "queryPreparation")
+          ? hostId
+          : undefined,
       showInspector,
       creatorWorkflow,
       dashboardVersion,

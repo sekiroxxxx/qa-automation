@@ -265,9 +265,27 @@ test(
     }
     const good = await run("positive", {});
     assert.equal(good.detail.task.outcome, "passed");
-    assert.equal(connections, 1);
-    assert.deepEqual(releases, [true]);
-    assert.deepEqual(clicks, [light, camera, light, camera]);
+    const negative = await run("negative", { middleExpectedY: 999 });
+    assert.equal(negative.detail.task.outcome, "failed");
+    assert.deepEqual(
+      negative.report.checks
+        .filter((c) => c.status === "failed")
+        .map((c) => [c.id, c.expected, c.actual]),
+      [["step-2.position-y", 999, 10]],
+    );
+    assert.equal(negative.report.checks[5].status, "passed");
+    assert.equal(connections, 2);
+    assert.deepEqual(releases, [true, true]);
+    assert.deepEqual(clicks, [
+      light,
+      camera,
+      light,
+      camera,
+      light,
+      camera,
+      light,
+      camera,
+    ]);
     assert.deepEqual(await api.listPendingStarts(), []);
     preventAttach = true;
     await run("attach-blocked", {});
@@ -280,7 +298,7 @@ test(
       true,
     );
 
-    // Confirm offline reader reports archive write failure without loading plugins.
+    // No plugin is loaded on replay. Modify only disposable copies of this run.
     const reader = new PluginHost(options);
     t.after(() => reader.shutdown());
     const failure = await reader.detail(unsaved.ref);
@@ -288,6 +306,93 @@ test(
     assert.match(failure.archive.reason, /归档写入失败/);
     assert.equal(failure.host.archiveVerified, false);
     assert.equal(failure.task.outcome, "unknown");
+    const failedDir = reader.runDirectory(negative.ref);
+    const failedProof = join(failedDir, "selection/result.json");
+    const failedPath = join(failedDir, "record.json");
+    const failedOriginal = await readFile(failedPath, "utf8");
+    assert.equal(
+      (await reader.detail(negative.ref)).host.archiveVerified,
+      true,
+    );
+    for (const change of [
+      (checks) => checks.splice(0),
+      (checks) => checks.splice(3, 1),
+      (checks) => checks.splice(5, 1),
+      (checks) => checks.pop(),
+      (checks) => (checks[3].expected = 888),
+      (checks) => (checks[3].actual = 20),
+      (checks) => (checks[3].status = "passed"),
+    ]) {
+      const copy = JSON.parse(failedOriginal);
+      change(copy.task.items[0].checks);
+      await writeFile(failedPath, JSON.stringify(copy));
+      const partial = await reader.detail(negative.ref);
+      assert.equal(partial.host.archiveVerified, false, String(change));
+      assert.equal(partial.task.outcome, "failed");
+      assert.equal(partial.record.task.outcome, "failed");
+    }
+    await writeFile(failedPath, failedOriginal);
+    await writeFile(failedProof, "{}");
+    for (const deleted of [false, true]) {
+      if (deleted) await rm(failedProof);
+      const damaged = await reader.detail(negative.ref);
+      assert.equal(damaged.host.archiveVerified, false);
+      assert.equal(damaged.record.task.outcome, "failed");
+      assert.equal(damaged.task.outcome, "failed");
+      assert.match(damaged.task.errors.join(" "), /证据无法核实/);
+    }
+    assert.equal(await readFile(failedPath, "utf8"), failedOriginal);
+    const { ref } = good;
+    const dir = join(options.outputDirectory, pluginId, ref.taskId);
+    const file = join(dir, "record.json");
+    const original = await readFile(file, "utf8");
+    assert.equal((await reader.detail(ref)).task.outcome, "passed");
+    await assert.rejects(reader.stop(ref));
+    for (const change of [
+      (checks) => checks.pop(),
+      (checks) => checks.push(checks[0]),
+      (checks) => (checks[0].id = "other"),
+      (checks) => delete checks[1].actual,
+      (checks) => (checks[3].expected = 999),
+      (checks) => (checks[3].actual = 999),
+      (checks) => (checks[8].actual = false),
+      (_, item) => (item.evidence = []),
+      (_, item) => (item.nativeTasks = [{ id: "fake", state: "success" }]),
+      (_, item) => (item.platformId = "fake"),
+      (_, item) => (item.instanceId = "unknown"),
+      (_, item, r) => r.preview.expectedItems[0].verification.checks.pop(),
+    ]) {
+      const r = JSON.parse(original),
+        item = r.task.items[0];
+      change(item.checks, item, r);
+      await writeFile(file, JSON.stringify(r));
+      assert.equal(
+        (await reader.detail(ref)).task.outcome,
+        "unknown",
+        String(change),
+      );
+    }
+    const detached = new PluginHost({
+      ...options,
+      dataDirectory: join(root, "empty"),
+    });
+    t.after(() => detached.shutdown());
+    const unusable = JSON.parse(original);
+    unusable.preview.canStart = false;
+    await writeFile(file, JSON.stringify(unusable));
+    assert.equal((await detached.detail(ref)).host.archiveVerified, false);
+    await writeFile(file, original);
+    assert.equal((await reader.detail(ref)).task.outcome, "passed");
+    await rm(join(dir, "selection/result.json"));
+    const missing = await reader.detail(ref);
+    assert.equal(missing.record.task.outcome, "passed");
+    assert.equal(missing.task.outcome, "unknown");
+    assert.equal(await readFile(file, "utf8"), original);
+    assert.equal(
+      (await reader.list("archive")).tasks.find((v) => v.id === ref.taskId)
+        .outcome,
+      "unknown",
+    );
     // Same module path in a disposable installation. Changes after the first
     // import must not acquire the identity of the previously loaded version.
     const layout = join(root, "layout");

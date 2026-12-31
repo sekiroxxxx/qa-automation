@@ -76,11 +76,16 @@ test(
       project,
       { recursive: true },
     );
+    let projectJunction = true;
     try {
       await symlink(project, projectPath, "junction");
     } catch (error) {
       if (error?.code !== "EPERM") throw error;
+      projectJunction = false;
       projectPath = project;
+      t.diagnostic(
+        "junction symlink returned EPERM; falling back to real project path and skipping junction normalization assertions",
+      );
     }
     // Non-launchable local fixture with a real Mac bundle layout.
     const mac = process.platform === "darwin";
@@ -300,6 +305,22 @@ test(
           s.request.target.executable === executable &&
           s.request.target.projectPath === project,
       ),
+    );
+    await t.test(
+      "project junction path canonicalization",
+      {
+        skip:
+          !projectJunction &&
+          "symlink(junction) returned EPERM; cannot test alias normalization",
+      },
+      () => {
+        assert.notEqual(projectPath, project);
+        assert.equal(draft.environment.projectPath, projectPath);
+        assert.equal(preview.input.environment.projectPath, project);
+        assert.ok(
+          preview.steps.every((s) => s.request.target.projectPath === project),
+        );
+      },
     );
     const portable = join(temp, "export.json");
     await writeFile(portable, JSON.stringify(preview.input.suite));
