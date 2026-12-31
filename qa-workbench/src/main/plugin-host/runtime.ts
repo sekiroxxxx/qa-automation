@@ -1,4 +1,11 @@
-import { constants, existsSync, readFileSync, realpathSync } from "node:fs";
+import {
+  constants,
+  existsSync,
+  lstatSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+} from "node:fs";
 import { access, realpath } from "node:fs/promises";
 import {
   basename,
@@ -17,7 +24,7 @@ import type { SettingsInput } from "../../shared/settings.js";
 import { readJson } from "../files.js";
 
 // Resolve the existing prefix even before a new output directory is created.
-function destination(path: string): string {
+function destination(path: string, links = new Set<string>()): string {
   try {
     return realpathSync.native(path);
   } catch (error) {
@@ -26,17 +33,31 @@ function destination(path: string): string {
       path === dirname(path)
     )
       throw error;
-    return join(destination(dirname(path)), basename(path));
+    const parent = destination(dirname(path), links);
+    const candidate = join(parent, basename(path));
+    // ENOENT can also mean an existing link whose target isn't there yet.
+    // Resolve relative links from their physical parent, including nested ones.
+    if (!lstatSync(candidate, { throwIfNoEntry: false })?.isSymbolicLink())
+      return candidate;
+    if (links.has(candidate)) throw Error("目录链接循环：" + path);
+    links.add(candidate);
+    const target = readlinkSync(candidate);
+    // Keep ".." after a link for realpath to resolve in filesystem order.
+    return destination(isAbsolute(target) ? target : parent + sep + target, links);
   }
 }
 
-function storageChecks(root: string, installed: string[]) {
+function storageChecks(root: string, installed: string[], integrated: boolean) {
+  const installation = destination(root);
   const inputs = ["app", "plugins", "runtime"].map((name) =>
     destination(join(root, name)),
   );
+  // Only the loose runtime supports a separate data folder beside its inputs.
+  if (integrated) inputs.push(installation);
   function check(path: string, label: string) {
     const actual = destination(resolve(path));
     if (
+      samePath(installation, actual) ||
       inputs.some((dir) => {
         const rel = relative(dir, actual);
         return rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
@@ -62,6 +83,14 @@ function storageChecks(root: string, installed: string[]) {
       for (const id of ids) {
         check(join(dir, id), label);
         check(join(dir, id, "starts"), label);
+        if (id === "creator-build") {
+          for (const name of [
+            "creator-lifecycle",
+            ".creator-starts",
+            "project-creations",
+          ])
+            check(join(dir, id, name), label);
+        }
         check(join(dir, ".confirmed-scopes", id), label);
       }
     },
@@ -114,12 +143,11 @@ export function workbenchRuntime(appPath: string, packagedRoot?: string) {
   const installed = z
     .array(z.object({ id: z.string() }))
     .safeParse(build?.bundledPlugins).data;
+  const integrated = build?.deliveryKind === "integrated";
   const staged =
-    build?.deliveryKind === "integrated" ||
-    build?.applicationSha256 !== undefined ||
-    hasRuntimeLayout(appPath);
+    integrated || build?.applicationSha256 !== undefined || hasRuntimeLayout(appPath);
   const storage = staged
-    ? storageChecks(root, installed?.map((p) => p.id) ?? [])
+    ? storageChecks(root, installed?.map((p) => p.id) ?? [], integrated)
     : undefined;
   const workbenchBuild = staged || packagedRoot ? build?.buildId : undefined;
 

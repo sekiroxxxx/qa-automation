@@ -424,22 +424,45 @@ export class CreatorSessions {
         }
     }
 
+    // disconnect() detaches CDP before refreshing processState. Only that
+    // last probe changes running to unknown. Never infer that the PID exited.
+    #detachedAfterRead(session, before, error) {
+        if (before?.processState !== 'running' || !Number.isSafeInteger(before.pid) || before.pid <= 0 ||
+            error.session !== session || this.registry.usageId(session) || this.protected(session)) return;
+        const after = session.status();
+        if (after.pid === before.pid && after.state === 'disconnected' && after.processState === 'unknown')
+            return after;
+    }
+
     async checkOwnedTargets(targets, { identityOnly = false } = {}) {
         const keys = new Set(targets.map(installationKey));
-        const owned = new Set([...this.retainedVersions.values()]
-            .filter(entry => keys.has(entry.installationKey)).map(entry => entry.session));
-        if (this.session && !this.protected(this.session) && (!targets.length || keys.has(this.key))) owned.add(this.session);
-        for (const session of owned) {
-            const initial = session.status().state;
+        const owned = new Map([...this.retainedVersions.values()]
+            .filter(entry => keys.has(entry.installationKey)).map(entry => [entry.session, entry.readOnlyHandoff]));
+        if (this.session && !this.protected(this.session) && (!targets.length || keys.has(this.key))) owned.set(this.session, false);
+        for (const [session, readOnlyHandoff] of owned) {
+            const { state: initial, processState } = session.status();
             if (['closed', 'handed-off'].includes(initial)) {
                 this.forgetHandle(session, initial === 'handed-off');
                 continue;
             }
             if (this.shutdownRetries.has(session)) throw new Error('上次退出未完成，请先核对原窗口');
+            // A parked handle may have lost only the final process reading.
+            // Until it is known, there is no connection to open or clean up.
+            if (initial === 'disconnected' && processState === 'unknown' && session.checkProcess && !this.protected(session)) {
+                this.changed(session);
+                const current = await session.checkProcess();
+                if (current === 'closed' && session.status().state === 'closed') {
+                    this.forgetHandle(session);
+                    continue;
+                }
+                if (current !== 'running') throw new Error('请确认原 Creator 窗口及构建状态后重新预览');
+            }
+            let verified;
             try {
                 await session.connect({ timeoutMs: 8000 });
                 if (!identityOnly) await this.assertIdle(session);
                 await this.verifyRecoveredAudit(session);
+                if (readOnlyHandoff && initial === 'disconnected') verified = session.status();
             } catch (error) {
                 if (session.status().state !== 'closed') {
                     this.changed(session);
@@ -450,7 +473,13 @@ export class CreatorSessions {
                 // Invalidate the old preview even when detach itself succeeded.
                 if (!['closed', 'handed-off'].includes(session.status().state)) {
                     try { await session.disconnect(); }
-                    catch (error) { this.uncertain = error.message; throw error; }
+                    catch (error) {
+                        // Refuse this preview, but keep the parked handle for
+                        // another identity check if only the PID read failed.
+                        if (this.#detachedAfterRead(session, verified, error)) this.changed(session);
+                        else this.uncertain = error.message;
+                        throw error;
+                    }
                 }
                 const final = session.status().state;
                 if (['closed', 'handed-off'].includes(final)) this.forgetHandle(session, final === 'handed-off');
@@ -503,6 +532,7 @@ export class CreatorSessions {
     }
 
     useRetained(key, entry) {
+        entry.readOnlyHandoff = false;
         this.session = entry.session;
         this.key = entry.installationKey;
         this.retainedKey = key;
@@ -517,15 +547,15 @@ export class CreatorSessions {
 
     // A read failed without dispatching anything. Drop only this use. Keep
     // the verified handle for a fresh attempt, without a close or handoff.
-    async detachCurrent() {
+    async detachCurrent(readOnlyHandoff = false) {
         const owned = this.session;
         if (!owned) return;
-        const status = await this.release();
+        const status = await this.release(undefined, undefined, readOnlyHandoff);
         if (status?.state === 'closed') this.forgetHandle(owned);
         else {
             const key = this.retainedKey ?? this.key;
             this.retainedVersions.set(key, { ...this.retainedVersions.get(key),
-                installationKey: this.key, session: owned, dashboard: this.buildDashboard });
+                installationKey: this.key, session: owned, dashboard: this.buildDashboard, readOnlyHandoff });
             this.clearCurrent();
         }
         return status;
@@ -896,6 +926,8 @@ export class CreatorSessions {
                 else if (split || connectionOnly || this.lifecycle.current?.kind === 'cli') this.registry.attachLocal(owned, target);
                 else this.registry.access.connected(owned, target);
             } catch (error) {
+                // A refused local claim has not transferred Builder authority.
+                if (split && usage && this.registry.queryTaskTarget(usage)?.status === 'dispatching') throw error;
                 this.uncertain = error.message;
                 throw Object.assign(error, { session: owned, outcome: 'unknown' });
             }
@@ -1042,9 +1074,10 @@ export class CreatorSessions {
         }
     }
 
-    async release(uncertainReason, audit) {
+    async release(uncertainReason, audit, readOnlyHandoff = false) {
         const original = this.session;
         const usageId = this.registry.usageId(original);
+        const before = readOnlyHandoff && !usageId && original?.status();
         let pending = uncertainReason && this.protected(this.session);
         const previous = pending?.session === this.session ? pending?.audit : undefined;
         const changedScope = audit?.tasks?.scopeChanged || audit?.tasks?.unchanged === false;
@@ -1061,7 +1094,12 @@ export class CreatorSessions {
             }
             return await this.session?.disconnect();
         }
-        catch (error) { this.uncertain = error.message; throw error; }
+        catch (error) {
+            const detached = this.session === original && this.#detachedAfterRead(original, before, error);
+            if (detached) return detached;
+            this.uncertain = error.message;
+            throw error;
+        }
         finally { this.registry.releaseLocal(original, usageId); }
     }
 

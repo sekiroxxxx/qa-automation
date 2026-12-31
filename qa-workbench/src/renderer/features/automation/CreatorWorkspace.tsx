@@ -23,12 +23,24 @@ export type ReportOwner = {
 export type ReportLocation = ReportOwner & {
   targetItemId: string;
 };
+export type RetainedReport = ReportOwner & {
+  targetItemIds: string[];
+};
+export function reportWindowKey(owner: ReportOwner, targetItemId: string) {
+  return JSON.stringify([
+    owner.hostId,
+    owner.taskId,
+    owner.requestId,
+    targetItemId,
+  ]);
+}
 export const ReportNavigation = createContext<{
   restored?: boolean;
   returning?: ReportLocation;
   follow?: (owner: ReportOwner) => void;
-  remember?: (location: ReportLocation) => void;
-  forget?: (location: ReportLocation) => void;
+  remember?: (report: RetainedReport) => void;
+  ended?: ReadonlyMap<string, string>;
+  forget?: (key: string, status: string) => void;
   resume?: () => void;
 }>({});
 

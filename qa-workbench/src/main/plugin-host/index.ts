@@ -674,6 +674,16 @@ export class PluginHost {
         control,
         async (action) => {
           this.ready();
+          // Creator can publish project and lifecycle receipts outside a task.
+          // Keep cancellation, receipt queries and local reference release available.
+          if (
+            pluginId === "creator-build" &&
+            ![
+              "stopPreparation", "queryLifecycle", "queryOperation",
+              "queryPreparation", "resolvePreparation", "releaseSessionRef",
+            ].includes(action.actionId)
+          )
+            this.options.storage?.data(this.options.dataDirectory, [pluginId]);
           const result = setupActionResultSchema.parse(
             await plugin.setupAction!(action),
           );
@@ -933,18 +943,46 @@ export class PluginHost {
     if (this.attempted.has(requestKey))
       throw new Error("该请求已登记，请按原请求核对，不能重复启动");
     this.attempted.add(requestKey);
-    plugin.beginConfirmation?.({ ...ref });
+    // Even cancelling a Creator pin writes a receipt. Keep the host's
+    // reservation, but check the installation before pinning that permit.
+    const guarded = pluginId === "creator-build" && plugin.beginConfirmation && this.options.storage;
+    if (!guarded) plugin.beginConfirmation?.({ ...ref });
+    const source = this.sources.get(pluginId)!;
     let sourceFailure: string | undefined;
     try {
-      const source = this.sources.get(pluginId)!;
+      if (!request.suite) await this.options.verifyBundledPlugins?.([pluginId]);
+      await confirmSource(source.entry);
+      this.checkStorage([pluginId]);
+    } catch (error) {
+      sourceFailure = "执行器来源无法确认，未派发：" + String(error);
+    }
+    if (guarded) {
       try {
-        if (!request.suite) await this.options.verifyBundledPlugins?.([pluginId]);
-        await confirmSource(source.entry);
-        this.checkStorage([pluginId]);
+        // A source error may have occurred before checkStorage ran.
+        if (sourceFailure) guarded.data(this.options.dataDirectory, [pluginId]);
       } catch (error) {
-        sourceFailure = "执行器来源无法确认，未派发：" + String(error);
-        throw new IntentWriteError(sourceFailure);
+        // No pin, publication or dispatch. Fence the matching draft in memory
+        // before reporting a refusal. Never replace an existing start record.
+        const context = snapshot.context;
+        if (context && plugin.invalidateDraft) {
+          await plugin.invalidateDraft({ ...context, chainId: ref.chainId });
+          if (!(await this.ledger.read(ref)))
+            this.cancellations.set(digest(ref), {
+              plugin,
+              rejection: {
+                ...ref,
+                status: "not-accepted",
+                sealed: true,
+                reason: String(error),
+              },
+            });
+        }
+        throw error;
       }
+      plugin.beginConfirmation?.({ ...ref });
+    }
+    try {
+      if (sourceFailure) throw new IntentWriteError(sourceFailure);
       await this.ledger.begin(
         snapshot,
         descriptor.version,
@@ -1699,7 +1737,7 @@ export class PluginHost {
       )
     )
       throw new Error("已有同编号任务，未替换原记录");
-    this.options.storage?.output(dirname(directory), []);
+    this.options.storage?.output(dirname(dirname(directory)), [ref.pluginId]);
     await mkdir(dirname(directory), { recursive: true });
     try {
       // Reserve a new run directory; even an incomplete existing archive is owned elsewhere.

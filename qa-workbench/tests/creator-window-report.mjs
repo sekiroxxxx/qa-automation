@@ -1396,3 +1396,206 @@ test(
     assert.equal(calls[0][2].requestId, active.task.requestId);
   },
 );
+
+// Isolated renderer with the host's real session guard. The editor is a
+// receipt fixture, and each scenario gets a fresh host-side registration.
+test(
+  "Creator report · retained version navigation",
+  { timeout: 45000 },
+  async (t) => {
+    const dir = await temp(t),
+      hostId = randomUUID();
+    const access = new SessionAccess(hostId);
+    const descriptor = describe("offline");
+    const chain = descriptor.chains[0];
+    const actions = ["closeSession", "handoffSession"];
+    chain.supportsSessionRefs = true;
+    chain.setupActions.push(
+      ...["querySession", ...actions].map((id) => ({ id })),
+    );
+    const runs = [
+      "history",
+      "close",
+      "handoff",
+      "last",
+      "default",
+      "retry",
+    ].map((id) => sample(dir, id, hostId));
+    const [old, close, handoff, last, attention, retry] = runs;
+    const calls = [],
+      receipts = [];
+    for (const { task, host } of runs) {
+      task.title = task.id;
+      const rows = task.actualTarget.versionItems;
+      task.targetUses = rows.map(({ versionItemId: targetItemId }) => ({
+        targetItemId,
+        state: "released",
+        referenceId: randomUUID(),
+      }));
+      host.origin.targets = task.targetUses.map(({ targetItemId }) => ({
+        targetItemId,
+        bindingRev: 0,
+      }));
+      for (const row of rows) {
+        if (task.id === "last" && row.versionItemId === "B") continue;
+        Object.assign(row, {
+          cleanupState: "retained",
+          processState: "running",
+          sessionState: "disconnected",
+          sessionRef: {
+            sessionId: randomUUID(),
+            referenceId: randomUUID(),
+            observedAt: new Date().toISOString(),
+          },
+        });
+      }
+      // Automatic mode can give a safely retained version an unknown verdict.
+      if (task === attention.task) {
+        task.requestedTarget.buildMode = "automatic";
+        const b = rows.find((r) => r.versionItemId === "B");
+        b.status = b.outcome = task.outcome = "unknown";
+      }
+      if (task !== old.task)
+        access.observe(
+          task,
+          ["A", "B"],
+          task.targetUses.map((u) => ({ ...u, state: "registered" })),
+        );
+    }
+    let failNext = false;
+    const { page, open, current, button, windowInfo, nav, version, shot } =
+      await render(t, dir, runs, descriptor, async (plugin, req, ctx) => {
+        const { task } = runs.find((r) => r.task.requestId === ctx.requestId);
+        const row = task.actualTarget.versionItems.find(
+          (r) => r.sessionRef?.referenceId === req.input.referenceId,
+        );
+        calls.push([task.id, req.actionId, row.versionItemId]);
+        if (failNext && req.actionId === "querySession") {
+          failNext = false;
+          throw Error("临时查询失败");
+        }
+        return access.invoke(
+          plugin,
+          req,
+          ctx,
+          async ({ actionId, input }) => {
+            const values = {
+              targetItemId: input.targetItemId,
+              sessionRef: row.sessionRef,
+              state: "disconnected",
+              processState: "running",
+              status: "available",
+              control: "executor",
+              actions,
+            };
+            if (actionId !== "querySession") {
+              receipts.push([task.id, actionId, input.targetItemId]);
+              const closed = actionId === "closeSession";
+              Object.assign(values, {
+                requestId: input.requestId,
+                status: closed ? "closed" : "handed-off",
+                state: closed ? "closed" : "handed-off",
+                processState: closed ? "closed" : "running",
+                actions: [],
+              });
+            }
+            return { items: [{ title: "模拟回执", values }] };
+          },
+          true,
+        );
+      });
+    const seen = [];
+    const selected = async () => {
+      const label = await page
+        .locator('.build-version-list button[aria-pressed="true"]')
+        .innerText();
+      assert.match(label, /3\.8\.[78]/);
+      return label.includes("3.8.7") ? "B" : "A";
+    };
+    const compare = async (name) => {
+      await nav("运行记录");
+      const count = calls.length;
+      await page.locator(".run-row").filter({ hasText: "history" }).click();
+      await page.getByText(/历史回看 · 只读/).waitFor();
+      assert.equal(await button("查询现场").count(), 0);
+      assert.equal(calls.length, count);
+      const back = button("返回本轮报告");
+      await shot(name + "-history");
+      if (!(await back.count())) {
+        seen.push([name, null, false]);
+        return;
+      }
+      await back.click();
+      await windowInfo
+        .getByText(/未接入 Creator|未取得实时操作|窗口已关闭|已交给 QA/)
+        .waitFor();
+      seen.push([
+        name,
+        await selected(),
+        (await button("关闭此窗口").count()) === 1,
+      ]);
+      await windowInfo.scrollIntoViewIfNeeded();
+      await shot(name + "-returned");
+    };
+    await current(close, "A");
+    await button("关闭此窗口").click();
+    await windowInfo.getByText(/窗口已关闭/).waitFor();
+    await compare("close");
+    await current(handoff, "B");
+    await button("交给 QA").click();
+    await windowInfo.getByText(/已交给 QA/).waitFor();
+    await version("3.8.8");
+    await button("关闭此窗口").waitFor();
+    await version("3.8.7");
+    await compare("handoff");
+    await current(last, "A");
+    await button("关闭此窗口").click();
+    await windowInfo.getByText(/窗口已关闭/).waitFor();
+    await version("3.8.7");
+    await compare("last");
+    await current(attention);
+    await button("关闭此窗口").waitFor();
+    assert.equal(await selected(), "B");
+    await compare("default");
+    failNext = true;
+    await current(retry, "B");
+    await windowInfo.getByText(/临时查询失败/).waitFor();
+    await compare("retry");
+    const count = calls.length;
+    await open(retry, "B");
+    await windowInfo.getByText(/只读回看/).waitFor();
+    await nav("运行记录");
+    await page.locator(".run-row").first().waitFor();
+    assert.equal(await button("返回本轮报告").count(), 0);
+    assert.equal(calls.length, count);
+    if (proof)
+      await writeFile(
+        join(proof, "navigation.json"),
+        JSON.stringify({ seen, calls, receipts }, null, 2),
+      );
+    assert.deepEqual(seen, [
+      ["close", "B", true],
+      ["handoff", "A", true],
+      ["last", null, false],
+      ["default", "B", true],
+      ["retry", "B", true],
+    ]);
+    for (const [id, action, target] of receipts) {
+      const index = calls.findIndex(
+        ([task, op]) => task === id && op === action,
+      );
+      assert.ok(index >= 0);
+      assert.ok(
+        !calls
+          .slice(index + 1)
+          .some(([task, , item]) => task === id && item === target),
+        "An ended target was queried again",
+      );
+    }
+    assert.deepEqual(receipts, [
+      ["close", "closeSession", "A"],
+      ["handoff", "handoffSession", "B"],
+      ["last", "closeSession", "A"],
+    ]);
+  },
+);
