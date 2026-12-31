@@ -1,5 +1,6 @@
 // Generic queues remain a host capability. V4 exposes only Creator build.
 import assert from "node:assert/strict";
+import { test } from "node:test";
 import {
   mkdtemp,
   mkdir,
@@ -12,18 +13,22 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { PluginHost } from "../dist-electron/main/plugin-host/index.js";
 
-const root = await mkdtemp(join(tmpdir(), "qa-target-queue-"));
-const options = {
-  pluginsDirectory: join(root, "plugins"),
-  outputDirectory: join(root, "output"),
-  dataDirectory: join(root, "data"),
-  nodePath: process.execPath,
-};
-const pkgDir = join(options.pluginsDirectory, "sample");
-const pluginId = "sample-queue";
-const chainId = "verify";
-let host = new PluginHost(options);
-try {
+test("target queue handoff, stale action rejection, and archive replay after plugin removal", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "qa-target-queue-"));
+  const options = {
+    pluginsDirectory: join(root, "plugins"),
+    outputDirectory: join(root, "output"),
+    dataDirectory: join(root, "data"),
+    nodePath: process.execPath,
+  };
+  const pkgDir = join(options.pluginsDirectory, "sample");
+  const pluginId = "sample-queue";
+  const chainId = "verify";
+  let host = new PluginHost(options);
+  t.after(async () => {
+    await host.shutdown();
+    await rm(root, { recursive: true, force: true });
+  });
   await mkdir(pkgDir, { recursive: true });
   await writeFile(
     join(pkgDir, "qa-plugin.json"),
@@ -105,8 +110,4 @@ try {
   const archived = await host.detail(ref);
   assert.equal(archived.host.source, "archive");
   assert.ok(!archived.actions?.length);
-  console.log("队列交接、过期操作保护与移除插件后回看通过");
-} finally {
-  await host.shutdown();
-  await rm(root, { recursive: true, force: true });
-}
+});

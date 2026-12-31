@@ -426,7 +426,9 @@ test(
       await writeFile(path, contents + "\n");
       assert.match(
         (await reload()).errors.join(" "),
-        file.includes("/shared/") ? /执行器代码或用例目录已变化/ : /读取器或 PinK 连接器已变化/,
+        file.includes("/shared/")
+          ? /执行器代码或用例目录已变化/
+          : /读取器或 PinK 连接器已变化/,
       );
       await writeFile(path, contents);
     }

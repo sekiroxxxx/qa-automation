@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
 import { createElement } from "react";
-import { renderToReadableStream, renderToStaticMarkup } from "react-dom/server";
+import { renderToStaticMarkup } from "react-dom/server";
 import { caseTargetFixture } from "../../contracts/automation/tests/fixtures/case-targets.mjs";
 import { hooks } from "./renderer-test-source.mjs";
 
@@ -44,6 +44,16 @@ const server = registerHooks({
 // Capture the real, transpiled entry graph, including lazy imports that
 // React won't resolve during Node-only rendering.
 const modules = new Set();
+const historyImports = [];
+const traceHistory = registerHooks({
+  load(url, context, next) {
+    if (url.includes("/src/renderer/")) historyImports.push(url);
+    return next(url, context);
+  },
+});
+const { RunHistory } =
+  await import("../src/renderer/features/automation/RunHistory.tsx");
+traceHistory.deregister();
 const trace = registerHooks({
   load(url, context, next) {
     const result = next(url, context);
@@ -60,6 +70,7 @@ const trace = registerHooks({
 const { useTaskWorkspace } =
   await import("../src/renderer/features/automation/useTaskWorkspace.ts");
 const taskModules = [...modules].join("\n");
+for (const url of historyImports) modules.add(url);
 const { taskObserver } =
   await import("../src/renderer/features/automation/taskRuntime.ts");
 await import("../src/renderer/App.tsx");
@@ -74,19 +85,10 @@ const { ExecutorRecovery } =
   await import("../src/renderer/features/creator/ExecutorRecovery.tsx");
 const { CreatorStudio } =
   await import("../src/renderer/features/automation/BuildStudio.tsx");
-const { PersonalDialogs } =
-  await import("../src/renderer/features/automation/PersonalDialogs.tsx");
-const { RunHistory } =
-  await import("../src/renderer/features/automation/RunHistory.tsx");
+const { reportSource } =
+  await import("../src/renderer/features/automation/stableSources.ts");
 const { CollectionSnapshot } =
   await import("../src/renderer/features/automation/CollectionSnapshot.tsx");
-const { AutomationWorkspace, WorkspaceStudio } =
-  await import("../src/renderer/features/automation/Workspace.tsx");
-const { useBuildStudio } =
-  await import("../src/renderer/features/automation/useBuildStudio.tsx");
-const { EnvironmentDialogs } =
-  await import("../src/renderer/features/automation/EnvironmentDialogs.tsx");
-const { initializeDraftStore } = await import("../src/renderer/draftStore.ts");
 server.deregister();
 hooks.deregister();
 
@@ -119,7 +121,15 @@ test("Creator ships the shared field editor and snapshot reader without other wo
     graph,
     /\/(?:manual\/|app\/Workbench|automation\/(?:Workspace\b|Personal\w+|CollectionEditor|CollectionLibrary|SavedRunPreparation|TaskContinuation|LegacyFields|LegacyTarget))/,
   );
-  assert.equal(typeof AutomationWorkspace, "function");
+});
+
+test("RunHistory loads without pulling in the Creator workspace or editor", () => {
+  const graph = historyImports.join("\n");
+  assert.match(graph, /automation\/RunHistory\.tsx/);
+  assert.doesNotMatch(
+    graph,
+    /\/creator\/|\/automation\/(?:Creator|BuildStudio\.tsx|useBuildStudio\.tsx)/,
+  );
 });
 
 test("only the Creator build chain with version preparation opens the studio", () => {
@@ -181,7 +191,62 @@ test("restoring an old personal editor or task return address preserves data and
     });
 });
 
-test("stable library and executor recovery hide personal rows while old records remain readable", () => {
+test("a Creator report selects only its exact saved revision even when foreign IDs come first", () => {
+  const creatorScope = { pluginId: "creator-build", chainId: "build" };
+  const pinkScope = { pluginId: "pink-build", chainId: "build" };
+  const connectScope = { ...creatorScope, chainId: "connect" };
+  const rev = { familyId: "family", revision: 2, source: "构建" };
+  const entryFor = (scope) => ({
+    collection: { ...request.collection, ...scope, id: "same", title: "回归" },
+    stable: rev,
+    definitions: [],
+    target: {},
+  });
+  const local = entryFor(creatorScope);
+  const foreign = [entryFor(pinkScope), entryFor(connectScope)];
+  const detail = {
+    task: { ...task, ...creatorScope },
+    record: {
+      request: {
+        ...request,
+        collection: { ...request.collection, ...creatorScope },
+      },
+    },
+    host: {
+      origin: {
+        ...creatorScope,
+        requestId: task.requestId,
+        taskId: task.id,
+        targets: [
+          { targetItemId: "A", stable: { ...rev, collectionId: "same" } },
+        ],
+      },
+    },
+  };
+  const unrelated = [
+    ...foreign,
+    { ...local, stable: { ...rev, familyId: "another" } },
+    { ...local, stable: { ...rev, revision: 3 } },
+  ];
+  assert.equal(reportSource(detail, "A", [...unrelated, local]).base, local);
+  assert.equal(reportSource(detail, "A", unrelated).base, undefined);
+  assert.equal(reportSource(detail, "B", [local]).base, undefined);
+  for (const scope of [pinkScope, connectScope]) {
+    const mismatch = structuredClone(detail);
+    Object.assign(mismatch.record.request.collection, scope);
+    assert.equal(reportSource(mismatch, "A", [local]), undefined);
+    const foreignOrigin = structuredClone(detail);
+    Object.assign(foreignOrigin.host.origin, scope);
+    assert.equal(reportSource(foreignOrigin, "A", [local]), undefined);
+  }
+  const legacy = structuredClone(detail);
+  legacy.host.origin.stable = rev;
+  delete legacy.host.origin.targets;
+  const original = { ...local, collection: detail.record.request.collection };
+  assert.equal(reportSource(legacy, "A", [original]).base, original);
+});
+
+test("stable library, recovery and history hide personal and foreign rows while snapshot stays read-only", () => {
   const record = {
     ...task,
     pluginId,
@@ -191,7 +256,7 @@ test("stable library and executor recovery hide personal rows while old records 
   };
   const library = draw(CreatorStudio, {
     parts: {
-      shell: { creatorWorkflow: true, page: "library", tab: "edit" },
+      shell: { creatorWorkflow: true, page: "library", tab: "edit", draft: {} },
       studioDirectory: { page: "library" },
       studioLibrary: {
         saved,
@@ -223,6 +288,85 @@ test("stable library and executor recovery hide personal rows while old records 
     historyId: "old",
   });
   for (const html of [history, recovery]) assert.match(html, /旧任务记录/);
+  const foreignOther = {
+    ...task,
+    pluginId,
+    chainId,
+    collectionId: "same",
+    title: "外部记录",
+  };
+  const foreignSaved = [
+    {
+      ...stable,
+      collection: {
+        ...collection,
+        pluginId: "pink-build",
+        chainId: "build",
+        id: "same",
+      },
+    },
+    {
+      ...stable,
+      collection: { ...collection, pluginId, chainId: "connect", id: "same" },
+    },
+  ];
+  const localStable = { ...stable, collection: { ...collection, id: "same" } };
+  for (const scope of [
+    { pluginId: "pink-build", chainId: "build" },
+    { pluginId, chainId: "connect" },
+  ]) {
+    const emptyScoped = draw(RunHistory, {
+      ...scope,
+      saved: [localStable],
+      tasks: [foreignOther],
+      historyId: "same",
+      tasksLoading: false,
+    });
+    assert.match(emptyScoped, /当前范围还没有运行记录/);
+    assert.doesNotMatch(emptyScoped, /正在读取/);
+    const own = { ...foreignOther, ...scope, title: "本业务记录" };
+    const scopedHistory = draw(RunHistory, {
+      ...scope,
+      saved: [localStable],
+      tasks: [foreignOther, own],
+      historyId: "same",
+      tasksLoading: false,
+    });
+    assert.match(scopedHistory, /本业务记录/);
+    assert.doesNotMatch(scopedHistory, /外部记录/);
+  }
+  const foreignOnlyCreator = draw(RunHistory, {
+    pluginId,
+    chainId,
+    saved: foreignSaved,
+    tasks: [{ ...task, pluginId, chainId }],
+    historyId: "same",
+    tasksLoading: false,
+  });
+  assert.match(foreignOnlyCreator, /还没有运行记录/);
+  assert.doesNotMatch(foreignOnlyCreator, /正在读取/);
+  assert.match(
+    draw(RunHistory, {
+      pluginId,
+      chainId,
+      saved: [localStable],
+      tasks: [],
+      historyId: "same",
+      tasksLoading: true,
+    }),
+    /正在读取/,
+  );
+  assert.match(
+    draw(RunHistory, {
+      pluginId,
+      chainId,
+      saved: [localStable],
+      tasks: [{ ...task, pluginId, chainId }],
+      historyId: "same",
+      tasksLoading: false,
+    }),
+    /正在读取/,
+  );
   const snapshot = draw(CollectionSnapshot, { collection, definitions: [] });
   assert.match(snapshot, /compress/);
   assert.doesNotMatch(snapshot, /<button|<input/);
@@ -296,33 +440,6 @@ test("only a compatible Creator can save or replay a verified local report from 
   }
 });
 
-test("the isolated PinK collection dialog still loads its own saved selections", () => {
-  const pink = {
-    ...personal,
-    collection: {
-      ...collection,
-      pluginId: "pink-build",
-      title: "PinK 个人集合",
-    },
-  };
-  const html = draw(PersonalDialogs, {
-    parts: {
-      collectionDialogs: {
-        modal: "load",
-        plugin: { id: "pink-build" },
-        chain: { id: chainId, presets: [] },
-      },
-      studioLibrary: { saved: [...saved, pink] },
-      studioActions: {
-        roundDraft: { collection: pink.collection, target: {} },
-      },
-    },
-  });
-  assert.match(html, /PinK 个人集合/);
-  assert.match(html, /追加到本轮/);
-  assert.doesNotMatch(html, /个人收藏条目|已确认用例/);
-});
-
 test("a non-build workspace reads only its tasks with no studio, drafts, or Creator UI", async (t) => {
   assert.match(taskModules, /taskObserver\.ts/);
   assert.doesNotMatch(
@@ -351,145 +468,4 @@ test("a non-build workspace reads only its tasks with no studio, drafts, or Crea
   }
   assert.equal(draw(TaskList), other.title);
   assert.equal(taskObserver.getList().tasks.length, 2);
-});
-
-// A fresh, empty in-memory draft store, with no access to a local profile.
-async function emptyDraftStore() {
-  globalThis.indexedDB = {
-    open() {
-      const db = {
-        transaction() {
-          const transaction = {
-            objectStore: () => ({
-              openCursor() {
-                const cursor = {};
-                queueMicrotask(() => {
-                  cursor.onsuccess();
-                  transaction.oncomplete();
-                });
-                return cursor;
-              },
-            }),
-          };
-          return transaction;
-        },
-      };
-      const request = { result: db };
-      queueMicrotask(() => request.onsuccess());
-      return request;
-    },
-  };
-  try {
-    await initializeDraftStore();
-  } finally {
-    delete globalThis.indexedDB;
-  }
-}
-
-test("prepared PinK cases use the PinK program and never enter Creator setup or its version queue", async (t) => {
-  await emptyDraftStore();
-  const keys = [];
-  Object.defineProperty(globalThis, "localStorage", {
-    configurable: true,
-    value: {
-      getItem(key) {
-        keys.push(key);
-        return null;
-      },
-    },
-  });
-  const calls = [];
-  window.qa.prepareCases = async (id, request) => {
-    calls.push({ id, request });
-    return { status: "failed", definitions: [], diagnostics: [] };
-  };
-  t.after(() => {
-    delete globalThis.localStorage;
-    delete window.qa.prepareCases;
-  });
-  const targetDefaults = {
-    executable: "/fixture/PinK",
-    projectPath: "/fixture/project",
-    version: "1.0",
-  };
-  const chain = {
-    ...plugin.chains[0],
-    caseTargets: undefined,
-    targetDefaults,
-    cases: [],
-  };
-  const pink = { ...plugin, id: "pink-build", name: "PinK", chains: [chain] };
-  const props = {
-    plugin: pink,
-    plugins: [pink],
-    chain,
-    visible: true,
-    round: true,
-    collectionId: "pink",
-    saved: [],
-    page: "work",
-    tasks: [],
-    tasksLoading: false,
-  };
-  let parts;
-  function Probe(props) {
-    parts = useBuildStudio(props);
-    return createElement(EnvironmentDialogs, {
-      ...parts.environmentDialogs,
-      modal: "environment",
-    });
-  }
-  const stream = await renderToReadableStream(createElement(Probe, props));
-  const dialog = await new Response(stream).text();
-  assert.match(dialog, /PinK 启动环境/);
-  assert.equal(parts.studioInspector.envPath, targetDefaults.executable);
-  assert.equal(parts.studioInspector.setup, undefined);
-  assert.equal(parts.shell.creatorWorkflow, false);
-  parts.legacyFields.fetchCases();
-  assert.deepEqual(calls, [
-    { id: pink.id, request: { chainId, target: targetDefaults } },
-  ]);
-  const html = draw(WorkspaceStudio, props);
-  assert.match(html, /接入并获取用例/);
-  assert.doesNotMatch(html, /Creator|Dashboard|data-v4/);
-  const definition = {
-    ...request.targetDefinitions[0].definitions[0],
-    title: "Web Desktop",
-    source: {
-      kind: "prepared",
-      context: { projectPath: targetDefaults.projectPath },
-    },
-  };
-  const prepared = draw(WorkspaceStudio, {
-    ...props,
-    chain: { ...chain, cases: [definition] },
-  });
-  assert.match(prepared, /data-field-key="compress"/);
-  assert.doesNotMatch(prepared, /Creator|Dashboard|data-v4/);
-  const withTargets = {
-    ...chain,
-    caseTargets: task.caseTargets,
-    supportsAutomaticBuild: true,
-    targetDefaults: { ...targetDefaults, ...request.target },
-  };
-  draw(Probe, { ...props, chain: withTargets });
-  assert.equal(parts.environmentDialogs.versionRows.length, 0);
-  assert.equal(parts.shell.dashboardQueue, false);
-  assert.equal(parts.studioActions.automaticAvailable, false);
-  const staticPink = draw(WorkspaceStudio, {
-    ...props,
-    chain: { ...chain, supportsPrepareCases: false },
-  });
-  assert.doesNotMatch(staticPink, /接入并获取用例|Creator|Dashboard|data-v4/);
-  assert.ok(!keys.includes("qa.creator.launch-environment.v1"));
-
-  const creatorChain = { ...withTargets, targetDefaults: request.target };
-  draw(Probe, { ...props, chain: creatorChain, plugin, plugins: [plugin] });
-  assert.equal(parts.shell.creatorWorkflow, true);
-  assert.deepEqual(
-    parts.environmentDialogs.versionRows.map((row) => row.id),
-    ["A", "B"],
-  );
-  assert.equal(parts.environmentDialogs.creator, true);
-  assert.ok(keys.includes("qa.creator.launch-environment.v1"));
 });

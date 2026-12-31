@@ -527,13 +527,36 @@ test(
       "unknown",
     );
     await writeFile(original, before);
-    const otherResult = join(bad.steps[1].directory, "result.json");
-    await cp(otherResult, join(positive.steps[1].directory, "result.json"));
+    const badResult = join(bad.steps[1].directory, "result.json");
+    const badResultBytes = await readFile(badResult);
+    const positiveResult = join(positive.steps[1].directory, "result.json");
+    const positiveBytes = await readFile(positiveResult);
+    assert.equal(
+      (await reader.suites.detail(bad.runId)).steps[1].verifiedResultArtifactId,
+      "result",
+    );
+    await cp(badResult, positiveResult);
     assert.equal(
       (await reader.suites.detail(positive.runId)).steps[1].verified,
       false,
     );
-    await rm(join(positive.steps[1].directory, "result.json"));
+    for (const bytes of [Buffer.from("{"), positiveBytes]) {
+      await writeFile(badResult, bytes);
+      const step = (await reader.suites.detail(bad.runId)).steps[1];
+      assert.equal(step.verifiedResultArtifactId, undefined);
+      assert.equal(step.originalOutcome, "passed");
+    }
+    await writeFile(badResult, badResultBytes);
+    const records = new SuiteRecords(
+      join(options.dataDirectory, ".suite-runs"),
+    );
+    const changed = await records.read(bad.runId);
+    changed.steps[1].handoff.instance.windowId++;
+    await records.save(changed);
+    const mismatched = (await reader.suites.detail(bad.runId)).steps[1];
+    assert.equal(mismatched.verifiedResultArtifactId, undefined);
+    assert.equal(mismatched.originalOutcome, "passed");
+    await rm(positiveResult);
     const missing = await reader.suites.detail(positive.runId);
     assert.equal(missing.outcome, "unknown");
     assert.equal(missing.steps[1].originalOutcome, "passed");
