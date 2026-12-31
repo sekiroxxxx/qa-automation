@@ -26,7 +26,7 @@ function fixture() {
         startedAt: 'start-1', directoryIdentity: 'dir-1', page: {}, browser: {},
         project: target.projectPath, version: target.version,
         status: () => ({ taskId: config.taskId, versionItemId: 'A', state: config.state,
-            processState: 'running', pid: config.pid, actualVersion: target.version,
+            processState: config.processState ?? 'running', pid: config.pid, actualVersion: target.version,
             projectPath: session.project, connectionGeneration: 1 }),
         connect() { trace.push('connect'); config.state = 'connected'; return session; },
         inspectWindow() {
@@ -308,3 +308,130 @@ for (const disconnectFails of [false, true]) test('pending submission keeps reco
     assert.throws(() => old.status(), { expiredUse: true });
     assert.deepEqual(trace.filter(x => ['launch', 'dispatch', 'close'].includes(x)), ['launch', 'dispatch']);
 });
+
+for (const phase of ['read', 'take', 'claim', 'pending', 'read-query', 'take-query', 'read-detach', 'read-still-connected-query']) {
+    test('version handoff: ' + phase + ' before attach', async t => {
+        const { sessions, session, target, config, ref, register, trace } = fixture();
+        const open = sessions.openTarget.bind(sessions);
+        let first;
+        sessions.openTarget = async (...args) => {
+            const offer = await open(...args);
+            if (!first) {
+                first = offer;
+                if (phase.startsWith('read')) session.page = {};
+                if (phase.startsWith('take')) config.duringCheck = () => { session.page = {}; };
+                if (phase.endsWith('-query') || phase === 'read-detach') {
+                    const detach = session.disconnect;
+                    t.mock.method(session, 'disconnect', () => {
+                        if (phase !== 'read-detach') {
+                            detach();
+                            config.processState = 'unknown';
+                        }
+                        throw Object.assign(Error('session-detach'), { outcome: 'unknown', session });
+                    }, { times: 1 });
+                }
+                if (phase === 'claim') {
+                    const attach = sessions.registry.attachTaskTarget.bind(sessions.registry);
+                    t.mock.method(sessions.registry, 'attachTaskTarget', (...params) => {
+                        config.state = 'disconnected';
+                        return attach(...params);
+                    }, { times: 1 });
+                }
+                if (phase === 'pending') sessions.hold('original', { stage: 'submission', buildSubmitted: true });
+            }
+            return offer;
+        };
+        register();
+        const task = { id: ref.taskId, requestId: ref.requestId, targetUses: sessions.taskTargetUses(ref),
+            actualTarget: { versionItems: [{ versionItemId: 'A' }] }, counts: { completed: 0 },
+            groups: [{ targetItemId: 'A', groupId: 'g', status: 'pending', evidence: [] }], items: [], errors: [] };
+        const unit = { async execute() { trace.push('unexpected dispatch'); } };
+        await executeVersions({ task, abort: new AbortController() },
+            { targets: [{ target, targetItemId: 'A', groups: [unit] }] }, sessions, [], () => {});
+        sessions.releaseQueuedTargets(ref);
+        assert.throws(() => first.reader.identity());
+        assert.ok(!trace.some(x => ['close', 'handoff', 'unexpected dispatch'].includes(x)));
+        if (phase === 'read-detach') {
+            assert.equal(config.state, 'connected');
+            assert.ok(sessions.pending);
+            return;
+        }
+        assert.equal(config.state, 'disconnected');
+        if (phase === 'pending') {
+            assert.equal(sessions.pending.audit.stage, 'submission');
+            await assert.rejects(sessions.checkAdmission('execute', [target]), /现场待确认/);
+            return;
+        }
+        assert.equal(task.outcome, 'blocked');
+        assert.equal(sessions.queryTaskTarget(ref).status, 'released');
+        assert.equal(sessions.pending, undefined);
+        assert.equal(sessions.registry.isInUse(session), false);
+        if (phase.endsWith('-query')) {
+            assert.equal(task.actualTarget.versionItems[0].processState, 'unknown');
+            assert.equal(sessions.handleFor(sessions.registry.sessionId(session)), session);
+            const app = createCreatorApplication({ sessions, planFor: request => ({
+                request, target: request.target, preview: { id: request.requestId, canStart: true },
+            }) });
+            const preview = (requestId, target) => app.preview({ chainId: 'build', requestId, target });
+            const unavailable = () => { throw Error('process unavailable'); };
+            session.checkProcess = unavailable;
+            const connect = t.mock.method(session, 'connect', unavailable);
+            const disconnect = t.mock.method(session, 'disconnect', unavailable);
+            assert.equal((await preview('unverified', target)).canStart, false);
+            assert.equal(sessions.pending, undefined);
+            assert.equal((await preview('other', { ...target, projectPath: resolve('Independent') })).canStart, true);
+            connect.mock.restore();
+            disconnect.mock.restore();
+            // The process query may recover before preview, then fail again
+            // after the idle check. A failed disconnect must still be held.
+            session.checkProcess = () => config.processState = 'running';
+            const detach = session.disconnect;
+            t.mock.method(session, 'disconnect', () => {
+                if (phase !== 'read-still-connected-query') detach();
+                config.processState = 'unknown';
+                throw Object.assign(Error('preview detach'), { outcome: 'unknown', session });
+            }, { times: 1 });
+            assert.equal((await preview('lost-again', target)).canStart, false);
+            assert.equal(trace.at(-1), phase === 'read-still-connected-query' ? 'idle' : 'disconnect');
+            assert.ok(!trace.some(x => ['close', 'handoff', 'unexpected dispatch'].includes(x)));
+            assert.equal(trace.filter(x => x === 'launch').length, 1);
+            if (phase === 'read-still-connected-query') {
+                assert.equal(config.state, 'connected');
+                assert.ok(sessions.pending);
+                return;
+            }
+            assert.equal(config.state, 'disconnected');
+            assert.equal(sessions.pending, undefined);
+            assert.equal((await preview('other-again', { ...target, projectPath: resolve('Independent') })).canStart, true);
+            session.checkProcess = () => {
+                if (phase === 'read-query') return config.processState = 'running';
+                config.state = 'closed';
+                return config.processState = 'closed';
+            };
+            assert.equal((await preview('verified', target)).canStart, true);
+            if (phase === 'take-query') {
+                // Only a fresh request that has confirmed the old PID exited can launch again.
+                t.mock.method(sessions, 'startCreator', input => {
+                    assert.equal(input.taskId, 'next');
+                    assert.equal(config.processState, 'closed');
+                    trace.push('launch');
+                    const replacement = fixture();
+                    Object.assign(replacement.config, { pid: 102, taskId: input.taskId });
+                    return replacement.session;
+                });
+            }
+        }
+        config.duringCheck = undefined;
+        const next = { taskId: 'next', requestId: 'next-request', targetItemId: 'A' };
+        sessions.registerTaskTargets({ ...next, targets: [{ target, targetItemId: 'A' }] });
+        const fresh = await sessions.openTarget(target, next.taskId, { targetItemId: 'A' });
+        assert.equal(readVersion(fresh.reader).pid, phase === 'take-query' ? 102 : 101);
+        const build = await fresh.takeForBuild();
+        verifyLive(build, target);
+        assert.equal(trace.filter(x => x === 'launch').length, phase === 'take-query' ? 2 : 1);
+        if (phase === 'read-query') assert.ok(trace.includes('connect'));
+        fresh.cancel();
+        sessions.finishTaskTarget(next);
+        await sessions.release();
+    });
+}

@@ -41,9 +41,25 @@ export async function runDuplicateNameSelection({
   function unknown(id, reason) {
     Object.assign(check(id), { status: "unknown", reason });
   }
+  async function checkFiles() {
+    try {
+      report.after = (await sceneFiles(target.projectPath)).hashes;
+      record("files", isDeepStrictEqual(report.after, plan.hashes));
+      if (files.status === "failed") files.reason = "场景或元数据摘要与预览不符，请重新预览";
+    } catch (error) {
+      // An earlier successful read cannot stand in for the final observation.
+      delete report.after;
+      delete files.actual;
+      unknown("files", "无法复核场景或元数据：" + message(error));
+    }
+  }
 
   const evidence = join(outputDirectory, evidencePath);
-  let attempt, session, reader, trace, action, handoff;
+  let attempt, session, reader, trace, action, handoff, stamp;
+  function verifyInput() {
+    if (!isDeepStrictEqual(stamp, sceneStamp(target.projectPath)))
+      throw Error("场景或元数据已变化，未发出本次单击，请重新预览");
+  }
   try {
     await mkdir(dirname(evidence), { recursive: true });
     signal?.throwIfAborted();
@@ -76,14 +92,11 @@ export async function runDuplicateNameSelection({
       report.installation = await installationAt(target.executable, plan.installation);
     report.phase = "switch";
     action = report.switch = { from: plan.initial.id, to: plan.destination.id, input: "not-sent" };
-    const stamp = sceneStamp(target.projectPath);
+    stamp = sceneStamp(target.projectPath);
     report.beforeInput = (await bounded(sceneFiles(target.projectPath), "核对点击前材料")).hashes;
     if (!isDeepStrictEqual(report.beforeInput, plan.hashes))
       throw Error("场景或元数据已变化，未单击，请重新预览");
-    const view = await click(session, reader, trace, action, signal, () => {
-      if (!isDeepStrictEqual(stamp, sceneStamp(target.projectPath)))
-        throw Error("定位期间场景或元数据已变化，未单击，请重新预览");
-    });
+    const view = await click(session, reader, trace, action, signal, verifyInput);
     record("switch.hierarchy-id", view.nodeId);
     record("switch.inspector-id", view.inspector.nodeId);
     record("switch.name", view.inspector.name);
@@ -93,6 +106,7 @@ export async function runDuplicateNameSelection({
     if (!session) handoff = beforeSession(error, attempt);
     if (error instanceof PinkInstallationError && error.actual) report.installation = error.actual;
     report.error = message(error);
+    if (!session && signal?.aborted && handoff.pending) unknown("release", report.error);
     report.lastOwnership = trace?.last(error, action?.observation) ?? null;
     if (action?.input === "unconfirmed") {
       if (inspectorStillOnInitial(report.lastOwnership, report.initial, action)) {
@@ -112,7 +126,7 @@ export async function runDuplicateNameSelection({
           const before = await bounded(reader.read(), "核对恢复前的选区");
           report.restore = { from: action.to, to: action.from, input: "not-sent", before };
           if (!selected(before, action.to)) throw Error("当前选区已变化，保留现场");
-          await click(session, reader, trace, report.restore);
+          await click(session, reader, trace, report.restore, undefined, verifyInput);
           await bounded(session.verify(true), "核对恢复后的窗口");
           record("restore", true);
         } catch (error) {
@@ -120,13 +134,7 @@ export async function runDuplicateNameSelection({
           unknown("restore", message(error));
         }
       }
-      try {
-        report.after = (await sceneFiles(target.projectPath)).hashes;
-        record("files", isDeepStrictEqual(report.after, plan.hashes));
-        if (files.status === "failed") files.reason = "场景或元数据摘要与预览不符";
-      } catch (error) {
-        unknown("files", "无法复核场景或元数据：" + message(error));
-      }
+      await checkFiles();
       // Without any attempted input there is no selection change to settle.
       // finish(true) still checks the final window before releasing the session.
       const settled = !inputSent || (files.status === "passed" && check("restore").status === "passed");
@@ -150,14 +158,32 @@ export async function runDuplicateNameSelection({
         released,
       };
     }
+    // finish() can take time. Recheck a clean snapshot before signing off,
+    // without erasing an earlier discrepancy or changing the release decision.
+    if (session && files.status === "passed") {
+      report.beforeRelease = report.after;
+      await checkFiles();
+    } else if (!session && signal?.aborted) {
+      // Attachment and its cleanup can both fail before a session is returned.
+      await checkFiles();
+    }
   }
 
-  const status = handoff?.pending ? "unknown" : signal?.aborted ? "stopped" :
-    (report.error || files.reason) ? "blocked" : report.firstDifference ? "failed" : "passed";
-  const cleanupReason = check("restore").reason ?? check("release").reason ?? files.reason;
-  const reason = report.error ?? (handoff?.pending ? cleanupReason ?? "使用权未确认" :
-    status === "stopped" ? "已停止" : files.reason ?? (report.firstDifference && report.firstDifference.title + "不符"));
-  if (handoff && (status === "blocked" || status === "unknown")) handoff.reason ??= reason;
+  // No click means no selection to restore. A new preview must still read
+  // the current files. The original plan cannot continue on a material error.
+  if (files.reason && handoff?.restoration === "unchanged") {
+    handoff.reason = "本轮未点击节点。" + files.reason;
+  }
+  const status = handoff?.pending || files.status === "unknown" ? "unknown" :
+    files.status === "failed" ? "blocked" : report.firstDifference ? "failed" :
+    signal?.aborted ? "stopped" : report.error ? "blocked" : "passed";
+  const cleanupReason = check("restore").reason ?? check("release").reason;
+  const releaseIssue = check("release").status === "unknown" && check("release").reason;
+  const reason = releaseIssue ? [releaseIssue, files.reason].filter(Boolean).join("；") :
+    files.reason ?? report.error ?? (handoff?.pending ? cleanupReason ?? "使用权未确认" :
+    report.firstDifference ? report.firstDifference.title + "不符" : status === "stopped" ? "已停止" : undefined);
+  if (releaseIssue) handoff.reason = reason;
+  else if (handoff && (status === "blocked" || status === "unknown")) handoff.reason ??= reason;
   Object.assign(report, { status, reason, handoff });
   try {
     await writeFile(evidence, JSON.stringify(report, null, 2) + "\n", { flag: "wx" });

@@ -20,7 +20,7 @@ async function launchDirect(app, { project, projectFlag }, until, { signal, onDi
   onDirectLaunch?.();
   let pid;
   try {
-    ({ pid } = spawnedProcess(await host.spawnWithCdp(app.executable, [projectFlag, project], project)));
+    ({ pid } = spawnedProcess(await host.spawnWithCdp(app.executable, [projectFlag, project], project, { directCreator: true })));
     onDirectLaunch?.(pid);
     return await waitFor(async () => {
       const current = (await host.processes()).find(entry => entry.pid === pid);
@@ -30,7 +30,7 @@ async function launchDirect(app, { project, projectFlag }, until, { signal, onDi
       return current;
     }, until, 'startup');
   } catch (error) {
-    if (!pid && error.syscall?.startsWith('spawn ')) throw error;
+    if (!pid && (error.syscall?.startsWith('spawn ') || error.code === 'CREATOR_START_REJECTED')) throw error;
     throw Object.assign(error, { pid, outcome: 'unknown' });
   }
 }

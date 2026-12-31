@@ -295,22 +295,39 @@ export function hasProjectArgument(process, flag, project) {
   return false;
 }
 
-export async function spawnWithCdp(executable, args, cwd) {
+export async function spawnWithCdp(executable, args, cwd, { directCreator = false } = {}) {
   // Use ShellExecute via ProcessStartInfo so the launched GUI app inherits zero
   // stdio/IPC handles from Electron or Node on Windows, allowing QA Workbench to
   // exit cleanly after handing off a live Creator/Dashboard window.
   const commandArgs = [...args, ...cdpArgs].map(quoteWindowsArg).join(' ');
+  // Only an explicit refusal at Start is a negative receipt. A null
+  // ShellExecute handle, lost reply or later exception proves nothing.
+  const start = '$p = [System.Diagnostics.Process]::Start($psi)';
+  const startCreator = `
+try { ${start} }
+catch {
+  $cause = $_.Exception.GetBaseException()
+  if ($cause -is [System.ComponentModel.Win32Exception] -and $cause.NativeErrorCode -in 2,3,193,216) {
+    [pscustomobject]@{ creatorStartRejected = [int]$cause.NativeErrorCode } | ConvertTo-Json -Compress
+    return
+  }
+  throw
+}`;
   const script = `
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = ${powerShellString(executable)}
 $psi.Arguments = ${powerShellString(commandArgs)}
 ${cwd ? `$psi.WorkingDirectory = ${powerShellString(cwd)}` : ''}
 $psi.UseShellExecute = $true
-$p = [System.Diagnostics.Process]::Start($psi)
+${directCreator ? startCreator : start}
 if (-not $p) { throw '启动目标进程失败' }
 [pscustomobject]@{ pid = [int]$p.Id; parent = [int]$PID } | ConvertTo-Json -Compress
 `;
   const started = parseJson(await runPowerShell(script));
+  if (directCreator && [2, 3, 193, 216].includes(started?.creatorStartRejected) && Object.keys(started).length === 1)
+    throw Object.assign(new LaunchError('startup', '未能启动 Creator，请检查安装路径和可执行文件后重试'), {
+      code: 'CREATOR_START_REJECTED',
+    });
   const pid = Number(started?.pid);
   const parent = Number(started?.parent);
   if (!Number.isInteger(pid) || pid < 1) throw new LaunchError('startup', '无法确认启动进程 PID');

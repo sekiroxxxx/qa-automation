@@ -7,7 +7,8 @@ import { reportFacts } from "./taskStatus";
 import {
   CreatorNav,
   ReportNavigation,
-  type ReportLocation,
+  reportWindowKey,
+  type RetainedReport,
 } from "./CreatorWorkspace";
 import { CreatorReport } from "./CreatorReport";
 import { ReportStatus } from "./CreatorResults";
@@ -105,12 +106,28 @@ function windowReference(
     return ref;
 }
 
-// Only a location is kept. A later visit must read the task and query the
-// current host again, even if the location came from the selected version.
+function displayedVersion(
+  versions: ReturnType<typeof buildTaskVersions>,
+  preferred?: string,
+  creator = true,
+) {
+  const selected = versions.find((row) => row.id === preferred);
+  if (selected || !creator) return selected ?? versions[0];
+  return (
+    versions.find((row) =>
+      ["opening", "connecting", "preparing", "running", "unknown"].includes(
+        versionValue(row.actual?.status ?? row.actual?.state),
+      ),
+    ) ?? versions[0]
+  );
+}
+
+// Keep only candidate IDs in display preference order. Returning still
+// requires a fresh task read and the host's live session check.
 export function retainedReport(
   detail: HostTaskDetail,
   preferred?: string,
-): ReportLocation | undefined {
+): RetainedReport | undefined {
   const { task, host } = detail;
   const facts = reportFacts(detail);
   if (
@@ -124,21 +141,23 @@ export function retainedReport(
   )
     return;
   const versions = buildTaskVersions(task);
-  const candidates = versions.length
-    ? versions
+  const selected = displayedVersion(versions, preferred);
+  const candidates = selected
+    ? [selected, ...versions.filter((row) => row !== selected)]
     : [directWindow(task, host.origin)];
-  const retained = candidates.filter(
-    (v) => v?.actual?.cleanupState === "retained" && windowReference(task, v),
+  const targetItemIds = candidates.flatMap((v) =>
+    v?.id && v.actual?.cleanupState === "retained" && windowReference(task, v)
+      ? [v.id]
+      : [],
   );
-  const row = retained.find((v) => v?.id === preferred) ?? retained[0];
-  if (row?.id)
-    return {
-      hostId: host.hostId,
-      taskId: task.id,
-      requestId: task.requestId,
-      startedAt: task.startedAt,
-      targetItemId: row.id,
-    };
+  if (!targetItemIds.length) return;
+  return {
+    hostId: host.hostId,
+    taskId: task.id,
+    requestId: task.requestId,
+    startedAt: task.startedAt,
+    targetItemIds,
+  };
 }
 
 export function OriginalReport({
@@ -283,17 +302,7 @@ export function TaskView({
   const build =
     task && (task.caseTargets || isBuildStudio(task.pluginId, task.chainId));
   const versions = task ? buildTaskVersions(task) : [];
-  const attentionVersion = creatorBuild
-    ? versions.find((row) =>
-        ["opening", "connecting", "preparing", "running", "unknown"].includes(
-          versionValue(row.actual?.status ?? row.actual?.state),
-        ),
-      )
-    : undefined;
-  const version =
-    versions.find((row) => row.id === selectedVersionId) ??
-    attentionVersion ??
-    versions[0];
+  const version = displayedVersion(versions, selectedVersionId, creatorBuild);
   const windowRow =
     version ??
     (creatorBuild ? directWindow(task, detail?.host?.origin) : undefined);
@@ -313,27 +322,34 @@ export function TaskView({
     !facts?.history &&
     !facts?.inconsistent &&
     detail?.host?.origin;
-  const session =
-    currentWindow && task ? windowReference(task, windowRow) : undefined;
-  const reportLocation =
-    currentWindow && detail
-      ? retainedReport(detail, selectedVersionId)
+  const owner =
+    currentWindow && detail?.host
+      ? {
+          taskId: detail.task.id,
+          requestId: detail.task.requestId,
+          hostId: detail.host.hostId,
+          startedAt: detail.task.startedAt,
+        }
       : undefined;
+  const windowKey =
+    owner && windowRow?.id ? reportWindowKey(owner, windowRow.id) : undefined;
+  const ended = windowKey && navigation.ended?.get(windowKey);
+  const session =
+    currentWindow && task && !ended
+      ? windowReference(task, windowRow)
+      : undefined;
+  const targets =
+    currentWindow && detail ? retainedReport(detail, windowRow?.id) : undefined;
   const { follow: followReport, remember: rememberReport } = navigation;
   useLayoutEffect(() => {
-    if (!currentWindow || !detail?.host) return;
-    if (reportLocation) rememberReport?.(reportLocation);
+    if (!owner || !detail?.host) return;
+    if (targets) rememberReport?.(targets);
     else if (
       !facts?.terminal &&
       detail.host.source === "live" &&
       detail.host.canControl
     )
-      followReport?.({
-        taskId: detail.task.id,
-        requestId: detail.task.requestId,
-        hostId: detail.host.hostId,
-        startedAt: detail.task.startedAt,
-      });
+      followReport?.(owner);
   }, [detail, currentWindow, selectedVersionId, followReport, rememberReport]);
   const source =
     creatorBuild &&
@@ -783,7 +799,15 @@ export function TaskView({
                       {windowReason && "。" + windowReason}
                     </p>
                   )}
-                  {session && detail.host && windowRow.id ? (
+                  {ended ? (
+                    <small role="status">
+                      {ended === "closed"
+                        ? "窗口已关闭"
+                        : ended === "handed-off"
+                          ? "已交给 QA"
+                          : "本次绑定已解除"}
+                    </small>
+                  ) : session && detail.host && windowRow.id && windowKey ? (
                     <SessionControls
                       owner={{
                         hostId: detail.host.hostId,
@@ -791,10 +815,8 @@ export function TaskView({
                         sessionRef: session,
                       }}
                       targetItemId={windowRow.id}
-                      onEnded={
-                        reportLocation
-                          ? () => navigation.forget?.(reportLocation)
-                          : undefined
+                      onEnded={(status) =>
+                        navigation.forget?.(windowKey, status)
                       }
                     />
                   ) : (

@@ -3,10 +3,47 @@ import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { acquireDashboardLock } from '../connectors/launcher/dashboard-ownership.mjs';
+import { normalizePathKey } from '../shared/platform-paths.mjs';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 const root = () => join(homedir(), '.creator-build', 'project-operations');
 const blocked = message => Object.assign(new Error(message), { outcome: 'blocked', closeIssued: false });
+
+// Keep the original spelling for the previous protocol. A legacy digest
+// made with another spelling can only be settled in its original environment.
+function identity(directory, pathKey) {
+    if (process.platform !== 'win32') return directory;
+    const physical = pathKey(directory);
+    if (!physical) throw blocked('无法核对 Creator 工程协调目录');
+    return physical;
+}
+
+function identities(directory, pathKey) {
+    const names = new Set([identity(directory, pathKey)]);
+    if (process.platform === 'win32') {
+        names.add(normalizePathKey(directory));
+        names.add(directory);
+    }
+    return names;
+}
+
+async function lockProject(directory, key, pathKey) {
+    const releases = [];
+    const unlock = () => Promise.all(releases.map(release => release()));
+    try {
+        // The coordination directory can be new. Resolve it only after it
+        // exists so Windows can expand short names and traverse junctions.
+        if (process.platform === 'win32') mkdirSync(directory, { recursive: true, mode: 0o700 });
+        for (const rootName of identities(directory, pathKey)) {
+            const hash = digest(join(rootName, key));
+            releases.push(await acquireDashboardLock(hash, { project: true }));
+        }
+        return unlock;
+    } catch {
+        await unlock();
+        throw blocked('Creator 工程正在由另一入口操作或无法取得使用权，请核对原窗口');
+    }
+}
 
 // The socket is only an exclusion primitive. A killed controller drops it,
 // but never its pointer to the original lifecycle journal. Only that journal
@@ -22,19 +59,17 @@ export class ProjectOwnership {
         if (!canonical) throw blocked('无法核对 Creator 工程目录');
         return digest(canonical);
     }
-    file(operation, key) {
+    file(operation, key, directory = identity(this.directory, this.pathKey)) {
         // One operation can settle a launch and later submit to the same
         // project. An old recovery must never erase the later checkpoint.
-        return digest(JSON.stringify([this.directory, operation.operationId, operation.projectClaims[key]])) + '.json';
+        return digest(JSON.stringify([directory, operation.operationId, operation.projectClaims[key]])) + '.json';
     }
     async enter(operation, path) {
         if (!operation || !this.directory) return;
         const key = this.key(path);
         if (this.#leases.get(operation)?.key === key) return;
         await this.leave(operation);
-        const unlock = await acquireDashboardLock(digest(join(root(), key)), { project: true }).catch(() => {
-            throw blocked('Creator 工程正在由另一入口操作或无法取得使用权，请核对原窗口');
-        });
+        const unlock = await lockProject(root(), key, this.pathKey);
         try {
             if (this.key(path) !== key) throw blocked('Creator 工程路径已变化');
             const directory = join(root(), key);
@@ -87,7 +122,8 @@ export class ProjectOwnership {
         if (paths.some(path => !path)) return;
         for (const key of Object.keys(operation.projectClaims)) {
             if (!/^[a-f0-9]{64}$/.test(key) || paths.some(path => digest(path) === key)) continue;
-            rmSync(join(root(), key, this.file(operation, key)), { force: true });
+            for (const directory of identities(this.directory, this.pathKey))
+                rmSync(join(root(), key, this.file(operation, key, directory)), { force: true });
             if (lease?.key === key) lease.pinned = false;
         }
     }

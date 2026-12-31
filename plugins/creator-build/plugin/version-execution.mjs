@@ -49,7 +49,7 @@ export async function executeVersions(state, plan, sessions, artifacts, checkpoi
         let groups = task.groups.filter(group => group.targetItemId === targetItemId);
         let items = task.items.filter(member => member.targetItemId === targetItemId);
         const before = task.counts.completed;
-        let session, offer, buildUse, audit, detachOnly;
+        let session, offer, buildUse, audit, detachOnly, readOnlyHandoff;
         row.state = 'opening';
         if (automatic) row.status = 'running';
         task.phase = { id: 'connecting', label: '接入 Creator ' + item.target.version };
@@ -137,7 +137,11 @@ export async function executeVersions(state, plan, sessions, artifacts, checkpoi
             else if (detachOnly) row.reason = groups.find(group => group.status === 'blocked')?.reason;
         } catch (error) {
             session ||= error.session;
-            detachOnly = error.preserve === true;
+            // A returned offer has already settled startup. Until attach the
+            // coordinator can only read identity and recheck that same handle.
+            readOnlyHandoff = offer && !buildUse && !error.startupAudit && !error.activeQueue &&
+                sessions.queryTaskTarget?.({ taskId: task.id, requestId: task.requestId, targetItemId })?.status === 'dispatching';
+            detachOnly = error.preserve === true || readOnlyHandoff;
             if (session && error.startupAudit) audit = error.startupAudit;
             else if (error.beforeObservation && session) audit = connectionEvidence(session);
             if (error.activeQueue) sessions.hold(error.message, { stage: 'idle' }, error.owned);
@@ -180,7 +184,7 @@ export async function executeVersions(state, plan, sessions, artifacts, checkpoi
                     task.phase = { id: 'closing-creator', label: '回收 Creator ' + item.target.version + ' 窗口' };
                     checkpoint();
                 }
-                const status = detachOnly && !unsafe ? await sessions.detachCurrent()
+                const status = detachOnly && !unsafe ? await sessions.detachCurrent(readOnlyHandoff)
                     : settlement?.retained || settlement?.status === 'closed' || settlement?.status === 'not-connected' ? session.status()
                     : unsafe || !automatic ? await sessions.release(unsafe, audit)
                         : canClose ? await sessions.closeCurrent() : await sessions.handoff();

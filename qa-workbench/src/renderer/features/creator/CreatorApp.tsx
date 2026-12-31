@@ -10,8 +10,10 @@ import { CreatorBuildWorkspace } from "./CreatorBuildWorkspace";
 import { RememberVersion } from "../automation/useTasks";
 import {
   ReportNavigation,
+  reportWindowKey,
   type ReportLocation,
   type ReportOwner,
+  type RetainedReport,
 } from "../automation/CreatorWorkspace";
 import { taskObserver } from "../automation/taskRuntime";
 import { reportFacts } from "../automation/taskStatus";
@@ -110,7 +112,10 @@ export default function CreatorApp({
   );
   const current = useRef(route);
   const initial = useRef(route);
-  const [recent, setRecent] = useState<ReportLocation>();
+  const [recent, setRecent] = useState<RetainedReport>();
+  // The archived disposition stays unchanged after a window is closed or
+  // handed off. Only a confirmed end removes that target for this session.
+  const [ended, setEnded] = useState(() => new Map<string, string>());
   const [following, setFollowing] = useState<ReportOwner>();
   const follow = useCallback((owner: ReportOwner) => {
     setFollowing((last) =>
@@ -124,14 +129,17 @@ export default function CreatorApp({
   }, []);
   const returning = useRef<ReportLocation>(undefined);
   const versions = useRef(new Map<string, string>());
-  const remember = useCallback((location: ReportLocation) => {
+  const remember = useCallback((location: RetainedReport) => {
     setRecent((last) =>
       last &&
       (Date.parse(last.startedAt) > Date.parse(location.startedAt) ||
         (last.hostId === location.hostId &&
           last.taskId === location.taskId &&
           last.requestId === location.requestId &&
-          last.targetItemId === location.targetItemId))
+          last.targetItemIds.length === location.targetItemIds.length &&
+          last.targetItemIds.every(
+            (id, i) => id === location.targetItemIds[i],
+          )))
         ? last
         : location,
     );
@@ -192,8 +200,14 @@ export default function CreatorApp({
     );
   }
   const restored = route.kind === "automation-run" && initial.current === route;
+  const targetItemId = recent?.targetItemIds.find(
+    (id) => !ended.has(reportWindowKey(recent, id)),
+  );
   const resume =
-    recent && route.kind !== "automation-run" && location?.view === "round"
+    recent &&
+    targetItemId &&
+    route.kind !== "automation-run" &&
+    location?.view === "round"
       ? () => {
           if (current.current !== route) return;
           navigate(
@@ -201,10 +215,10 @@ export default function CreatorApp({
               kind: "automation-run",
               pluginId: "creator-build",
               id: recent.taskId,
-              versionItemId: recent.targetItemId,
+              versionItemId: targetItemId,
               back: origin,
             },
-            recent,
+            { ...recent, targetItemId },
           );
         }
       : undefined;
@@ -295,15 +309,10 @@ export default function CreatorApp({
         resume,
         follow,
         remember,
-        forget: (location) =>
-          setRecent((last) =>
-            last &&
-            last.hostId === location.hostId &&
-            last.requestId === location.requestId &&
-            last.taskId === location.taskId &&
-            last.targetItemId === location.targetItemId
-              ? undefined
-              : last,
+        ended,
+        forget: (key, status) =>
+          setEnded((previous) =>
+            previous.has(key) ? previous : new Map(previous).set(key, status),
           ),
       }}
     >
